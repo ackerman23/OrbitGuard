@@ -110,7 +110,12 @@ ORBITGUARD does not compete with operational SSA services or monolithic astrodyn
 
 ## 4. Grounded Future Plans (Post-v1.0)
 
-Every post-v1.0 extension below is intentionally self-contained and preserves the v1.0 module boundaries (`Propagator` protocol, `models.py`, `screening.py`) without rewriting core code.
+Every post-v1.0 extension below is intentionally self-contained and preserves the v1.0 module boundaries (`Propagator` protocol, `models.py`, `screening.py`, `reporting.py`) without rewriting core code.
+
+### v1.1 — Live 3D Orbital Globe Web UI (GitHub Pages)
+- **Scope:** Add a zero-server static `web/` frontend built with **CesiumJS** (or **Three.js**) + **`satellite.js`** (client-side 60 FPS SGP4 orbit rendering) + Plotly $d(t)$ charts, deployed to **GitHub Pages**.
+- **Automatic Live Catalog Updates:** A scheduled GitHub Actions cron workflow (every 6 hours) runs `orbitguard fetch` → `orbitguard screen` and publishes static `catalog.json` + `conjunctions.json`. Newly launched satellites in CelesTrak's `active` / `last-30-days` groups appear automatically with **\$0 hosting**, no backend server, no database, and zero visitor hits on CelesTrak.
+- **Payoff:** Turns the validated Python engine into a live, clickable 3D orbital catalog & conjunction inspector (click any candidate to fly the camera to TCA and inspect miss distance, relative speed, and RIC geometry).
 
 ### v1.5 — Optional Ephemeris Mode (TraCSS Benchmark)
 - **Scope:** Add an `OCMPropagator` implementing the existing `Propagator` protocol, backed by `ccsds-ndm-py` (<https://pypi.org/project/ccsds-ndm-py/>) for CCSDS OCM parsing and polynomial Lagrange/Hermite state interpolation.

@@ -237,6 +237,7 @@ Excluded from v1.0: covariance propagation, collision probability ($P_c$), orbit
 
 ---
 
-## 12. Possible Future Extension (v2.0)
+## 12. Planned Post-v1.0 Extensions
 
-If v1.0 succeeds, a natural, self-contained **v2.0** adds `risk.py` implementing a **NASA CARA–validated pure-Python 2D collision probability ($P_c$)** engine (Foster/Alfano encounter-plane integration) over public sample/synthetic CCSDS CDMs (e.g., CARA test cases or ESA Kelvins) without altering any v1.0 module interfaces.
+- **v1.1 — Live 3D Orbital Globe Web UI (GitHub Pages):** After the Python framework (`v1.0`) is validated and released, add a static `web/` frontend (**CesiumJS** or **Three.js** + **`satellite.js`** for 60 FPS client-side SGP4 orbit rendering + Plotly $d(t)$ charts) hosted for free on **GitHub Pages**. A scheduled GitHub Actions workflow (every 6 hours) runs `orbitguard fetch` + `orbitguard screen` and publishes static `catalog.json` + `conjunctions.json`—automatically picking up newly launched satellites with zero backend servers, zero databases, and zero visitor hits on CelesTrak. Zero changes to `src/orbitguard/` are required.
+- **v2.0 — Collision Probability Engine (`risk.py`):** Add a self-contained **NASA CARA–validated pure-Python 2D collision probability ($P_c$)** engine (Foster/Alfano encounter-plane integration) over public sample/synthetic CCSDS CDMs (e.g., CARA test cases or ESA Kelvins) without altering any v1.0 module interfaces.

@@ -87,6 +87,8 @@ Propagator protocol + SGP4Propagator"]
 
     MOD["models.py
 Pydantic v2: OMMRecord, Config, Candidate, Manifest"]
+    V11["Post-v1.0 (v1.1): web/ Live 3D Globe
+CesiumJS or Three.js + satellite.js on GitHub Pages"]
     V2["Future v2.0: risk.py
 NASA CARA 2D Pc on sample CDMs"]
 
@@ -104,6 +106,7 @@ NASA CARA 2D Pc on sample CDMs"]
     REP --> MOD
     PLT --> MOD
 
+    V11 -.-> REP
     V2 -.-> SCR
     V2 -.-> MOD
 ```

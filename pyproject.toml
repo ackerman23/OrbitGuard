@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orbitguard"
+version = "0.1.0"
+description = "Open-source, benchmark-validated Python conjunction screening engine over CelesTrak GP (OMM) catalogs."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "sgp4>=2.23,<3.0",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.13,<2.0",
+    "pydantic>=2.7,<3.0",
+    "pydantic-settings>=2.3,<3.0",
+    "requests>=2.32,<3.0",
+    "requests-cache>=1.2,<2.0",
+    "typer>=0.12,<1.0",
+    "pandas>=2.2,<3.0",
+    "plotly>=5.22,<7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2,<9.0",
+    "pytest-socket>=0.7,<1.0",
+    "hypothesis>=6.100,<7.0",
+    "ruff>=0.5,<1.0",
+    "mypy>=1.10,<2.0",
+    "types-requests>=2.32,<3.0",
+]
+
+[project.scripts]
+orbitguard = "orbitguard.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orbitguard"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --disable-socket"

@@ -1,0 +1,37 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.python-version
+
+# Packaging & build artifacts
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+htmlcov/
+.coverage
+coverage.xml
+
+# Runtime data (keep small test fixtures under tests/fixtures/)
+data/cache/
+data/snapshots/*
+!data/snapshots/.gitkeep
+
+# Local outputs
+outputs/
+*.html
+
+# OS & editor files
+.DS_Store
+.idea/
+*.swp

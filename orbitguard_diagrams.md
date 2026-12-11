@@ -346,3 +346,56 @@ Exit Gate: Tier-3 >= 95% recall, <= 15s and < 512 MB RAM"]
 
     A --> B --> C --> D
 ```
+
+---
+
+## 8. Incremental Build & Module Integration Flow (`M0` → `M3`)
+
+Shows how `models.py` and the `Propagator` protocol (`OG-04`) connect the completed `M0` foundation to the synthetic MVP (`M1`), real SGP4 pipeline (`M2`), and full screening CLI (`M3`).
+
+```mermaid
+flowchart TD
+    M0["Already Built - M0
+pyproject.toml, cli.py, CI/CD, offline pytest"]
+
+    subgraph NEXT["Issue #4 - OG-04"]
+        MOD["models.py
+OMMRecord, ScreeningConfig,
+ConjunctionCandidate, SnapshotManifest"]
+        PROT["propagator.py
+Propagator Protocol
+propagate_grid + propagate_pair"]
+    end
+
+    subgraph M1["Issue #5 and #6 - Synthetic MVP"]
+        ANA["AnalyticalPropagator
+exact linear and circular orbits"]
+        TCA["screening.py (pair core)
+brentq TCA + RIC + Tier-2 tests"]
+    end
+
+    subgraph M2["Issue #7, #8 and #9 - Real Data"]
+        CAT["catalog.py
+CelesTrak OMM JSON/CSV
+2h cache + SHA-256 snapshot"]
+        SGP["SGP4Propagator
+python-sgp4 SatrecArray
+WGS-72 + Tier-1 Vallado test"]
+    end
+
+    subgraph M3["Issue #10 to #12 - Full Engine and CLI"]
+        SCR["screening.py (multi-sat)
+Hoots filter + cKDTree R_coarse + dedup"]
+        OUT["reporting.py + cli.py
+JSON/CSV export + fetch / screen"]
+    end
+
+    M0 --> MOD
+    MOD --> PROT
+    PROT --> ANA --> TCA
+    MOD --> CAT --> SGP
+    PROT --> SGP
+    TCA --> SCR
+    SGP --> SCR
+    SCR --> OUT
+```

@@ -19,12 +19,13 @@ models.py  <--  catalog.py, propagator.py  <--  screening.py  <--  reporting.py,
 ## 2. Stack Wrapping: Module-by-Module Interfaces
 
 ### 2.1 `models.py` — Domain Schemas & Config (`pydantic` v2, `pydantic-settings`)
-Owns all validated data contracts and runtime configuration. No I/O, no SGP4 calls.
+Owns all validated data contracts and runtime configuration (5 small models). Pure validated data containers: no I/O, no HTTP, no SGP4 calls.
 
-- **`OMMRecord`:** Validates CelesTrak OMM JSON/CSV fields on load (`0.0 <= eccentricity < 1.0`, `0.0 <= inclination <= 180.0`, `mean_motion > 0.0`, valid UTC ISO-8601 `epoch`, and `norad_cat_id: int | str` without any 5-digit cap—required since NORAD catalog numbers exceeded `99999` on **July 11, 2026**).
-- **`ScreeningConfig(BaseSettings)`:** Loads `[t_start, t_end]`, `coarse_step_s` (default `30.0`), `threshold_km` (default `5.0`), `max_element_age_days` (default `7.0`), `v_rel_max_kms` (default `16.0` LEO / `22.0` GTO), and `curv_margin_km` (default `15.0`) from CLI flags, environment variables (`ORBITGUARD_*`), or config files. Computes a canonical `config_sha256()` digest.
-- **`SnapshotManifest`:** Captures `source_url`, `fetched_utc`, `sha256`, `record_count`, `http_etag`, and `orbitguard_version`.
-- **`ConjunctionCandidate`:** Emits CCSDS 508.0-B-1–inspired fields with explicit `_KM` / `_KMS` unit suffixes (`MISS_DISTANCE_KM`, `RELATIVE_SPEED_KMS`, `RELATIVE_POSITION_TEME_KM`, `RELATIVE_VELOCITY_TEME_KMS`, `RELATIVE_POSITION_RIC_KM`), `ELEMENT_AGE_DAYS`, `STALE_WARNING`, `INPUT_CATALOG_SHA256`, `CONFIG_SHA256`, and `OPERATIONAL_STATUS: Literal["NON_OPERATIONAL_SCREENING_CANDIDATE"]`.
+- **`OMMRecord`:** Single shared blueprint for every satellite in a catalog (`list[OMMRecord]`), pinned directly to the CCSDS 502.0-B-3 OMM / CelesTrak GP schema and `sgp4.omm.initialize()`'s 15 required fields (`extra="ignore"` so future informational columns never break parsing). Validates `0.0 <= ECCENTRICITY < 1.0`, `0.0 <= INCLINATION <= 180.0`, `MEAN_MOTION > 0.0`, angles in `[0, 360)`, valid UTC ISO-8601 `EPOCH`, and `NORAD_CAT_ID` coerced to unbounded `str` (required since 5-digit NORAD catalog numbers were exhausted on **July 11, 2026**). Exposes three pure helper methods: `element_age_days(ref_time)`, `is_stale(ref_time, max_days=7.0)`, and `to_sgp4_dict()`.
+- **`ScreeningConfig(BaseSettings)`:** Loads `[t_start, t_end]` (`t_end > t_start`), `coarse_step_s` (default `30.0`), `threshold_km` (default `5.0`), `max_element_age_days` (default `7.0`), `v_rel_max_kms` (default `16.0` LEO / `22.0` GTO), `curv_margin_km` (default `15.0`), and `shell_margin_km` (default `50.0`) from CLI flags, environment variables (`ORBITGUARD_*`), or config files. Exposes computed property `coarse_radius_km` and canonical `config_sha256()`.
+- **`ObjectSummary`:** Lightweight satellite snapshot embedded as `OBJECT1` and `OBJECT2` inside each `ConjunctionCandidate` (`OBJECT_DESIGNATOR`, `OBJECT_NAME`, `INTERNATIONAL_DESIGNATOR`, `EPOCH`, `ELEMENT_AGE_DAYS`, `STALE_WARNING`).
+- **`SnapshotManifest`:** Captures `source_url`, `fetched_utc`, `format`, `sha256`, `record_count`, `http_etag`, and `orbitguard_version`.
+- **`ConjunctionCandidate`:** Emits CCSDS 508.0-B-1–inspired fields with explicit `_KM` / `_KMS` unit suffixes (`MISS_DISTANCE_KM`, `RELATIVE_SPEED_KMS`, `RELATIVE_POSITION_TEME_KM`, `RELATIVE_VELOCITY_TEME_KMS`, `RELATIVE_POSITION_RIC_KM`), `OBJECT1`, `OBJECT2`, `INPUT_CATALOG_SHA256`, `CONFIG_SHA256`, and `OPERATIONAL_STATUS: Literal["NON_OPERATIONAL_SCREENING_CANDIDATE"]`.
 
 ### 2.2 `catalog.py` — CelesTrak Client & Immutable Snapshots (`requests-cache`)
 Isolates all network access, caching, and file I/O for orbital catalogs.
@@ -38,6 +39,7 @@ Isolates all network access, caching, and file I/O for orbital catalogs.
 Wraps `python-sgp4` behind a minimal `typing.Protocol` so `screening.py` never imports `sgp4` directly. This also resolves the Stage A synthetic-test trap (SGP4 takes Brouwer mean elements with $J_2$–$J_4$/drag, not osculating Cartesian states) by letting Stage A tests inject an exact `AnalyticalPropagator`.
 
 ```python
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 import numpy as np
@@ -46,22 +48,37 @@ from numpy.typing import NDArray
 FloatArray = NDArray[np.float64]
 IntArray = NDArray[np.int32]
 
+@dataclass(frozen=True, slots=True)
+class GridState:
+    """TEME positions (km), velocities (km/s), and error codes on a coarse grid."""
+    r: FloatArray       # shape (N, T, 3)
+    v: FloatArray       # shape (N, T, 3)
+    errors: IntArray    # shape (N, T), 0 = OK
+
+@dataclass(frozen=True, slots=True)
+class PairState:
+    """TEME state vectors (km, km/s) and error codes for one pair at a single instant."""
+    r_a: FloatArray     # shape (3,)
+    v_a: FloatArray     # shape (3,)
+    r_b: FloatArray     # shape (3,)
+    v_b: FloatArray     # shape (3,)
+    err_a: int
+    err_b: int
+
 class Propagator(Protocol):
     """Minimal propagation interface consumed by screening.py."""
 
     @property
     def num_objects(self) -> int: ...
 
-    def propagate_grid(
-        self, t0: datetime, offsets_s: FloatArray
-    ) -> tuple[FloatArray, FloatArray, IntArray]:
-        """Return (r_km, v_kms, errors) with shapes (N, T, 3), (N, T, 3), (N, T)."""
+    def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:
+        """Propagate all N objects onto coarse grid t0 + offsets_s (Stage 1 cKDTree)."""
         ...
 
     def propagate_pair(
         self, idx_a: int, idx_b: int, t0: datetime, offset_s: float
-    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, int, int]:
-        """Return (r_a, v_a, r_b, v_b, err_a, err_b) at t0 + offset_s."""
+    ) -> PairState:
+        """Propagate pair (idx_a, idx_b) at exact instant t0 + offset_s (Stage 2 brentq)."""
         ...
 ```
 

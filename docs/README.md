@@ -12,6 +12,7 @@ This directory contains the engineering documentation for **ORBITGUARD v1.0**, a
 | 4 | [`engineering_and_stack.md`](engineering_and_stack.md) | **Stack Wrapping & Engineering Standards:** How `python-sgp4`, `requests-cache`, `pydantic` v2, `scipy`, `pandas`, `plotly`, and `typer` are isolated behind thin module interfaces (`Propagator` protocol), plus packaging, `ruff`/`mypy --strict`, offline `pytest --disable-socket`, CI, and SHA-256 provenance rules. |
 | 5 | [`calculations_and_math.md`](calculations_and_math.md) | **Calculations & Mathematical Reference:** TEME invariance, WGS-72 constants, ~20.1 µs split-JD floor, SGP4 error codes, Stage 0 Hoots shell filter, Stage 1 non-skipping $R_{\text{coarse}}$, Stage 2 `brentq` TCA root-finding + RIC decomposition, and memory/runtime scaling arithmetic. |
 | 6 | [`sources_and_references.md`](sources_and_references.md) | **Data Sources, Oracles & Future Plans:** CelesTrak GP API rules (including July 11, 2026 5-digit NORAD exhaustion), Vallado `SGP4-VER.TLE` & SOCRATES Plus oracles, prior-art comparison, full academic/CCSDS citations, grounded post-v1.0 extensions (v1.1 Live 3D Web UI, v1.5/v2.0/v2.5), and permanent non-goals. |
+| 7 | [`debugging_and_profiling.md`](debugging_and_profiling.md) | **Debugging & Profiling Guide:** Logging conventions (`--verbose`/`--debug`), offline fixture workflow, `.vscode/launch.json`, and `cProfile`/`tracemalloc` usage. |
 
 ## Adaptable Iteration Plan & GitHub Backlog (`docs/plan/`)
 

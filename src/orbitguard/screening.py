@@ -145,7 +145,15 @@ def refine_interval(
             return None
         return _pair_encounter_from_state(idx_a, idx_b, t0, t_star, star_state)
 
-    # Fallback: bounded minimization of d^2(t), plus endpoint comparison.
+    # Exact stationary minimum landing directly on an interval endpoint.
+    if f_left == 0.0 and f_right > 0.0:
+        return _pair_encounter_from_state(idx_a, idx_b, t0, t_left_s, state_left)
+    if f_left < 0.0 and f_right == 0.0:
+        return _pair_encounter_from_state(idx_a, idx_b, t0, t_right_s, state_right)
+
+    # Fallback: check for a strictly interior local minimum (e.g., wide step with multiple extrema)
+    # via bounded minimization of d^2(t). Ignore monotonic endpoints (true window boundaries are
+    # handled explicitly in screen_pair).
     def dist_sq(t_s: float) -> float:
         st = propagator.propagate_pair(idx_a, idx_b, t0, float(t_s))
         if st.err_a != 0 or st.err_b != 0:
@@ -159,20 +167,16 @@ def refine_interval(
         method="bounded",
         options={"xatol": xtol},
     )
-    candidates: list[tuple[float, PairState]] = [
-        (t_left_s, state_left),
-        (t_right_s, state_right),
-    ]
     t_mid = float(res.x)
+    d2_left = float(np.dot(state_left.r_b - state_left.r_a, state_left.r_b - state_left.r_a))
+    d2_right = float(np.dot(state_right.r_b - state_right.r_a, state_right.r_b - state_right.r_a))
     mid_state = propagator.propagate_pair(idx_a, idx_b, t0, t_mid)
-    if mid_state.err_a == 0 and mid_state.err_b == 0:
-        candidates.append((t_mid, mid_state))
-
-    best_t, best_state = min(
-        candidates,
-        key=lambda item: float(np.dot(item[1].r_b - item[1].r_a, item[1].r_b - item[1].r_a)),
-    )
-    return _pair_encounter_from_state(idx_a, idx_b, t0, best_t, best_state)
+    if mid_state.err_a != 0 or mid_state.err_b != 0:
+        return None
+    d2_mid = float(np.dot(mid_state.r_b - mid_state.r_a, mid_state.r_b - mid_state.r_a))
+    if d2_mid < min(d2_left, d2_right):
+        return _pair_encounter_from_state(idx_a, idx_b, t0, t_mid, mid_state)
+    return None
 
 
 def build_time_grid(config: ScreeningConfig) -> FloatArray:

@@ -55,7 +55,8 @@ def test_refine_interval_fallback_and_error_handling() -> None:
     t0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
     r_a0 = np.array([6878.135, 0.0, 0.0], dtype=np.float64)
     v_a = np.array([0.0, 7.5, 0.0], dtype=np.float64)
-    # Monotonically receding pair -> no sign change, exercises minimize_scalar fallback.
+    # Monotonically receding pair has no interior local minimum -> refine_interval returns None
+    # (window-start boundary is handled explicitly by screen_pair).
     prop = AnalyticalPropagator(
         [
             LinearOrbit(r0_km=r_a0, v0_kms=v_a),
@@ -64,10 +65,12 @@ def test_refine_interval_fallback_and_error_handling() -> None:
             ),
         ]
     )
-    enc = refine_interval(prop, 0, 1, t0, 0.0, 30.0)
-    assert enc is not None
-    assert enc.tca_offset_s == pytest.approx(0.0, abs=1e-4)
-    assert enc.miss_distance_km == pytest.approx(np.sqrt(2.0), abs=1e-6)
+    assert refine_interval(prop, 0, 1, t0, 0.0, 30.0) is None
+    cfg = ScreeningConfig(t_start=t0, t_end=t0 + timedelta(seconds=30), coarse_step_s=30.0)
+    boundary_hits = screen_pair(prop, 0, 1, cfg)
+    assert len(boundary_hits) == 1
+    assert boundary_hits[0].tca_offset_s == pytest.approx(0.0, abs=1e-4)
+    assert boundary_hits[0].miss_distance_km == pytest.approx(np.sqrt(2.0), abs=1e-6)
 
     class ErrorPropagator:
         @property

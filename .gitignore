@@ -27,8 +27,9 @@ data/cache/
 data/snapshots/*
 !data/snapshots/.gitkeep
 
-# Local outputs
+# Local outputs & personal scratch notebooks
 outputs/
+experiments/
 *.html
 
 # OS & editor files

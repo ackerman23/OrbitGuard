@@ -92,6 +92,63 @@ def test_refine_interval_fallback_and_error_handling() -> None:
     assert refine_interval(ErrorPropagator(), 0, 1, t0, 0.0, 30.0) is None
 
 
+def test_refine_interval_stationary_left_maximum_uses_interior_root() -> None:
+    t0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    ra = 6878.135
+    rb = ra + 500.0
+    prop = AnalyticalPropagator(
+        [
+            CircularOrbit(radius_km=rb, inclination_rad=np.pi / 2, raan_rad=0.0, u0_rad=-np.pi),
+            CircularOrbit(radius_km=ra, inclination_rad=np.pi / 2, raan_rad=np.pi, u0_rad=-np.pi),
+        ]
+    )
+
+    cfg = ScreeningConfig(
+        t_start=t0,
+        t_end=t0 + timedelta(seconds=2000),
+        coarse_step_s=30.0,
+        threshold_km=1500.0,
+    )
+    hits = screen_pair(prop, 0, 1, cfg)
+
+    assert len(hits) == 1
+    assert hits[0].tca_offset_s == pytest.approx(1493.869158, abs=0.01)
+    assert hits[0].miss_distance_km == pytest.approx(500.0, abs=1e-4)
+
+
+def test_refine_interval_stationary_right_endpoint_minimum() -> None:
+    t0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+
+    class RightMinimumPropagator:
+        @property
+        def num_objects(self) -> int:
+            return 2
+
+        def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:
+            n = len(offsets_s)
+            r = np.zeros((2, n, 3), dtype=np.float64)
+            v = np.zeros((2, n, 3), dtype=np.float64)
+            r[0, :, 0] = 6878.135
+            r[1, :, 1] = offsets_s - 30.0
+            r[1, :, 0] = 6879.135
+            v[1, :, 1] = 1.0
+            return GridState(r=r, v=v, errors=np.zeros((2, n), dtype=np.int32))
+
+        def propagate_pair(
+            self, idx_a: int, idx_b: int, t0: datetime, offset_s: float
+        ) -> PairState:
+            r_a = np.array([6878.135, 0.0, 0.0], dtype=np.float64)
+            v_a = np.array([0.0, 7.5, 0.0], dtype=np.float64)
+            r_b = np.array([6879.135, float(offset_s) - 30.0, 0.0], dtype=np.float64)
+            v_b = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            return PairState(r_a, v_a, r_b, v_b, err_a=0, err_b=0)
+
+    enc = refine_interval(RightMinimumPropagator(), 0, 1, t0, 0.0, 60.0)
+    assert enc is not None
+    assert enc.tca_offset_s == pytest.approx(30.0, abs=1e-4)
+    assert enc.miss_distance_km == pytest.approx(1.0, abs=1e-6)
+
+
 def test_screen_pair_circular_leo_crossing_and_boundary_dedup() -> None:
     # Two 500 km circular polar orbits (i=90 deg, RAAN=0 vs 180 deg) crossing near north pole
     # with radial offset = 1.5 km, landing strictly on a coarse grid boundary t* = 30.0 s.

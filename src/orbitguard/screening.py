@@ -126,8 +126,34 @@ def refine_interval(
     f_left = _range_rate_numerator(state_left)
     f_right = _range_rate_numerator(state_right)
 
-    if f_left < 0.0 and f_right > 0.0:
+    candidates: list[tuple[float, PairState]] = []
+    span_s = t_right_s - t_left_s
+    if span_s <= 0.0:
+        return None
+    near_s = min(span_s / 4.0, max(xtol * 10.0, span_s * 1e-6))
+    zero_tol = 1e-8
+
+    effective_left = f_left
+    effective_right = f_right
+
+    if abs(f_left) <= zero_tol:
+        left_near = propagator.propagate_pair(idx_a, idx_b, t0, t_left_s + near_s)
+        if left_near.err_a == 0 and left_near.err_b == 0:
+            effective_left = _range_rate_numerator(left_near)
+            if effective_left > zero_tol:
+                candidates.append((t_left_s, state_left))
+
+    if abs(f_right) <= zero_tol:
+        right_near = propagator.propagate_pair(idx_a, idx_b, t0, t_right_s - near_s)
+        if right_near.err_a == 0 and right_near.err_b == 0:
+            effective_right = _range_rate_numerator(right_near)
+            if effective_right < -zero_tol:
+                candidates.append((t_right_s, state_right))
+
+    if effective_left < -zero_tol and effective_right > zero_tol:
         errored = False
+        brent_left = t_left_s + near_s if abs(f_left) <= zero_tol else t_left_s
+        brent_right = t_right_s - near_s if abs(f_right) <= zero_tol else t_right_s
 
         def range_rate(t_s: float) -> float:
             nonlocal errored
@@ -137,15 +163,19 @@ def refine_interval(
                 return 0.0
             return _range_rate_numerator(st)
 
-        t_star = float(brentq(range_rate, t_left_s, t_right_s, xtol=xtol))
-        if errored:
-            return None
-        star_state = propagator.propagate_pair(idx_a, idx_b, t0, t_star)
-        if star_state.err_a != 0 or star_state.err_b != 0:
-            return None
-        return _pair_encounter_from_state(idx_a, idx_b, t0, t_star, star_state)
+        try:
+            t_star = float(brentq(range_rate, brent_left, brent_right, xtol=xtol))
+        except ValueError:
+            t_star = None
+        if t_star is None:
+            pass
+        elif not errored:
+            star_state = propagator.propagate_pair(idx_a, idx_b, t0, t_star)
+            if star_state.err_a == 0 and star_state.err_b == 0:
+                candidates.append((t_star, star_state))
 
-    # Fallback: bounded minimization of d^2(t), plus endpoint comparison.
+    # Fallback: check for a strictly interior local minimum (e.g., wide step with multiple extrema)
+    # via bounded minimization of d^2(t). Monotonic endpoints are handled by screen_pair.
     def dist_sq(t_s: float) -> float:
         st = propagator.propagate_pair(idx_a, idx_b, t0, float(t_s))
         if st.err_a != 0 or st.err_b != 0:
@@ -159,19 +189,32 @@ def refine_interval(
         method="bounded",
         options={"xatol": xtol},
     )
-    candidates: list[tuple[float, PairState]] = [
-        (t_left_s, state_left),
-        (t_right_s, state_right),
-    ]
     t_mid = float(res.x)
-    mid_state = propagator.propagate_pair(idx_a, idx_b, t0, t_mid)
-    if mid_state.err_a == 0 and mid_state.err_b == 0:
-        candidates.append((t_mid, mid_state))
+    d2_left = float(np.dot(state_left.r_b - state_left.r_a, state_left.r_b - state_left.r_a))
+    d2_right = float(np.dot(state_right.r_b - state_right.r_a, state_right.r_b - state_right.r_a))
+    candidate_mid_state_raw = propagator.propagate_pair(idx_a, idx_b, t0, t_mid)
+    candidate_mid_state: PairState | None = None
+    if candidate_mid_state_raw.err_a == 0 and candidate_mid_state_raw.err_b == 0:
+        candidate_mid_state = candidate_mid_state_raw
+    if candidate_mid_state is not None:
+        d2_mid = float(
+            np.dot(
+                candidate_mid_state.r_b - candidate_mid_state.r_a,
+                candidate_mid_state.r_b - candidate_mid_state.r_a,
+            )
+        )
+        if d2_mid < min(d2_left, d2_right):
+            candidates.append((t_mid, candidate_mid_state))
 
-    best_t, best_state = min(
-        candidates,
-        key=lambda item: float(np.dot(item[1].r_b - item[1].r_a, item[1].r_b - item[1].r_a)),
-    )
+    if not candidates:
+        return None
+
+    def candidate_d2(item: tuple[float, PairState]) -> float:
+        _, state = item
+        r_rel = state.r_b - state.r_a
+        return float(np.dot(r_rel, r_rel))
+
+    best_t, best_state = min(candidates, key=candidate_d2)
     return _pair_encounter_from_state(idx_a, idx_b, t0, best_t, best_state)
 
 

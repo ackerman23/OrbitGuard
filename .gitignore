@@ -29,7 +29,8 @@ data/snapshots/*
 
 # Local outputs & personal scratch notebooks
 outputs/
-experiments/
+experiments/*
+!experiments/03_stationary_endpoint_regression.ipynb
 *.html
 
 # OS & editor files

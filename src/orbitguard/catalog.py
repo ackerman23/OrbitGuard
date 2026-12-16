@@ -1,1 +1,323 @@
 """CelesTrak OMM JSON/CSV acquisition, 2-hour SQLite caching, and immutable SHA-256 snapshots."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal, Protocol
+
+import requests
+import requests_cache
+from pydantic import ValidationError
+
+from orbitguard import __version__
+from orbitguard.models import OMMRecord, SnapshotManifest
+
+logger = logging.getLogger(__name__)
+
+CELESTRAK_GP_BASE_URL = "https://celestrak.org/NORAD/elements/gp.php"
+DEFAULT_CACHE_TTL_HOURS = 2.0
+DEFAULT_USER_AGENT = f"OrbitGuard/{__version__} (+https://github.com/ackerman23/OrbitGuard)"
+
+CatalogFormat = Literal["json", "csv"]
+
+
+class CatalogFetchError(RuntimeError):
+    """Raised when fetching orbital elements from CelesTrak fails or returns non-200."""
+
+    def __init__(self, message: str, *, url: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.url = url
+        self.status_code = status_code
+
+
+class SnapshotLoadError(ValueError):
+    """Raised when a local snapshot directory or file is missing, unreadable, or corrupted."""
+
+
+class _HTTPResponse(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    @property
+    def content(self) -> bytes: ...
+
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+
+
+class _HTTPSession(Protocol):
+    def get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> _HTTPResponse: ...
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogLoadResult:
+    """Result of parsing/loading a CelesTrak OMM catalog with validation & stale diagnostics."""
+
+    records: list[OMMRecord]
+    raw_sha256: str
+    manifest: SnapshotManifest | None = None
+    rejected_count: int = 0
+    rejected_reasons: tuple[str, ...] = ()
+    stale_count: int = 0
+
+
+def build_celestrak_url(group: str, fmt: CatalogFormat = "json") -> str:
+    """Build a CelesTrak GP query URL with uppercase query parameters."""
+    cleaned_group = group.strip()
+    if not cleaned_group:
+        msg = "CelesTrak group name must be non-empty"
+        raise ValueError(msg)
+    return f"{CELESTRAK_GP_BASE_URL}?GROUP={cleaned_group}&FORMAT={fmt}"
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return the lowercase 64-char SHA-256 hex digest of raw bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def create_cached_session(
+    cache_path: Path = Path("data/cache/celestrak"),
+    *,
+    ttl_hours: float = DEFAULT_CACHE_TTL_HOURS,
+) -> requests_cache.CachedSession:
+    """Create a SQLite-backed CachedSession respecting CelesTrak's 2-hour GP update policy."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    return requests_cache.CachedSession(
+        cache_name=str(cache_path),
+        backend="sqlite",
+        expire_after=timedelta(hours=ttl_hours),
+        allowable_codes=(200,),
+    )
+
+
+def parse_omm_bytes(
+    raw_bytes: bytes,
+    fmt: CatalogFormat,
+    *,
+    ref_time: datetime | None = None,
+    max_element_age_days: float = 7.0,
+) -> CatalogLoadResult:
+    """Parse raw OMM JSON or CSV bytes into validated OMMRecord objects (sgp4-free)."""
+    digest = sha256_bytes(raw_bytes)
+    text = raw_bytes.decode("utf-8-sig")
+
+    raw_rows: list[object]
+    if fmt == "json":
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            msg = f"Invalid OMM JSON payload: {exc}"
+            raise SnapshotLoadError(msg) from exc
+        if not isinstance(decoded, list):
+            msg = "Expected OMM JSON payload to be a JSON array of records"
+            raise SnapshotLoadError(msg)
+        raw_rows = decoded
+    elif fmt == "csv":
+        reader = csv.DictReader(io.StringIO(text))
+        if reader.fieldnames is None:
+            msg = "Empty or headerless OMM CSV payload"
+            raise SnapshotLoadError(msg)
+        raw_rows = [dict(row) for row in reader]
+    else:
+        msg = f"Unsupported OMM format: {fmt!r}"
+        raise ValueError(msg)
+
+    records: list[OMMRecord] = []
+    rejected_reasons: list[str] = []
+    for idx, row in enumerate(raw_rows):
+        if not isinstance(row, dict):
+            reason = f"row {idx}: expected object, got {type(row).__name__}"
+            logger.warning("Skipping malformed OMM record (%s)", reason)
+            rejected_reasons.append(reason)
+            continue
+        try:
+            records.append(OMMRecord.model_validate(row))
+        except ValidationError as exc:
+            first_err = exc.errors()[0]
+            loc = ".".join(str(part) for part in first_err.get("loc", ()))
+            reason = f"row {idx} ({loc}): {first_err.get('msg', 'validation error')}"
+            logger.warning("Skipping invalid OMM record (%s)", reason)
+            rejected_reasons.append(reason)
+
+    check_time = ref_time if ref_time is not None else datetime.now(UTC)
+    stale_count = sum(1 for rec in records if rec.is_stale(check_time, max_element_age_days))
+    if stale_count > 0:
+        logger.warning(
+            "%d of %d OMM records exceed max_element_age_days=%.1f relative to %s",
+            stale_count,
+            len(records),
+            max_element_age_days,
+            check_time.isoformat(),
+        )
+
+    return CatalogLoadResult(
+        records=records,
+        raw_sha256=digest,
+        rejected_count=len(rejected_reasons),
+        rejected_reasons=tuple(rejected_reasons),
+        stale_count=stale_count,
+    )
+
+
+def fetch_snapshot(
+    group: str,
+    fmt: CatalogFormat = "json",
+    *,
+    snapshot_root: Path = Path("data/snapshots"),
+    cache_path: Path = Path("data/cache/celestrak"),
+    ttl_hours: float = DEFAULT_CACHE_TTL_HOURS,
+    timeout_s: float = 30.0,
+    session: _HTTPSession | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[Path, SnapshotManifest]:
+    """Fetch a CelesTrak GP group and write an immutable raw file + SHA-256 manifest.
+
+    Enforces a single request with zero automatic retries: HTTP 403/429 or any non-200
+    status immediately raises CatalogFetchError to respect CelesTrak's firewall policy.
+    """
+    url = build_celestrak_url(group=group, fmt=fmt)
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept-Encoding": "gzip",
+    }
+
+    owns_session = session is None
+    http_session: _HTTPSession = (
+        create_cached_session(cache_path=cache_path, ttl_hours=ttl_hours)
+        if session is None
+        else session
+    )
+    try:
+        try:
+            response = http_session.get(url, headers=headers, timeout=timeout_s)
+        except requests.RequestException as exc:
+            msg = f"Network error fetching {url}: {exc}"
+            raise CatalogFetchError(msg, url=url, status_code=None) from exc
+    finally:
+        if owns_session and isinstance(http_session, requests.Session):
+            http_session.close()
+
+    if response.status_code != 200:
+        hint = (
+            " CelesTrak enforces automated ~2-hour IP blocks on rapid polling; "
+            "do not retry—use a cached --snapshot instead."
+            if response.status_code in (403, 429)
+            else ""
+        )
+        msg = f"CelesTrak returned HTTP {response.status_code} for {url}.{hint}"
+        logger.error(msg)
+        raise CatalogFetchError(msg, url=url, status_code=response.status_code)
+
+    raw_bytes = response.content
+    fetched_utc = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    parsed = parse_omm_bytes(raw_bytes, fmt=fmt, ref_time=fetched_utc)
+
+    safe_group = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in group.strip())
+    stamp = fetched_utc.strftime("%Y%m%dT%H%M%SZ")
+    snap_dir = snapshot_root / f"{stamp}_{safe_group}"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_file = snap_dir / f"raw.{fmt}"
+    raw_file.write_bytes(raw_bytes)
+
+    manifest = SnapshotManifest(
+        source_url=url,
+        fetched_utc=fetched_utc,
+        format=fmt,
+        sha256=parsed.raw_sha256,
+        record_count=len(parsed.records),
+        http_etag=response.headers.get("ETag"),
+        orbitguard_version=__version__,
+    )
+    (snap_dir / "manifest.json").write_text(
+        manifest.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    logger.info(
+        "Wrote snapshot %s (%d valid, %d rejected, sha256=%s)",
+        snap_dir,
+        len(parsed.records),
+        parsed.rejected_count,
+        parsed.raw_sha256[:12],
+    )
+    return snap_dir, manifest
+
+
+def load_snapshot(
+    path: Path | str,
+    *,
+    ref_time: datetime | None = None,
+    max_element_age_days: float = 7.0,
+    verify_checksum: bool = True,
+) -> CatalogLoadResult:
+    """Load an immutable snapshot directory (raw.* + manifest.json) or direct OMM JSON/CSV file."""
+    target = Path(path)
+    if not target.exists():
+        msg = f"Snapshot path does not exist: {target}"
+        raise SnapshotLoadError(msg)
+
+    if target.is_dir():
+        manifest_path = target / "manifest.json"
+        if not manifest_path.is_file():
+            msg = f"Snapshot directory missing manifest.json: {target}"
+            raise SnapshotLoadError(msg)
+        try:
+            manifest = SnapshotManifest.model_validate_json(
+                manifest_path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValidationError, ValueError) as exc:
+            msg = f"Invalid manifest.json in {target}: {exc}"
+            raise SnapshotLoadError(msg) from exc
+
+        raw_path = target / f"raw.{manifest.format}"
+        if not raw_path.is_file():
+            msg = f"Snapshot directory missing {raw_path.name}: {target}"
+            raise SnapshotLoadError(msg)
+
+        raw_bytes = raw_path.read_bytes()
+        actual_sha = sha256_bytes(raw_bytes)
+        if verify_checksum and actual_sha != manifest.sha256:
+            msg = f"SHA-256 mismatch for {raw_path}: expected {manifest.sha256}, got {actual_sha}"
+            raise SnapshotLoadError(msg)
+
+        parsed = parse_omm_bytes(
+            raw_bytes,
+            fmt=manifest.format,
+            ref_time=ref_time,
+            max_element_age_days=max_element_age_days,
+        )
+        return CatalogLoadResult(
+            records=parsed.records,
+            raw_sha256=parsed.raw_sha256,
+            manifest=manifest,
+            rejected_count=parsed.rejected_count,
+            rejected_reasons=parsed.rejected_reasons,
+            stale_count=parsed.stale_count,
+        )
+
+    suffix = target.suffix.lower().lstrip(".")
+    if suffix not in ("json", "csv"):
+        msg = f"Unsupported direct catalog file extension '.{suffix}'; expected .json or .csv"
+        raise SnapshotLoadError(msg)
+    fmt: CatalogFormat = "json" if suffix == "json" else "csv"
+    return parse_omm_bytes(
+        target.read_bytes(),
+        fmt=fmt,
+        ref_time=ref_time,
+        max_element_age_days=max_element_age_days,
+    )

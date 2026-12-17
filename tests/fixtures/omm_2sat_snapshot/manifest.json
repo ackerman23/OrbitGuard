@@ -1,0 +1,9 @@
+{
+  "source_url": "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json",
+  "fetched_utc": "2026-12-10T12:00:00Z",
+  "format": "json",
+  "sha256": "7b6c82d787dc6d6d4468a1c3de4e09f7c03784305e8f247dc27d7ed696fd52ce",
+  "record_count": 2,
+  "http_etag": "\"fixture-2sat-v1\"",
+  "orbitguard_version": "0.1.0"
+}

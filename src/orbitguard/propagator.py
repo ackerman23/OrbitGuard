@@ -134,11 +134,16 @@ class SGP4Propagator:
         """Number of space objects loaded in this propagator."""
         return len(self._sats)
 
-    def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:
-        """Propagate all N objects onto coarse grid t0 + offsets_s in TEME (km, km/s)."""
-        offsets_arr = np.asarray(offsets_s, dtype=np.float64)
-        jd, fr = _split_jd(t0, offsets_arr)
-        e, r, v = self._sat_array.sgp4(jd, fr)
+    def epoch_jd(self, idx: int = 0) -> tuple[float, float]:
+        """Return exact SGP4 split-JD epoch (jdsatepoch, jdsatepochF) for object idx."""
+        sat = self._sats[idx]
+        return float(sat.jdsatepoch), float(sat.jdsatepochF)
+
+    def propagate_jd(self, jd: FloatArray, fr: FloatArray) -> GridState:
+        """Propagate all N objects at exact split Julian Dates (jd, fr) in TEME (km, km/s)."""
+        jd_arr = np.asarray(jd, dtype=np.float64)
+        fr_arr = np.asarray(fr, dtype=np.float64)
+        e, r, v = self._sat_array.sgp4(jd_arr, fr_arr)
 
         errors = np.asarray(e, dtype=np.int32)
         r_arr = np.asarray(r, dtype=np.float64)
@@ -158,6 +163,12 @@ class SGP4Propagator:
             )
 
         return GridState(r=r_arr, v=v_arr, errors=errors)
+
+    def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:
+        """Propagate all N objects onto coarse grid t0 + offsets_s in TEME (km, km/s)."""
+        offsets_arr = np.asarray(offsets_s, dtype=np.float64)
+        jd, fr = _split_jd(t0, offsets_arr)
+        return self.propagate_jd(jd, fr)
 
     def propagate_pair(
         self,

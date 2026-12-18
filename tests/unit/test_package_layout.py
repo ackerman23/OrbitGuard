@@ -6,7 +6,7 @@ from pathlib import Path
 import orbitguard
 
 SRC_DIR = Path(__file__).resolve().parents[2] / "src" / "orbitguard"
-FORBIDDEN_CORE_IMPORTS = {"requests", "requests_cache", "plotly", "typer"}
+FORBIDDEN_CORE_IMPORTS = {"requests", "requests_cache", "plotly", "typer", "pandas"}
 
 
 def _imported_top_level_modules(file_path: Path) -> set[str]:
@@ -31,3 +31,4 @@ def test_core_modules_have_no_io_or_ui_imports() -> None:
         imports = _imported_top_level_modules(SRC_DIR / module_name)
         overlap = imports & FORBIDDEN_CORE_IMPORTS
         assert not overlap, f"{module_name} must not import {sorted(overlap)}"
+    assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "screening.py")

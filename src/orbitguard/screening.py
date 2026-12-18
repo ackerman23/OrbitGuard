@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import logging
+import resource
+import sys
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
+from numpy.typing import NDArray
 from scipy.optimize import brentq, minimize_scalar
+from scipy.spatial import cKDTree
 
-from orbitguard.models import ScreeningConfig
-from orbitguard.propagator import FloatArray, PairState, Propagator
+from orbitguard.models import ConjunctionCandidate, ObjectSummary, OMMRecord, ScreeningConfig
+from orbitguard.propagator import FloatArray, GridState, PairState, Propagator
 
 logger = logging.getLogger(__name__)
+
+MU_WGS72_KM3_S2: float = 398600.8
+BoolArray = NDArray[np.bool_]
+IntPArray = NDArray[np.intp]
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +108,8 @@ def refine_interval(
     t_right_s: float,
     *,
     xtol: float = 1e-4,
+    state_left: PairState | None = None,
+    state_right: PairState | None = None,
 ) -> PairEncounter | None:
     """Refine closest approach on [t_left_s, t_right_s] using live propagator states.
 
@@ -106,8 +118,10 @@ def refine_interval(
     minimize_scalar on d^2(t) otherwise. Returns None if any evaluation reports
     a non-zero propagator error code.
     """
-    state_left = propagator.propagate_pair(idx_a, idx_b, t0, t_left_s)
-    state_right = propagator.propagate_pair(idx_a, idx_b, t0, t_right_s)
+    if state_left is None:
+        state_left = propagator.propagate_pair(idx_a, idx_b, t0, t_left_s)
+    if state_right is None:
+        state_right = propagator.propagate_pair(idx_a, idx_b, t0, t_right_s)
     if (
         state_left.err_a != 0
         or state_left.err_b != 0
@@ -257,8 +271,19 @@ def deduplicate_encounters(
                 merged.append(enc)
         deduped.extend(merged)
 
-    deduped.sort(key=lambda e: (e.miss_distance_km, e.tca_offset_s))
+    deduped.sort(key=lambda e: (e.miss_distance_km, e.tca_offset_s, e.idx_a, e.idx_b))
     return deduped
+
+
+def _pair_state_from_grid(grid: GridState, idx_a: int, idx_b: int, k: int) -> PairState:
+    return PairState(
+        r_a=grid.r[idx_a, k],
+        v_a=grid.v[idx_a, k],
+        r_b=grid.r[idx_b, k],
+        v_b=grid.v[idx_b, k],
+        err_a=int(grid.errors[idx_a, k]),
+        err_b=int(grid.errors[idx_b, k]),
+    )
 
 
 def screen_pair(
@@ -303,6 +328,8 @@ def screen_pair(
             float(offsets_s[k]),
             float(offsets_s[k + 1]),
             xtol=xtol,
+            state_left=_pair_state_from_grid(grid, idx_a, idx_b, k),
+            state_right=_pair_state_from_grid(grid, idx_a, idx_b, k + 1),
         )
         if enc is not None and enc.miss_distance_km <= thresh:
             raw_hits.append(enc)
@@ -328,3 +355,351 @@ def screen_pair(
             )
 
     return deduplicate_encounters(raw_hits, tol_s=dedup_tol_s)
+
+
+def compute_apsis_bounds(records: Sequence[OMMRecord]) -> tuple[FloatArray, FloatArray]:
+    """Compute perigee and apogee radii (km) from OMM mean motion & eccentricity."""
+    if not records:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty.copy()
+
+    n_rad_s = np.array([rec.MEAN_MOTION for rec in records], dtype=np.float64) * (
+        2.0 * np.pi / 86400.0
+    )
+    ecc = np.array([rec.ECCENTRICITY for rec in records], dtype=np.float64)
+    semi_major_km = np.cbrt(MU_WGS72_KM3_S2 / (n_rad_s * n_rad_s))
+    r_perigee = semi_major_km * (1.0 - ecc)
+    r_apogee = semi_major_km * (1.0 + ecc)
+    return r_perigee, r_apogee
+
+
+def build_hoots_mask(
+    records: Sequence[OMMRecord],
+    threshold_km: float,
+    shell_margin_km: float = 50.0,
+) -> BoolArray:
+    """Return symmetric (N, N) boolean mask of pairs surviving Stage 0 Hoots shell filter."""
+    r_p, r_a = compute_apsis_bounds(records)
+    max_rp = np.maximum(r_p[:, None], r_p[None, :])
+    min_ra = np.minimum(r_a[:, None], r_a[None, :])
+    allowed: BoolArray = (max_rp - min_ra) <= (threshold_km + shell_margin_km)
+    np.fill_diagonal(allowed, False)
+    return allowed
+
+
+@dataclass(frozen=True, slots=True)
+class ScreeningStats:
+    """Execution diagnostics and provenance counters for a catalog screening run."""
+
+    num_objects: int
+    num_epochs: int
+    total_pairs: int
+    hoots_pairs_surviving: int
+    hoots_pairs_pruned: int
+    coarse_candidate_intervals: int
+    refined_encounters: int
+    errored_grid_states: int
+    grid_propagations: int
+    refinement_pair_calls: int
+    total_propagations: int
+    wall_time_s: float
+    peak_rss_mb: float
+
+
+@dataclass(frozen=True, slots=True)
+class ScreeningResult:
+    """Output of multi-satellite catalog screening: encounters + run diagnostics."""
+
+    encounters: list[PairEncounter]
+    stats: ScreeningStats
+
+
+class _CountingPropagator:
+    """Lightweight Propagator wrapper that counts live propagate_pair calls."""
+
+    def __init__(self, inner: Propagator) -> None:
+        self._inner = inner
+        self.pair_calls = 0
+
+    @property
+    def num_objects(self) -> int:
+        return self._inner.num_objects
+
+    def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:
+        return self._inner.propagate_grid(t0, offsets_s)
+
+    def propagate_pair(
+        self,
+        idx_a: int,
+        idx_b: int,
+        t0: datetime,
+        offset_s: float,
+    ) -> PairState:
+        self.pair_calls += 1
+        return self._inner.propagate_pair(idx_a, idx_b, t0, offset_s)
+
+
+def _peak_rss_mb() -> float:
+    """Return process peak resident set size in MiB across macOS and Linux."""
+    ru_maxrss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    if sys.platform == "darwin":
+        return ru_maxrss / (1024.0 * 1024.0)
+    return ru_maxrss / 1024.0
+
+
+def _query_epoch_pairs(
+    grid: GridState,
+    epoch_idx: int,
+    r_coarse_km: float,
+    allowed_mask: BoolArray | None,
+) -> IntPArray:
+    """Run Stage 1 cKDTree.query_pairs at epoch_idx, skipping errored/NaN states."""
+    err_k = grid.errors[:, epoch_idx]
+    if np.any(err_k != 0):
+        valid_idx = np.flatnonzero(err_k == 0)
+        if len(valid_idx) < 2:
+            return np.empty((0, 2), dtype=np.intp)
+        local_pairs = np.asarray(
+            cKDTree(grid.r[valid_idx, epoch_idx, :]).query_pairs(
+                r=r_coarse_km,
+                output_type="ndarray",
+            ),
+            dtype=np.intp,
+        )
+        if len(local_pairs) == 0:
+            return np.empty((0, 2), dtype=np.intp)
+        pairs: IntPArray = valid_idx[local_pairs]
+    else:
+        pairs = np.asarray(
+            cKDTree(grid.r[:, epoch_idx, :]).query_pairs(
+                r=r_coarse_km,
+                output_type="ndarray",
+            ),
+            dtype=np.intp,
+        )
+        if len(pairs) == 0:
+            return np.empty((0, 2), dtype=np.intp)
+
+    # Canonicalize so idx_a < idx_b and apply Stage 0 Hoots mask.
+    lo = np.minimum(pairs[:, 0], pairs[:, 1])
+    hi = np.maximum(pairs[:, 0], pairs[:, 1])
+    pairs = np.column_stack((lo, hi))
+    if allowed_mask is not None:
+        pairs = pairs[allowed_mask[pairs[:, 0], pairs[:, 1]]]
+    return pairs
+
+
+def screen_catalog(
+    propagator: Propagator,
+    config: ScreeningConfig,
+    records: Sequence[OMMRecord] | None = None,
+    *,
+    xtol: float = 1e-4,
+    dedup_tol_s: float = 1e-2,
+) -> ScreeningResult:
+    """Screen all object pairs in propagator using Stage 0 Hoots, Stage 1 cKDTree, Stage 2 TCA."""
+    t_wall_start = time.perf_counter()
+    n_obj = propagator.num_objects
+    if records is not None and len(records) != n_obj:
+        msg = f"records length ({len(records)}) does not match propagator.num_objects ({n_obj})"
+        raise ValueError(msg)
+
+    offsets_s = build_time_grid(config)
+    n_epochs = len(offsets_s)
+    total_pairs = n_obj * (n_obj - 1) // 2
+
+    if records is not None and n_obj >= 2:
+        hoots_mask = build_hoots_mask(
+            records,
+            threshold_km=config.threshold_km,
+            shell_margin_km=config.shell_margin_km,
+        )
+        allowed_mask: BoolArray | None = hoots_mask
+        hoots_surviving = int(np.count_nonzero(np.triu(hoots_mask, k=1)))
+        hoots_pruned = total_pairs - hoots_surviving
+    else:
+        allowed_mask = None
+        hoots_surviving = total_pairs
+        hoots_pruned = 0
+
+    grid = propagator.propagate_grid(config.t_start, offsets_s)
+    errored_states = int(np.count_nonzero(grid.errors != 0))
+    grid_props = n_obj * n_epochs
+
+    if n_obj < 2 or hoots_surviving == 0:
+        wall_s = time.perf_counter() - t_wall_start
+        return ScreeningResult(
+            encounters=[],
+            stats=ScreeningStats(
+                num_objects=n_obj,
+                num_epochs=n_epochs,
+                total_pairs=total_pairs,
+                hoots_pairs_surviving=hoots_surviving,
+                hoots_pairs_pruned=hoots_pruned,
+                coarse_candidate_intervals=0,
+                refined_encounters=0,
+                errored_grid_states=errored_states,
+                grid_propagations=grid_props,
+                refinement_pair_calls=0,
+                total_propagations=grid_props,
+                wall_time_s=wall_s,
+                peak_rss_mb=_peak_rss_mb(),
+            ),
+        )
+
+    r_coarse = config.coarse_radius_km
+    thresh = config.threshold_km
+    flagged_intervals: set[tuple[int, int, int]] = set()
+    pairs_first = np.empty((0, 2), dtype=np.intp)
+    pairs_last = np.empty((0, 2), dtype=np.intp)
+
+    for k in range(n_epochs):
+        pairs_k = _query_epoch_pairs(grid, k, r_coarse, allowed_mask)
+        if k == 0:
+            pairs_first = pairs_k
+        if k == n_epochs - 1:
+            pairs_last = pairs_k
+
+        for idx_a_raw, idx_b_raw in pairs_k:
+            idx_a = int(idx_a_raw)
+            idx_b = int(idx_b_raw)
+            if k > 0 and grid.errors[idx_a, k - 1] == 0 and grid.errors[idx_b, k - 1] == 0:
+                flagged_intervals.add((idx_a, idx_b, k - 1))
+            if (
+                k < n_epochs - 1
+                and grid.errors[idx_a, k + 1] == 0
+                and grid.errors[idx_b, k + 1] == 0
+            ):
+                flagged_intervals.add((idx_a, idx_b, k))
+
+    counting_prop = _CountingPropagator(propagator)
+    raw_hits: list[PairEncounter] = []
+    for idx_a, idx_b, k in sorted(flagged_intervals):
+        enc = refine_interval(
+            counting_prop,
+            idx_a,
+            idx_b,
+            config.t_start,
+            float(offsets_s[k]),
+            float(offsets_s[k + 1]),
+            xtol=xtol,
+            state_left=_pair_state_from_grid(grid, idx_a, idx_b, k),
+            state_right=_pair_state_from_grid(grid, idx_a, idx_b, k + 1),
+        )
+        if enc is not None and enc.miss_distance_km <= thresh:
+            raw_hits.append(enc)
+
+    # Window boundary checks (t_start receding, t_end approaching).
+    for idx_a_raw, idx_b_raw in pairs_first:
+        idx_a = int(idx_a_raw)
+        idx_b = int(idx_b_raw)
+        st0 = _pair_state_from_grid(grid, idx_a, idx_b, 0)
+        if (
+            st0.err_a == 0
+            and st0.err_b == 0
+            and float(np.linalg.norm(st0.r_b - st0.r_a)) <= thresh
+            and _range_rate_numerator(st0) >= 0.0
+        ):
+            raw_hits.append(
+                _pair_encounter_from_state(idx_a, idx_b, config.t_start, float(offsets_s[0]), st0)
+            )
+
+    last = n_epochs - 1
+    if last > 0:
+        for idx_a_raw, idx_b_raw in pairs_last:
+            idx_a = int(idx_a_raw)
+            idx_b = int(idx_b_raw)
+            st_end = _pair_state_from_grid(grid, idx_a, idx_b, last)
+            if (
+                st_end.err_a == 0
+                and st_end.err_b == 0
+                and float(np.linalg.norm(st_end.r_b - st_end.r_a)) <= thresh
+                and _range_rate_numerator(st_end) <= 0.0
+            ):
+                raw_hits.append(
+                    _pair_encounter_from_state(
+                        idx_a, idx_b, config.t_start, float(offsets_s[last]), st_end
+                    )
+                )
+
+    encounters = deduplicate_encounters(raw_hits, tol_s=dedup_tol_s)
+    wall_s = time.perf_counter() - t_wall_start
+    total_props = grid_props + 2 * counting_prop.pair_calls
+    stats = ScreeningStats(
+        num_objects=n_obj,
+        num_epochs=n_epochs,
+        total_pairs=total_pairs,
+        hoots_pairs_surviving=hoots_surviving,
+        hoots_pairs_pruned=hoots_pruned,
+        coarse_candidate_intervals=len(flagged_intervals),
+        refined_encounters=len(encounters),
+        errored_grid_states=errored_states,
+        grid_propagations=grid_props,
+        refinement_pair_calls=counting_prop.pair_calls,
+        total_propagations=total_props,
+        wall_time_s=wall_s,
+        peak_rss_mb=_peak_rss_mb(),
+    )
+    logger.info(
+        "Screened %d objects (%d epochs): hoots %d/%d, intervals=%d, hits=%d in %.3fs",
+        n_obj,
+        n_epochs,
+        hoots_surviving,
+        total_pairs,
+        len(flagged_intervals),
+        len(encounters),
+        wall_s,
+    )
+    return ScreeningResult(encounters=encounters, stats=stats)
+
+
+def _object_summary(
+    record: OMMRecord,
+    tca_utc: datetime,
+    max_element_age_days: float,
+) -> ObjectSummary:
+    age_days = record.element_age_days(tca_utc)
+    return ObjectSummary(
+        OBJECT_DESIGNATOR=record.NORAD_CAT_ID,
+        OBJECT_NAME=record.OBJECT_NAME,
+        INTERNATIONAL_DESIGNATOR=record.OBJECT_ID,
+        EPOCH=record.EPOCH,
+        ELEMENT_AGE_DAYS=age_days,
+        STALE_WARNING=abs(age_days) > max_element_age_days,
+    )
+
+
+def build_conjunction_candidates(
+    encounters: Sequence[PairEncounter],
+    records: Sequence[OMMRecord],
+    config: ScreeningConfig,
+    *,
+    catalog_sha256: str,
+    creation_date: datetime | None = None,
+    propagator_name: str = "SGP4_WGS72",
+) -> list[ConjunctionCandidate]:
+    """Convert refined PairEncounter records into validated ConjunctionCandidate models."""
+    created_utc = creation_date.astimezone(UTC) if creation_date is not None else datetime.now(UTC)
+    cfg_sha = config.config_sha256()
+    candidates: list[ConjunctionCandidate] = []
+    for enc in encounters:
+        obj1 = _object_summary(records[enc.idx_a], enc.tca_utc, config.max_element_age_days)
+        obj2 = _object_summary(records[enc.idx_b], enc.tca_utc, config.max_element_age_days)
+        candidates.append(
+            ConjunctionCandidate(
+                CREATION_DATE=created_utc,
+                PROPAGATOR=propagator_name,
+                SCREENING_THRESHOLD_KM=config.threshold_km,
+                INPUT_CATALOG_SHA256=catalog_sha256,
+                CONFIG_SHA256=cfg_sha,
+                TCA=enc.tca_utc,
+                MISS_DISTANCE_KM=enc.miss_distance_km,
+                RELATIVE_SPEED_KMS=enc.relative_speed_kms,
+                RELATIVE_POSITION_TEME_KM=enc.rel_pos_teme_km,
+                RELATIVE_VELOCITY_TEME_KMS=enc.rel_vel_teme_kms,
+                RELATIVE_POSITION_RIC_KM=enc.rel_pos_ric_km,
+                OBJECT1=obj1,
+                OBJECT2=obj2,
+            )
+        )
+    return candidates

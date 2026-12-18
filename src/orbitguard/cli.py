@@ -1,8 +1,32 @@
 """Typer command-line interface and logging setup for ORBITGUARD."""
 
+from __future__ import annotations
+
 import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated
 
 import typer
+from pydantic import ValidationError
+
+from orbitguard.catalog import (
+    DEFAULT_CACHE_TTL_HOURS,
+    CatalogFetchError,
+    CatalogFormat,
+    SnapshotLoadError,
+    fetch_snapshot,
+    load_snapshot,
+)
+from orbitguard.models import ScreeningConfig
+from orbitguard.propagator import SGP4Propagator
+from orbitguard.reporting import (
+    build_screening_report,
+    format_run_summary,
+    write_csv_report,
+    write_json_report,
+)
+from orbitguard.screening import build_conjunction_candidates, screen_catalog
 
 app = typer.Typer(
     name="orbitguard",
@@ -11,30 +35,66 @@ app = typer.Typer(
 )
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"
+logger = logging.getLogger("orbitguard.cli")
 
 
 def configure_logging(*, verbose: bool = False, debug: bool = False) -> logging.Logger:
     """Configure stdlib logging for the orbitguard package namespace."""
     level = logging.DEBUG if debug else (logging.INFO if verbose else logging.WARNING)
-    logger = logging.getLogger("orbitguard")
-    logger.setLevel(level)
+    pkg_logger = logging.getLogger("orbitguard")
+    pkg_logger.setLevel(level)
 
-    if not logger.handlers:
+    if not pkg_logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt="%Y-%m-%dT%H:%M:%S"))
-        logger.addHandler(handler)
+        pkg_logger.addHandler(handler)
     else:
-        for existing_handler in logger.handlers:
+        for existing_handler in pkg_logger.handlers:
             existing_handler.setLevel(level)
 
-    logger.propagate = False
-    return logger
+    pkg_logger.propagate = False
+    return pkg_logger
+
+
+def _apply_subcommand_verbosity(*, verbose: bool, debug: bool) -> None:
+    """Elevate logging level if subcommand-level --verbose/--debug flags are set."""
+    if verbose or debug:
+        configure_logging(verbose=verbose, debug=debug)
+
+
+def _parse_utc_timestamp(raw: str) -> datetime:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime."""
+    cleaned = raw.strip()
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        msg = f"Invalid ISO-8601 timestamp {raw!r}: {exc}"
+        raise ValueError(msg) from exc
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _validate_catalog_format(fmt: str) -> CatalogFormat:
+    normalized = fmt.strip().lower()
+    if normalized == "json":
+        return "json"
+    if normalized == "csv":
+        return "csv"
+    msg = f"Unsupported format {fmt!r}; expected 'json' or 'csv'"
+    raise ValueError(msg)
 
 
 @app.callback()
 def main(
-    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable INFO-level logging."),
-    debug: bool = typer.Option(False, "--debug", help="Enable DEBUG-level logging."),
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable DEBUG-level logging."),
+    ] = False,
 ) -> None:
     """ORBITGUARD CLI."""
     configure_logging(verbose=verbose, debug=debug)
@@ -45,5 +105,251 @@ def version() -> None:
     """Print the installed ORBITGUARD version."""
     from orbitguard import __version__
 
-    logging.getLogger("orbitguard.cli").debug("Reporting package version %s", __version__)
+    logger.debug("Reporting package version %s", __version__)
     typer.echo(f"orbitguard {__version__}")
+
+
+@app.command()
+def fetch(
+    group: Annotated[
+        str,
+        typer.Option("--group", "-g", help="CelesTrak GP group name (e.g. stations, active)."),
+    ] = "stations",
+    fmt: Annotated[
+        str,
+        typer.Option("--format", "-f", help="OMM download format: json or csv."),
+    ] = "json",
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", "-o", help="Root directory for immutable snapshots."),
+    ] = Path("data/snapshots"),
+    cache_path: Annotated[
+        Path,
+        typer.Option("--cache-path", help="SQLite cache path for 2-hour CelesTrak caching."),
+    ] = Path("data/cache/celestrak"),
+    ttl_hours: Annotated[
+        float,
+        typer.Option("--ttl-hours", help="HTTP cache TTL in hours (default 2.0)."),
+    ] = DEFAULT_CACHE_TTL_HOURS,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", help="HTTP request timeout in seconds."),
+    ] = 30.0,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable DEBUG-level logging."),
+    ] = False,
+) -> None:
+    """Fetch a CelesTrak OMM group (2h SQLite cache) and write an immutable SHA-256 snapshot."""
+    _apply_subcommand_verbosity(verbose=verbose, debug=debug)
+
+    try:
+        validated_fmt = _validate_catalog_format(fmt)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if ttl_hours <= 0.0 or timeout <= 0.0:
+        typer.echo("Error: --ttl-hours and --timeout must be strictly positive.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        snap_dir, manifest = fetch_snapshot(
+            group=group,
+            fmt=validated_fmt,
+            snapshot_root=output_dir,
+            cache_path=cache_path,
+            ttl_hours=ttl_hours,
+            timeout_s=timeout,
+        )
+    except (CatalogFetchError, SnapshotLoadError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    typer.echo(f"Snapshot saved: {snap_dir}")
+    typer.echo(
+        f"Records: {manifest.record_count} | Format: {manifest.format} | SHA-256: {manifest.sha256}"
+    )
+
+
+@app.command()
+def screen(
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            "-s",
+            help="Path to local snapshot directory (raw.* + manifest.json) or OMM JSON/CSV file.",
+        ),
+    ] = None,
+    group: Annotated[
+        str | None,
+        typer.Option(
+            "--group",
+            "-g",
+            help="Fetch and screen a CelesTrak group (uses 2h cache) if --snapshot is not set.",
+        ),
+    ] = None,
+    start: Annotated[
+        str | None,
+        typer.Option(
+            "--start",
+            help="Screening window start in ISO-8601 UTC (defaults to current UTC time).",
+        ),
+    ] = None,
+    hours: Annotated[
+        float,
+        typer.Option("--hours", help="Screening window duration in hours."),
+    ] = 24.0,
+    step: Annotated[
+        float,
+        typer.Option("--step", help="Coarse propagation time step dt in seconds."),
+    ] = 30.0,
+    threshold: Annotated[
+        float,
+        typer.Option("--threshold", help="Conjunction miss-distance threshold in km."),
+    ] = 5.0,
+    v_rel_max: Annotated[
+        float,
+        typer.Option(
+            "--v-rel-max",
+            help="Max relative speed in km/s for non-skipping R_coarse (16 LEO, 22 GTO).",
+        ),
+    ] = 16.0,
+    shell_margin: Annotated[
+        float,
+        typer.Option("--shell-margin", help="Stage 0 Hoots shell margin in km."),
+    ] = 50.0,
+    max_age_days: Annotated[
+        float,
+        typer.Option("--max-age-days", help="Element age threshold in days for STALE_WARNING."),
+    ] = 7.0,
+    out_json: Annotated[
+        Path | None,
+        typer.Option("--out-json", help="Output path for CDM-inspired JSON screening report."),
+    ] = None,
+    out_csv: Annotated[
+        Path | None,
+        typer.Option("--out-csv", help="Output path for flat CSV screening candidates."),
+    ] = None,
+    snapshot_dir: Annotated[
+        Path,
+        typer.Option("--snapshot-dir", help="Snapshot root used when fetching via --group."),
+    ] = Path("data/snapshots"),
+    cache_path: Annotated[
+        Path,
+        typer.Option("--cache-path", help="SQLite cache path used when fetching via --group."),
+    ] = Path("data/cache/celestrak"),
+    no_verify_checksum: Annotated[
+        bool,
+        typer.Option("--no-verify-checksum", help="Skip SHA-256 verification on snapshot load."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable DEBUG-level logging."),
+    ] = False,
+) -> None:
+    """Screen a satellite catalog snapshot (or CelesTrak group) for close approaches."""
+    _apply_subcommand_verbosity(verbose=verbose, debug=debug)
+
+    if snapshot is None and group is None:
+        typer.echo("Error: provide either --snapshot <path> or --group <name>.", err=True)
+        raise typer.Exit(code=2)
+    if snapshot is not None and group is not None:
+        typer.echo("Error: --snapshot and --group are mutually exclusive.", err=True)
+        raise typer.Exit(code=2)
+    if hours <= 0.0:
+        typer.echo("Error: --hours must be strictly positive.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        t_start = _parse_utc_timestamp(start) if start is not None else datetime.now(UTC)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    t_end = t_start + timedelta(hours=hours)
+    try:
+        config = ScreeningConfig(
+            t_start=t_start,
+            t_end=t_end,
+            coarse_step_s=step,
+            threshold_km=threshold,
+            v_rel_max_kms=v_rel_max,
+            shell_margin_km=shell_margin,
+            max_element_age_days=max_age_days,
+        )
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        loc = ".".join(str(part) for part in first.get("loc", ()))
+        msg = first.get("msg", str(exc))
+        typer.echo(f"Error: invalid screening config ({loc}): {msg}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    try:
+        if snapshot is not None:
+            source_path = snapshot
+        else:
+            assert group is not None
+            source_path, _ = fetch_snapshot(
+                group=group,
+                fmt="json",
+                snapshot_root=snapshot_dir,
+                cache_path=cache_path,
+            )
+        loaded = load_snapshot(
+            source_path,
+            ref_time=config.t_start,
+            max_element_age_days=config.max_element_age_days,
+            verify_checksum=not no_verify_checksum,
+        )
+    except (CatalogFetchError, SnapshotLoadError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if not loaded.records:
+        typer.echo(f"Error: catalog at {source_path} contains 0 valid OMM records.", err=True)
+        raise typer.Exit(code=1)
+
+    propagator = SGP4Propagator.from_omm_records(loaded.records)
+    screening_result = screen_catalog(propagator, config, records=loaded.records)
+    creation_utc = datetime.now(UTC)
+    candidates = build_conjunction_candidates(
+        screening_result.encounters,
+        loaded.records,
+        config,
+        catalog_sha256=loaded.raw_sha256,
+        creation_date=creation_utc,
+    )
+    report = build_screening_report(
+        candidates,
+        screening_result.stats,
+        config,
+        catalog_sha256=loaded.raw_sha256,
+        creation_date=creation_utc,
+    )
+
+    if out_json is not None:
+        write_json_report(report, out_json)
+    if out_csv is not None:
+        write_csv_report(report.CANDIDATES, out_csv)
+
+    typer.echo(format_run_summary(report.SUMMARY))
+    if out_json is not None:
+        typer.echo(f"JSON report:  {out_json}")
+    if out_csv is not None:
+        typer.echo(f"CSV report:   {out_csv}")

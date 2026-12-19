@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,7 +30,10 @@ from orbitguard.propagator import SGP4Propagator
 from orbitguard.reporting import (
     build_screening_report,
     format_run_summary,
+    format_socrates_summary,
     load_json_report,
+    load_socrates_csv,
+    reconcile_socrates,
     write_csv_report,
     write_json_report,
 )
@@ -494,3 +498,148 @@ def plot(
         f"[d_min={candidate.MISS_DISTANCE_KM:.4f} km, source={trajectory.source}]"
     )
     typer.echo(f"HTML report:  {out_path}")
+
+
+@app.command(name="validate-socrates")
+def validate_socrates(
+    socrates: Annotated[
+        Path,
+        typer.Option("--socrates", "-c", help="Path to CelesTrak SOCRATES Plus CSV report."),
+    ],
+    report: Annotated[
+        Path | None,
+        typer.Option(
+            "--report",
+            "-r",
+            help="Path to OrbitGuard JSON screening report (provide --report and/or --snapshot).",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            "-s",
+            help=(
+                "Local GP snapshot directory or OMM file. Used for epoch-matching checks, "
+                "or screened directly when --report is omitted."
+            ),
+        ),
+    ] = None,
+    tca_tol_s: Annotated[
+        float,
+        typer.Option("--tca-tol-s", help="TCA matching window in seconds (default 60 s)."),
+    ] = 60.0,
+    epoch_tol_s: Annotated[
+        float,
+        typer.Option("--epoch-tol-s", help="Element epoch match tolerance in seconds."),
+    ] = 60.0,
+    step: Annotated[
+        float,
+        typer.Option("--step", help="Coarse step dt (s) when screening --snapshot directly."),
+    ] = 30.0,
+    threshold: Annotated[
+        float,
+        typer.Option("--threshold", help="Threshold (km) when screening --snapshot directly."),
+    ] = 5.0,
+    out_json: Annotated[
+        Path | None,
+        typer.Option("--out-json", help="Optional output path for JSON reconciliation summary."),
+    ] = None,
+    no_verify_checksum: Annotated[
+        bool,
+        typer.Option("--no-verify-checksum", help="Skip SHA-256 verification on snapshot load."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable DEBUG-level logging."),
+    ] = False,
+) -> None:
+    """Reconcile OrbitGuard screening results against a CelesTrak SOCRATES Plus CSV report."""
+    _apply_subcommand_verbosity(verbose=verbose, debug=debug)
+
+    if report is None and snapshot is None:
+        typer.echo("Error: provide at least one of --report or --snapshot.", err=True)
+        raise typer.Exit(code=2)
+    if tca_tol_s <= 0.0 or epoch_tol_s < 0.0:
+        typer.echo("Error: --tca-tol-s must be > 0 and --epoch-tol-s must be >= 0.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        socrates_events = load_socrates_csv(socrates)
+    except (OSError, ValueError, ValidationError) as exc:
+        typer.echo(f"Error loading SOCRATES CSV {socrates}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if not socrates_events:
+        typer.echo(f"Error: SOCRATES CSV {socrates} contains 0 events.", err=True)
+        raise typer.Exit(code=1)
+
+    loaded_records = None
+    loaded_sha = ""
+    if snapshot is not None:
+        try:
+            ref_t = min(ev.TCA for ev in socrates_events)
+            loaded = load_snapshot(
+                snapshot,
+                ref_time=ref_t,
+                verify_checksum=not no_verify_checksum,
+            )
+            loaded_records = loaded.records
+            loaded_sha = loaded.raw_sha256
+        except (CatalogFetchError, SnapshotLoadError, OSError) as exc:
+            typer.echo(f"Error loading snapshot {snapshot}: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    if report is not None:
+        try:
+            screening_report = load_json_report(report)
+            candidates = screening_report.CANDIDATES
+        except (OSError, ValueError, ValidationError) as exc:
+            typer.echo(f"Error loading report {report}: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+    else:
+        assert loaded_records is not None
+        t_min = min(ev.TCA for ev in socrates_events) - timedelta(minutes=5)
+        t_max = max(ev.TCA for ev in socrates_events) + timedelta(minutes=5)
+        try:
+            cfg = ScreeningConfig(
+                t_start=t_min,
+                t_end=t_max,
+                coarse_step_s=step,
+                threshold_km=threshold,
+            )
+        except ValidationError as exc:
+            typer.echo(f"Error: invalid screening config: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+
+        prop = SGP4Propagator.from_omm_records(loaded_records)
+        screen_res = screen_catalog(prop, cfg, records=loaded_records)
+        candidates = build_conjunction_candidates(
+            screen_res.encounters,
+            loaded_records,
+            cfg,
+            catalog_sha256=loaded_sha,
+        )
+
+    validation = reconcile_socrates(
+        candidates,
+        socrates_events,
+        catalog_records=loaded_records,
+        tca_match_window_s=tca_tol_s,
+        epoch_tol_s=epoch_tol_s,
+    )
+
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(
+            json.dumps(validation.model_dump(mode="json"), indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    typer.echo(format_socrates_summary(validation))
+    if out_json is not None:
+        typer.echo(f"JSON output:  {out_json}")

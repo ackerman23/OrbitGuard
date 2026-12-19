@@ -19,10 +19,17 @@ from orbitguard.catalog import (
     load_snapshot,
 )
 from orbitguard.models import ScreeningConfig
+from orbitguard.plotting import (
+    PlotFrame,
+    sample_encounter_trajectory,
+    select_candidate,
+    write_encounter_html,
+)
 from orbitguard.propagator import SGP4Propagator
 from orbitguard.reporting import (
     build_screening_report,
     format_run_summary,
+    load_json_report,
     write_csv_report,
     write_json_report,
 )
@@ -83,6 +90,24 @@ def _validate_catalog_format(fmt: str) -> CatalogFormat:
         return "csv"
     msg = f"Unsupported format {fmt!r}; expected 'json' or 'csv'"
     raise ValueError(msg)
+
+
+def _validate_plot_frame(frame: str) -> PlotFrame:
+    normalized = frame.strip().lower()
+    if normalized == "ric":
+        return "ric"
+    if normalized == "teme":
+        return "teme"
+    msg = f"Unsupported frame {frame!r}; expected 'ric' or 'teme'"
+    raise ValueError(msg)
+
+
+def _parse_pair_selector(raw: str) -> tuple[str, str]:
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if len(parts) != 2:
+        msg = f"Invalid --pair {raw!r}; expected 'NORAD1,NORAD2' (two comma-separated IDs)"
+        raise ValueError(msg)
+    return parts[0], parts[1]
 
 
 @app.callback()
@@ -353,3 +378,119 @@ def screen(
         typer.echo(f"JSON report:  {out_json}")
     if out_csv is not None:
         typer.echo(f"CSV report:   {out_csv}")
+
+
+@app.command()
+def plot(
+    report: Annotated[
+        Path,
+        typer.Option("--report", "-r", help="Path to OrbitGuard JSON screening report."),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Output path for standalone interactive HTML report."),
+    ],
+    index: Annotated[
+        int,
+        typer.Option("--index", "-i", help="0-based candidate index in the ranked report."),
+    ] = 0,
+    pair: Annotated[
+        str | None,
+        typer.Option(
+            "--pair",
+            help="Select candidate by NORAD ID pair 'ID1,ID2' (overrides --index).",
+        ),
+    ] = None,
+    snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot",
+            "-s",
+            help="Optional local snapshot/OMM file to propagate exact SGP4 trajectories.",
+        ),
+    ] = None,
+    frame: Annotated[
+        str,
+        typer.Option("--frame", help="3D geometry frame: 'ric' (default) or 'teme'."),
+    ] = "ric",
+    window_s: Annotated[
+        float,
+        typer.Option("--window-s", help="Half-window in seconds around TCA (default 300 s)."),
+    ] = 300.0,
+    samples: Annotated[
+        int,
+        typer.Option("--samples", help="Number of trajectory samples across +/-window_s."),
+    ] = 241,
+    no_verify_checksum: Annotated[
+        bool,
+        typer.Option("--no-verify-checksum", help="Skip SHA-256 verification on snapshot load."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable DEBUG-level logging."),
+    ] = False,
+) -> None:
+    """Render a standalone interactive Plotly HTML report for a conjunction candidate."""
+    _apply_subcommand_verbosity(verbose=verbose, debug=debug)
+
+    try:
+        validated_frame = _validate_plot_frame(frame)
+        parsed_pair = _parse_pair_selector(pair) if pair is not None else None
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if window_s <= 0.0 or samples < 3:
+        typer.echo("Error: --window-s must be > 0 and --samples must be >= 3.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        screening_report = load_json_report(report)
+    except (OSError, ValueError, ValidationError) as exc:
+        typer.echo(f"Error loading report {report}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if not screening_report.CANDIDATES:
+        typer.echo(f"Error: report {report} contains 0 conjunction candidates.", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        candidate = select_candidate(
+            screening_report,
+            index=None if parsed_pair is not None else index,
+            pair=parsed_pair,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    records = None
+    if snapshot is not None:
+        try:
+            loaded = load_snapshot(
+                snapshot,
+                ref_time=candidate.TCA,
+                verify_checksum=not no_verify_checksum,
+            )
+            records = loaded.records
+        except (CatalogFetchError, SnapshotLoadError, OSError) as exc:
+            typer.echo(f"Error loading snapshot {snapshot}: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    trajectory = sample_encounter_trajectory(
+        candidate,
+        window_s=window_s,
+        num_samples=samples,
+        records=records,
+    )
+    out_path = write_encounter_html(candidate, trajectory, out, frame=validated_frame)
+    typer.echo(
+        f"Plotted {candidate.OBJECT1.OBJECT_NAME} ({candidate.OBJECT1.OBJECT_DESIGNATOR}) vs "
+        f"{candidate.OBJECT2.OBJECT_NAME} ({candidate.OBJECT2.OBJECT_DESIGNATOR}) "
+        f"[d_min={candidate.MISS_DISTANCE_KM:.4f} km, source={trajectory.source}]"
+    )
+    typer.echo(f"HTML report:  {out_path}")

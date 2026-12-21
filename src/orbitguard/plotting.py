@@ -264,6 +264,8 @@ def build_distance_figure(
         paper_bgcolor="#0f172a",
         plot_bgcolor="#1e293b",
         margin={"l": 60, "r": 25, "t": 55, "b": 50},
+        autosize=True,
+        height=440,
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1.0},
         hovermode="x unified",
     )
@@ -395,9 +397,11 @@ def build_geometry_3d_figure(
 
     fig.update_layout(
         title={"text": title_text, "font": {"size": 15, "color": "#f8fafc"}},
-        scene={**scene_axes, "aspectmode": "data"},
+        scene={**scene_axes, "aspectmode": "cube"},
         template="plotly_dark",
         paper_bgcolor="#0f172a",
+        autosize=True,
+        height=440,
         margin={"l": 10, "r": 10, "t": 55, "b": 10},
         legend={"orientation": "h", "yanchor": "bottom", "y": 0.01, "xanchor": "left", "x": 0.01},
     )
@@ -421,8 +425,18 @@ def render_encounter_html(
     dist_fig = build_distance_figure(candidate, trajectory)
     geom_fig = build_geometry_3d_figure(candidate, trajectory, frame=frame)
 
-    dist_div = dist_fig.to_html(full_html=False, include_plotlyjs=include_plotlyjs)
-    geom_div = geom_fig.to_html(full_html=False, include_plotlyjs=False)
+    dist_div = dist_fig.to_html(
+        full_html=False,
+        include_plotlyjs=include_plotlyjs,
+        default_width="100%",
+        config={"responsive": True},
+    )
+    geom_div = geom_fig.to_html(
+        full_html=False,
+        include_plotlyjs=False,
+        default_width="100%",
+        config={"responsive": True},
+    )
 
     obj1 = candidate.OBJECT1
     obj2 = candidate.OBJECT2
@@ -493,6 +507,10 @@ def render_encounter_html(
       grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
       gap: 1rem;
       margin-bottom: 1.25rem;
+    }}
+    .plots-grid > .card {{
+      min-width: 0;
+      overflow: hidden;
     }}
     table {{
       width: 100%;
@@ -618,6 +636,15 @@ def render_encounter_html(
       </table>
     </div>
   </div>
+  <script>
+    window.addEventListener("load", function () {{
+      if (window.Plotly) {{
+        document.querySelectorAll(".plotly-graph-div").forEach(function (el) {{
+          window.Plotly.Plots.resize(el);
+        }});
+      }}
+    }});
+  </script>
 </body>
 </html>
 """

@@ -1,81 +1,165 @@
 # ORBITGUARD
 
-A Python conjunction screening engine and reference implementation built on public CelesTrak General Perturbations (GP / OMM) catalogs and SGP4 propagation.
+I built ORBITGUARD to have a clean, fast, and verifiable Python engine for screening satellite close approaches using public CelesTrak GP (OMM) catalogs and SGP4.
 
-> **Scope note:** ORBITGUARD is **not** an operational Space Situational Awareness (SSA) or collision-avoidance system. Public GP elements propagated with SGP4 drift roughly 1–3 km/day in LEO (mostly in-track) and carry no covariance matrices. Satellite operators already receive operational Conjunction Data Messages (CDMs) with Special Perturbations ephemerides and covariance from USSPACECOM/18th SDS (Space-Track) and NOAA TraCSS. ORBITGUARD is built as a transparent, verifiable, reproducible screening engine—for learning, benchmarking, and as a clean library foundation.
-
----
-
-## What It Does
-
-Given a snapshot of CelesTrak OMM records (JSON or CSV), a time window, and a miss-distance threshold (default `5.0 km`), ORBITGUARD screens pairs of Earth-orbiting objects and reports every detected close approach with:
-
-- **Time of Closest Approach (TCA)** in UTC
-- **Minimum separation (`MISS_DISTANCE_KM`)** and **relative speed (`RELATIVE_SPEED_KMS`)**
-- **Relative position & velocity in TEME** (`km`, `km/s`)
-- **Primary-frame RIC decomposition** (Radial, In-track, Cross-track in `km`)
-- **Element age & stale-data warnings** (`> 7 days`)
-- **Standalone interactive Plotly HTML plots** (`d(t)` curve + 3D encounter geometry)
-- **SOCRATES reconciliation** (`orbitguard validate-socrates`) comparing results against public CelesTrak SOCRATES Plus CSV reports
+> **A quick reality check:** This is **not** an operational collision-avoidance or Space Situational Awareness (SSA) tool. Public GP elements propagated with SGP4 drift roughly 1–3 km/day in LEO (mostly in-track) and do not include covariance matrices. Real satellite operators rely on operational Conjunction Data Messages (CDMs) with Special Perturbations ephemerides from USSPACECOM/18th SDS (Space-Track) and NOAA TraCSS. I built ORBITGUARD as a transparent reference engine for learning, benchmarking, and experimenting with astrodynamics without hiding the math behind a black box.
 
 ---
 
-## How the Core Engine Works
+## Why I Built It This Way
 
-Naive SGP4 screeners check pairwise distances on a fixed 60-second grid. At LEO head-on speeds (~15.2 km/s), two satellites cross a 5 km sphere in **0.66 seconds** while moving **~912 km** per step—meaning fixed-step sampling silently misses over 98% of fast encounters.
+If you write a naive SGP4 screener that checks pairwise distances every 60 seconds, it looks like it works, until you do the math. At LEO head-on speeds (~15.2 km/s), two satellites cross a 5 km sphere in **0.66 seconds** while moving **~912 km** between time steps. Fixed-step sampling silently misses over 98% of fast close approaches.
 
-ORBITGUARD avoids this with a three-stage pipeline in TEME (using locked `WGS72` constants):
+ORBITGUARD fixes that with a straightforward three-stage pipeline in TEME (locked to `WGS72` gravity constants):
 
-1. **Stage 0 — Hoots Apogee/Perigee Shell Filter**  
-   Computes perigee and apogee radii from mean motion and eccentricity and drops pairs whose altitude bands cannot overlap (with a 50 km perturbation margin). Eliminates 60–90% of pairs in under a millisecond.
-2. **Stage 1 — Vectorized SGP4 + Per-Epoch `cKDTree`**  
-   Propagates all objects once onto a coarse grid (default 30 s) using compiled C++ `SatrecArray`, masks any non-zero SGP4 error codes (`e != 0`), and queries `scipy.spatial.cKDTree` at each step using a conservative non-skipping radius:
+1. **Stage 0 — Hoots Apogee/Perigee Shell Filter:** Computes perigee and apogee radii from mean motion and eccentricity and drops any pair whose altitude shells cannot get within the threshold plus a 50 km perturbation margin. That alone clears out 60–90% of pairs in under a millisecond.
+2. **Stage 1 — Vectorized SGP4 + Per-Epoch `cKDTree`:** Propagates the whole catalog once onto a coarse grid (default 30 s) using compiled C++ `SatrecArray`, masks any non-zero SGP4 error codes (`e != 0`), and queries `scipy.spatial.cKDTree` at each epoch with a conservative non-skipping radius:
    $$R_{\text{coarse}} = D_{\text{thresh}} + v_{\text{rel,max}}\frac{\Delta t}{2} + \delta_{\text{curv}}$$
-   (e.g., `260 km` at 30 s for LEO). No 4D `(N, N, T, 3)` distance arrays are ever allocated, keeping memory under ~200 MB for 200 objects over 7 days.
-3. **Stage 2 — Range-Rate Root-Finding & RIC Decomposition**  
-   For each bracketed interval, solves $\mathbf{r}_{\text{rel}}(t) \cdot \mathbf{v}_{\text{rel}}(t) = 0$ on live propagator states with `scipy.optimize.brentq` (`xtol = 1e-4 s`, safely above `python-sgp4`'s ~20.1 µs split-JD floor), falling back to bounded `minimize_scalar` on $d^2(t)$ when needed. Checks window boundaries, deduplicates grid-boundary hits while keeping distinct multi-orbit passes, and projects the miss vector into the primary object's **RIC** frame.
+   At 30 s in LEO, that gives `R_coarse = 260 km`. It never allocates giant 4D `(N, N, T, 3)` distance arrays, and for large catalogs it can chunk time windows (e.g., 24 hours at a time) so peak RAM stays well below 512 MiB even for 1,000 satellites over 7 days.
+3. **Stage 2 — Range-Rate Root-Finding & RIC Frame:** For every bracketed encounter, it solves $\mathbf{r}_{\text{rel}}(t) \cdot \mathbf{v}_{\text{rel}}(t) = 0$ directly on live propagator states with `scipy.optimize.brentq` (`xtol = 1e-4 s`, safely above `python-sgp4`'s ~20.1 µs split-JD floor), falling back to bounded `minimize_scalar` when a bracket doesn't change sign. It also checks window edges, merges duplicate hits at grid boundaries without collapsing separate orbits, and projects the miss vector into the primary satellite's **RIC** (Radial, In-track, Cross-track) frame.
 
 ---
 
-## Why the Engineering Is Reliable
+## Quickstart
 
-Instead of wrapping ad-hoc scripts in heavy infrastructure, reliability is enforced at the code, data, and testing boundaries:
+Requires **Python 3.11+**.
 
-- **Three-tier automated validation (100% offline in CI):**
-  1. **Propagation (Tier 1):** Checked against David Vallado's 33-satellite `SGP4-VER.TLE` / `tcppver.out` reference suite (position $\le 10^{-6}\text{ km}$, velocity $\le 10^{-9}\text{ km/s}$, 100% error-code match).
-  2. **Screening & TCA (Tier 2):** Tested against exact closed-form synthetic orbits via a pluggable `Propagator` protocol—including 15 km/s mid-step head-on crossings, exact `0 km` hits, boundary TCAs, and `hypothesis` symmetry/step-invariance checks (0% false negatives/positives).
-  3. **Real-Data Benchmark (Tier 3):** Reconciled against frozen CelesTrak SOCRATES Plus CSV reports on epoch-matched real satellites ($\ge 95\%$ recall target).
-- **Strict module isolation:** `propagator.py` and `screening.py` have zero imports of HTTP, plotting, or CLI packages. The test suite runs with `pytest --disable-socket` so tests can never hit the network or trigger CelesTrak IP blocks.
-- **Reproducible data provenance:** Raw CelesTrak downloads are cached via `requests-cache` (2-hour SQLite TTL, zero retries on HTTP 403/429) and stored as immutable snapshots with `manifest.json` SHA-256 digests. Every output file records `INPUT_CATALOG_SHA256`, `CONFIG_SHA256`, and `NON_OPERATIONAL_SCREENING_CANDIDATE`, with explicit `_KM` / `_KMS` unit suffixes.
-- **Post–July 2026 catalog ready:** Uses CelesTrak OMM JSON (primary) and CSV (secondary) with unbounded catalog IDs—legacy 5-digit TLE feeds omit 6-digit NORAD objects (`100000+`).
-- **Built on proven libraries:** Reuses `python-sgp4`, `numpy`, `scipy`, `pydantic` v2, `requests-cache`, `typer`, `pandas`, and `plotly` behind thin module wrappers—no hand-rolled SGP4, spatial trees, or HTTP caching, and no Docker or database overhead for kilobyte-scale snapshots.
+```bash
+git clone https://github.com/ackerman23/OrbitGuard.git
+cd OrbitGuard
+
+# Using uv (what I use for local dev)
+uv sync --extra dev
+
+# Or standard pip
+pip install -e .
+```
+
+Check that the CLI works:
+
+```bash
+orbitguard version
+```
+
+### 1. Screen a Frozen Catalog Offline & Plot the Closest Pass
+
+The repo ships with a frozen 30-satellite LEO snapshot so you can run the full pipeline right away without touching the network:
+
+```bash
+# Screen 30 satellites over 6 hours (dt = 30 s, threshold = 5 km)
+orbitguard screen \
+  --snapshot tests/fixtures/omm_30sat_snapshot \
+  --start 2026-12-10T12:00:00Z \
+  --hours 6 \
+  --step 30 \
+  --threshold 5.0 \
+  --out-json out/report.json \
+  --out-csv out/candidates.csv
+
+# Render a standalone interactive Plotly HTML report for the closest encounter
+orbitguard plot \
+  --report out/report.json \
+  --snapshot tests/fixtures/omm_30sat_snapshot \
+  --index 0 \
+  --frame ric \
+  --window-s 30 \
+  --out out/encounter_ric.html
+```
+
+Here is what that produces:
+
+```text
+ORBITGUARD 0.1.0 — NON_OPERATIONAL_SCREENING_CANDIDATE
+Window:       2026-12-10T12:00:00+00:00 -> 2026-12-10T18:00:00+00:00 (dt=30 s, thresh=5 km, R_coarse=260 km)
+Catalog:      30 objects, 721 epochs, 435 pairs
+Hoots filter: 339 pruned (77.9%), 96 surviving
+Screening:    101 coarse brackets -> 16 candidates (0 with stale elements)
+Propagations: 22122 total (grid=21630, refine=492, errored=0)
+Performance:  0.019 s wall, 91.6 MiB peak RSS
+Provenance:   catalog=bbf651f52944..., config=ea227dfd789d...
+JSON report:  out/report.json
+CSV report:   out/candidates.csv
+
+Plotted LEO550-CROSS-A (90101) vs LEO550-CROSS-B (90102) [d_min=0.0453 km, source=SGP4_PROPAGATED]
+HTML report:  out/encounter_ric.html
+```
+
+If you want to pull live CelesTrak data instead, `orbitguard fetch` saves an immutable SHA-256 snapshot and enforces a 2-hour SQLite cache (with immediate abort on HTTP 403/429 so you never hammer CelesTrak):
+
+```bash
+orbitguard fetch --group stations --format json --output-dir data/snapshots
+```
+
+#### What the HTML Report Looks Like
+
+`out/encounter_ric.html` is a single self-contained file you can open directly in any browser, with no web server needed. It shows the miss-distance curve $d(t)$, the 3D encounter geometry in RIC (or TEME), element-age warnings (`> 7 days`), and the SHA-256 hashes of the input catalog and config:
+
+![ORBITGUARD Interactive Plotly HTML Encounter Report](docs/assets/encounter_report.png)
+
+### 2. Reconcile Against CelesTrak SOCRATES Plus
+
+To check screening results against a local CelesTrak SOCRATES Plus CSV export, run `validate-socrates`. It matches pairs by NORAD ID and TCA, and separates epoch-matched pairs from epoch-mismatched ones so SGP4 catalog drift doesn't get confused with a screening bug:
+
+```bash
+orbitguard validate-socrates \
+  --socrates tests/fixtures/socrates_30sat_fixture.csv \
+  --snapshot tests/fixtures/omm_30sat_snapshot
+```
+
+```text
+ORBITGUARD SOCRATES Plus Reconciliation — Tier-3 Status: PASS
+Events:       18 total, 17 in-catalog (16 epoch-matched, 1 epoch-mismatched)
+Recall:       100.00% (16/16 epoch-matched; target >= 95%)
+|dTCA|:       max=0.0059 s, median=0.0048 s (target <= 1 s)
+|dMiss|:      max=0.00049 km, median=0.00037 km (target <= 0.1 km)
+|dVrel|:      max=0.000492 km/s, median=0.000248 km/s (target <= 0.01 km/s)
+```
 
 ---
 
-## Architecture
+## Validation & Benchmarks
 
-ORBITGUARD uses a flat 7-module package with a one-way dependency graph:
+I didn't want to just assume the numbers looked right, so the test suite verifies the engine offline across three validation tiers plus laptop-scale benchmarks (`macOS arm64`, Python 3.12, `dt = 30 s`, `threshold = 5 km`). All the numbers and commands to reproduce them are in the [Validation & Benchmark Report](docs/validation_report.md).
+
+| Check | Target | Measured | Status |
+|---|---|---|---|
+| **Tier 1 — Vallado SGP4 (`SGP4-VER.TLE`)** | Pos $\le 10^{-6}\text{ km}$, Vel $\le 10^{-9}\text{ km/s}$, 100% errors | Max pos `1.203e-07 km`, max vel `4.997e-10 km/s`, `7/7` errors | **PASS** |
+| **Tier 2 — Synthetic & Hypothesis** | $\|\Delta\text{TCA}\| \le 0.01\text{ s}$, $\|\Delta d_{\min}\| \le 10^{-4}\text{ km}$, 0% FN/FP | Max $\|\Delta\text{TCA}\| = 1.14 \times 10^{-13}\text{ s}$, 0% FN/FP | **PASS** |
+| **Tier 3 — SOCRATES Plus Reconciliation** | Recall $\ge 95\%$, $\|\Delta\text{TCA}\| \le 1.0\text{ s}$, $\|\Delta d_{\min}\| \le 0.1\text{ km}$ | **100.00% (`16/16`)**, max $\|\Delta\text{TCA}\| = 0.0059\text{ s}$, max $\|\Delta d_{\min}\| = 0.00049\text{ km}$ | **PASS** |
+| **Scale — `N = 200` LEO, 24 h / 7 d** | $\le 2\text{ s}$ / $\le 15\text{ s}$, $< 512\text{ MiB}$ | **`0.533 s`** (`114.4 MiB`) / **`3.799 s`** (`305.0 MiB`) | **PASS** |
+| **Scale — `N = 1,000` LEO, 24 h / 7 d (`24 h` chunk)** | $< 512\text{ MiB}$ | **`6.796 s`** (`300.8 MiB`) / **`47.265 s`** (`409.1 MiB`) | **PASS** |
+
+---
+
+## Project Structure & Design Choices
+
+The package is intentionally flat—7 modules with a strict one-way dependency graph:
 
 ```text
 models.py  <--  catalog.py, propagator.py  <--  screening.py  <--  reporting.py, plotting.py  <--  cli.py
 ```
 
-Because `screening.py` depends only on a minimal `Propagator` protocol (`propagate_grid` and `propagate_pair`), the core engine can be imported directly in notebooks or scripts, tested with analytical trajectories, or extended later with other propagators (e.g., CCSDS OCM ephemerides or `satkit`) without changing the screening logic.
+A few choices I kept strict throughout:
+- **No network or UI leaks in the math layer:** `propagator.py` and `screening.py` never import HTTP, plotting, or CLI libraries (enforced by automated tests), and the whole test suite runs with `pytest --disable-socket`.
+- **Pluggable `Propagator` protocol:** `screening.py` only depends on `propagate_grid` and `propagate_pair`. That lets me test the screener against exact analytical orbits today and plug in other ephemeris sources (like CCSDS OCM) later without touching the core algorithm.
+- **Ready for 6-digit NORAD IDs:** Uses CelesTrak OMM JSON (primary) and CSV (secondary) with unbounded catalog IDs instead of legacy 5-digit TLEs.
+- **Explicit provenance & units:** Every JSON/CSV report tags `NON_OPERATIONAL_SCREENING_CANDIDATE`, uses `_KM` / `_KMS` unit suffixes, flags stale elements (`> 7 days`), and pins `INPUT_CATALOG_SHA256` and `CONFIG_SHA256`.
 
 ---
 
-## Roadmap & Current Status
+## Roadmap
 
-Development is tracked chunk-by-chunk across Milestones `M0`–`M6` ([Issues #1–#22](https://github.com/ackerman23/OrbitGuard/issues)):
+Work is tracked across Milestones `M0`–`M6` ([Issues #1–#22](https://github.com/ackerman23/OrbitGuard/issues)):
 
-- **v1.0 Core Python Framework (`M0`–`M5`, Issues `#1`–`#18`):** Repo setup & CI/CD → Synthetic 2-sat MVP → Real CelesTrak OMM & Vallado-verified SGP4 → Multi-satellite screening & CLI → Laptop benchmarks, Plotly HTML reports & SOCRATES validation → `v1.0.0` release.
-- **v1.1 Live 3D Orbital Globe UI (`M6`, Issues `#19`–`#22`):** Static `web/` frontend (CesiumJS / Three.js + `satellite.js` 60 FPS client-side orbits + clickable conjunction/RIC panel) hosted on GitHub Pages, fed by a 6-hourly GitHub Actions refresh of `catalog.json` and `conjunctions.json`.
-- **Future (Post-v1.1):** Optional CCSDS OCM ephemeris mode for the CC0 TraCSS dataset (`v1.5`) and a NASA CARA–validated pure-Python 2D $P_c$ module (`v2.0`).
+- **v1.0 Core Python Engine (`M0`–`M5`, `#1`–`#18`):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES validation → `v1.0.0` release.
+- **v1.1 Live 3D Orbital Globe UI (`M6`, `#19`–`#22`):** A static `web/` app (CesiumJS / Three.js + `satellite.js` for 60 FPS client-side orbits and a clickable conjunction/RIC inspector) hosted on GitHub Pages and refreshed every 6 hours via GitHub Actions.
+- **Later (Post-v1.1):** Optional CCSDS OCM ephemeris mode (`v1.5`) and a pure-Python 2D collision probability ($P_c$) module validated against NASA CARA test cases (`v2.0`).
 
 ---
 
 ## Documentation
 
-- [Project Specification](description.md) — Scope, prior art, measurable requirements, schema, and Definition of Done
-- [System & Architecture Diagrams](orbitguard_diagrams.md) — Data pipeline, 7-module DAG, 3-stage screening flow, and validation tiers
-- [Documentation Index](docs/README.md) — Calculations & math, stack wrapping & engineering standards, data sources & references, and the ordered iteration plan (`docs/plan/`)
+- [Validation & Benchmark Report](docs/validation_report.md) — Measured Tier-1, Tier-2, Tier-3, and laptop benchmark numbers
+- [Project Specification](description.md) — Scope, prior art, requirements, output schema, and Definition of Done
+- [System & Architecture Diagrams](orbitguard_diagrams.md) — Data pipeline, module DAG, 3-stage screening flow, and validation tiers
+- [Documentation Index](docs/README.md) — Math notes, stack choices, references, and the milestone plan (`docs/plan/`)

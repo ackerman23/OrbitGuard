@@ -1,6 +1,6 @@
 # ORBITGUARD v1.0 — System & Architecture Diagrams
 
-Complete visual reference for [description.md](file:///Users/jihadgarti/Documents/GitHub/OrbitGuard/description.md). All diagrams use vertical layouts and compact multi-line labels so they stay large and readable.
+Complete visual reference for [description.md](description.md). All diagrams use vertical layouts and compact multi-line labels so they stay large and readable.
 
 ---
 

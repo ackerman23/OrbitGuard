@@ -1,0 +1,168 @@
+# ORBITGUARD v1.0 — Validation & Benchmark Report
+
+> **Scope note:** ORBITGUARD is a non-operational conjunction screening engine built on public CelesTrak General Perturbations (GP / OMM) elements and SGP4 propagation. All outputs are tagged `NON_OPERATIONAL_SCREENING_CANDIDATE` and must not be used for operational collision avoidance or flight safety decisions.
+
+This report records the quantitative verification results across all three validation tiers and the laptop-scale performance/memory benchmarks (`OG-16`) required for the `v1.0.0` release.
+
+---
+
+## 1. Test Environment & Software Provenance
+
+All results below were measured 100% offline (`pytest --disable-socket`) on a single laptop CPU:
+
+| Component | Value |
+|---|---|
+| **Platform** | `macOS-26.6-arm64` (Apple Silicon) |
+| **Python** | `3.12.15` |
+| **Core Libraries** | `sgp4 2.27`, `numpy 2.5.5`, `scipy 1.18.1`, `pydantic 2.14.4`, `plotly 6.9.0`, `typer 0.29.3`, `pandas 2.3.3` |
+| **Testing & QA** | `pytest` (`--disable-socket`), `hypothesis 6.170.40`, `ruff`, `mypy --strict` |
+| **Gravity / Frame Lock** | `WGS72` gravity constants, inertial `TEME` frame (`km`, `km/s`) |
+
+---
+
+## 2. Executive Gate Summary
+
+| Validation Gate | Target | Measured Result | Status |
+|---|---|---|---|
+| **Tier 1 — Vallado SGP4 (`SGP4-VER.TLE`)** | Pos $\le 10^{-6}\text{ km}$, Vel $\le 10^{-9}\text{ km/s}$, 100% error codes | Max pos `1.203e-07 km`, max vel `4.997e-10 km/s`, `7/7` error codes matched (`666` valid rows) | **PASS** |
+| **Tier 2 — Synthetic & Hypothesis** | $\|\Delta\text{TCA}\| \le 0.01\text{ s}$, $\|\Delta d_{\min}\| \le 10^{-4}\text{ km}$, 0% FN/FP | Max $\|\Delta\text{TCA}\| = 1.14 \times 10^{-13}\text{ s}$, max $\|\Delta d_{\min}\| = 1.19 \times 10^{-12}\text{ km}$, 0% FN/FP | **PASS** |
+| **Tier 3 — SOCRATES Plus Reconciliation** | Recall $\ge 95\%$, $\|\Delta\text{TCA}\| \le 1.0\text{ s}$, $\|\Delta d_{\min}\| \le 0.1\text{ km}$, $\|\Delta v_{\text{rel}}\| \le 0.01\text{ km/s}$ | **100.00% recall (`16/16`)**, max $\|\Delta\text{TCA}\| = 0.0059\text{ s}$, max $\|\Delta d_{\min}\| = 0.00049\text{ km}$, max $\|\Delta v_{\text{rel}}\| = 0.000492\text{ km/s}$ | **PASS** |
+| **Scale — `N = 200` LEO, 24 h (`dt = 30 s`)** | $\le 2.0\text{ s}$ wall, $< 512\text{ MiB}$ peak RSS | **`0.533 s`** wall, **`114.4 MiB`** peak RSS | **PASS** |
+| **Scale — `N = 200` LEO, 7 d (`dt = 30 s`)** | $\le 15.0\text{ s}$ wall, $< 512\text{ MiB}$ peak RSS | **`3.799 s`** wall, **`305.0 MiB`** peak RSS | **PASS** |
+| **Scale — `N = 1,000` LEO, 7 d (`chunk = 24 h`)** | $< 512\text{ MiB}$ peak RSS | **`47.265 s`** wall, **`409.1 MiB`** peak RSS | **PASS** |
+
+---
+
+## 3. Tier 1 — Propagation Accuracy (Vallado SGP4 Verification)
+
+**Test module:** [`tests/validation/test_vallado.py`](../tests/validation/test_vallado.py)  
+**Fixtures:** [`tests/fixtures/SGP4-VER.TLE`](../tests/fixtures/SGP4-VER.TLE) and [`tests/fixtures/tcppver.out`](../tests/fixtures/tcppver.out) (David Vallado's 33-entry official SGP4 verification suite).
+
+### Measured Residuals
+
+| Metric | Target | Measured | Margin |
+|---|---|---|---|
+| Valid state vectors checked | All 666 reference rows | **666 / 666** | Exact |
+| Max position residual ($\max \| \mathbf{r} - \mathbf{r}_{\text{ref}} \|_\infty$) | $\le 1.0 \times 10^{-6}\text{ km}$ (`1 mm`) | **`1.203e-07 km`** (`0.12 mm`) | 8.3× below limit |
+| Median position residual | — | **`4.072e-09 km`** (`4.1 µm`) | — |
+| Max velocity residual ($\max \| \mathbf{v} - \mathbf{v}_{\text{ref}} \|_\infty$) | $\le 1.0 \times 10^{-9}\text{ km/s}$ | **`4.997e-10 km/s`** | 2.0× below limit |
+| Median velocity residual | — | **`3.980e-10 km/s`** | — |
+| `propagate_grid(datetime, offsets_s)` (Vanguard 1) | $\le 1.5 \times 10^{-5}\text{ km}$ | Pos **`4.731e-09 km`**, Vel **`4.983e-10 km/s`** | Within ~20.1 µs split-JD floor |
+| Error-code match (decayed / corrupt orbits) | 100% (`7/7`) | **7 / 7 exact match** | Exact |
+
+### Errored / Decayed Cases Verified (`e != 0` Masked to `NaN`)
+
+All 7 non-zero SGP4 error codes in `SGP4-VER.TLE` are matched identically and masked to `NaN` in `PropagationGrid`:
+
+- `NORAD 22312` → error code `1`
+- `NORAD 28350` → error code `1`
+- `NORAD 28872` → error code `6`
+- `NORAD 29141` → error code `6`
+- `NORAD 33333` → error code `4`
+- `NORAD 33334` → error code `3`
+- `NORAD 20413` → error code `6`
+
+Additionally, `test_vallado_vanguard_wgs72_gravity_lock` confirms `SGP4Propagator` locks `WGS72` (matching `Satrec(..., WGS72)` to `< 1e-7 km` while diverging from `WGS84` by `> 5 m`).
+
+---
+
+## 4. Tier 2 — Screening, TCA Refinement & Invariants
+
+**Test modules:**
+- [`tests/validation/test_synthetic_tier2.py`](../tests/validation/test_synthetic_tier2.py) — closed-form analytical trajectories via `AnalyticalPropagator`
+- [`tests/validation/test_property_invariants.py`](../tests/validation/test_property_invariants.py) — `hypothesis` property-based tests
+- [`tests/validation/test_integration_m3.py`](../tests/validation/test_integration_m3.py) — 30-satellite offline integration, brute-force cross-check, and CLI reproducibility
+
+### Closed-Form Synthetic Scenarios
+
+Targets: $|\Delta\text{TCA}| \le 0.01\text{ s}$, $|\Delta d_{\min}| \le 10^{-4}\text{ km}$, $|\Delta v_{\text{rel}}| \le 10^{-6}\text{ km/s}$, 0% false negatives / 0% false positives.
+
+| Scenario | Ground Truth | Measured $\|\Delta\text{TCA}\|$ | Measured $\|\Delta d_{\min}\|$ | Measured $\|\Delta v_{\text{rel}}\|$ | Outcome |
+|---|---|---|---|---|---|
+| Head-on polar LEO (`15.2 km/s`, `dt = 60 s`, mid-step `t* = 90 s`) | `d_min = 0.0 km` | `5.684e-14 s` | `1.191e-12 km` | `0.000e+00 km/s` | **PASS** |
+| Head-on polar LEO (`15.2 km/s`, `dt = 60 s`, mid-step `t* = 90 s`) | `d_min = 0.5 km` | `0.000e+00 s` | `0.000e+00 km` | `0.000e+00 km/s` | **PASS** |
+| Head-on polar LEO (`15.2 km/s`, `dt = 60 s`, mid-step `t* = 90 s`) | `d_min = 4.95 km` | `1.137e-13 s` | `1.821e-13 km` | `0.000e+00 km/s` | **PASS** |
+| Head-on polar LEO just outside threshold (`1.01 × D_thresh`) | `d_min = 5.05 km` | — | 0 candidates | — | **PASS (0 FP)** |
+| Window boundary TCAs (`t_start = 0 s`, `t_end = 120 s`) | `d_min = 2.0 km` | $\le 10^{-12}\text{ s}$ | $\le 10^{-12}\text{ km}$ | $\le 10^{-12}\text{ km/s}$ | **PASS** |
+| Slow formation drift (`0.02 km/s`, >400 s inside 5 km sphere) | `d_min = 1.25 km` (pure Cross-Track) | `0.000e+00 s` | `0.000e+00 km` | `4.614e-16 km/s` | **PASS (1 clean TCA)** |
+| Full-orbit opposing polar pair (~95 min) | 2 encounters (North & South Pole) | $\le 0.01\text{ s}$ | $\le 10^{-4}\text{ km}$ | $\le 10^{-6}\text{ km/s}$ | **PASS (both recovered)** |
+| Non-intersecting shells (500 km LEO vs. 20,200 km MEO) | 0 encounters | — | 0 candidates | — | **PASS (0 FP)** |
+
+### Property-Based & Integration Invariants
+
+- **Pair Symmetry (`hypothesis`):** Swapping `(A, B)` to `(B, A)` recovers identical `TCA` and `MISS_DISTANCE_KM` with exact sign inversion on `RELATIVE_POSITION_TEME_KM` and `RELATIVE_VELOCITY_TEME_KMS`.
+- **Coarse-Step Invariance (`hypothesis` + real SGP4):** Screening across `dt = 15 s, 30 s, 60 s` recovers the exact same set of encounters with consistent `TCA` and `MISS_DISTANCE_KM`.
+- **Brute-Force Cross-Check (`test_integration_m3.py`):** On the 30-satellite, 4-shell LEO snapshot (`6 h`, `threshold = 5 km`), Stage 0 Hoots shell pruning (`77.9%` of 435 pairs eliminated) + Stage 1 `cKDTree` matches naive all-pairs screening with **0 missed candidates** (`16/16`).
+- **Bit-for-Bit Reproducibility:** Back-to-back `orbitguard screen` runs on the same snapshot and config emit identical `TCA`, `MISS_DISTANCE_KM`, `RELATIVE_SPEED_KMS`, `INPUT_CATALOG_SHA256`, and `CONFIG_SHA256`.
+
+---
+
+## 5. Tier 3 — Real-Data Benchmark (CelesTrak SOCRATES Plus Reconciliation)
+
+**Test module:** [`tests/validation/test_socrates.py`](../tests/validation/test_socrates.py)  
+**Fixtures:**
+- Catalog snapshot: [`tests/fixtures/omm_30sat_snapshot/`](../tests/fixtures/omm_30sat_snapshot/) (`SHA-256: bbf651f52944e3f94486e7fd96eb13eeba06ca7eb77d06a48bd2e6313f2cb29a`, 30 LEO objects across 4 altitude shells, 1 stale element `> 7 d`)
+- Reference SOCRATES Plus CSV: [`tests/fixtures/socrates_30sat_fixture.csv`](../tests/fixtures/socrates_30sat_fixture.csv) (18 events: 16 epoch-matched in-catalog, 1 epoch-mismatched in-catalog, 1 out-of-catalog)
+
+### Measured Reconciliation Output
+
+```text
+ORBITGUARD SOCRATES Plus Reconciliation — Tier-3 Status: PASS
+Events:       18 total, 17 in-catalog (16 epoch-matched, 1 epoch-mismatched)
+Recall:       100.00% (16/16 epoch-matched; target >= 95%)
+|dTCA|:       max=0.0059 s, median=0.0048 s (target <= 1 s)
+|dMiss|:      max=0.00049 km, median=0.00037 km (target <= 0.1 km)
+|dVrel|:      max=0.000492 km/s, median=0.000248 km/s (target <= 0.01 km/s)
+```
+
+### Handling Epoch-Mismatched GP Elements
+
+CelesTrak updates public GP (OMM) element sets roughly every 2 hours and runs SOCRATES Plus 3×/day. Because SGP4 propagation in LEO drifts ~1–3 km/day primarily in-track, even a few hours of element-epoch difference between a local snapshot and a SOCRATES run can shift TCA and miss distance across the 5 km threshold.
+
+`orbitguard validate-socrates` explicitly inspects the GP `EPOCH` timestamps of both objects when a `--snapshot` is supplied, separating **epoch-matched** pairs (`|Δepoch| <= 60 s`, used for the Tier-3 accuracy gate) from **epoch-mismatched** pairs (flagged separately rather than misclassified as algorithmic false negatives).
+
+---
+
+## 6. Laptop-Scale Performance & Memory Benchmarks (`OG-16`)
+
+**Benchmark harness:** [`scripts/benchmark_scale.py`](../scripts/benchmark_scale.py)  
+**Configuration:** `dt = 30.0 s`, `threshold = 5.0 km`, `v_rel_max = 16.0 km/s`, `R_coarse = 260.0 km`, `--isolate` (fresh subprocess per scenario for true OS peak RSS via `resource.getrusage`).
+
+| Scenario | Epochs ($T$) | Hoots Pruned | Encounters Found | Chunking | Wall-Clock Time | Peak RSS | Target | Status |
+|---|---:|---:|---:|---|---:|---:|---|---|
+| **`N = 200`, 24 h** | 2,881 | 70.7% | 3 | None | **`0.533 s`** | **`114.4 MiB`** | $\le 2.0\text{ s}$, $< 512\text{ MiB}$ | **PASS** |
+| **`N = 200`, 7 d** | 20,161 | 70.7% | 39 | None | **`3.799 s`** | **`305.0 MiB`** | $\le 15.0\text{ s}$, $< 512\text{ MiB}$ | **PASS** |
+| **`N = 1,000`, 24 h** | 2,881 | 70.8% | 102 | None | **`6.796 s`** | **`300.8 MiB`** | $< 512\text{ MiB}$ | **PASS** |
+| **`N = 1,000`, 7 d** | 20,161 | 70.8% | 709 | `24 h` | **`47.265 s`** | **`409.1 MiB`** | $< 512\text{ MiB}$ | **PASS** |
+
+### Key Profiling Optimizations (`OG-16`)
+
+Initial profiling on `N = 200 / 7 d` measured `239.06 s` due to unconditional `scipy.optimize.minimize_scalar` fallback calls inside `refine_interval`. Four targeted optimizations achieved a **63× speedup** (`239.06 s` → `3.799 s`) with zero change in numerical results:
+
+1. **Gated `minimize_scalar` fallback:** Only invoke bounded scalar minimization when the `brentq` range-rate sign-change bracket fails or step width exceeds `300 s`.
+2. **Monotonic-interval prefiltering & threshold early-exit:** Skip strictly receding/approaching brackets and defer `compute_ric` until a refined candidate passes `miss_distance_km <= threshold_km`.
+3. **Cached split-JD base epoch:** Precompute `(jd0, fr0)` once per `SGP4Propagator` instance in `propagate_pair`.
+4. **Overlapping time-window chunking (`chunk_hours`):** Propagates and screens one chunk at a time with explicit `del grid, r_grid, v_grid` between chunks (verified bit-for-bit identical to unchunked screening in `tests/unit/test_screening_catalog.py`), capping `N = 1,000 / 7 d` at `409.1 MiB` peak RSS (`< 512 MiB`).
+
+---
+
+## 7. Reproducing All Results Offline
+
+```bash
+# 1. Full offline test suite (all 92 unit + Tier-1/2/3 validation tests)
+uv run pytest --disable-socket -v
+
+# 2. Individual validation tiers
+uv run pytest --disable-socket tests/validation/test_vallado.py -v
+uv run pytest --disable-socket tests/validation/test_synthetic_tier2.py tests/validation/test_property_invariants.py -v
+uv run pytest --disable-socket tests/validation/test_socrates.py -v
+
+# 3. Tier-3 SOCRATES reconciliation CLI
+uv run orbitguard validate-socrates \
+  --socrates tests/fixtures/socrates_30sat_fixture.csv \
+  --snapshot tests/fixtures/omm_30sat_snapshot
+
+# 4. Isolated laptop-scale benchmarks
+uv run python scripts/benchmark_scale.py --scenario 200:24 --scenario 200:168 --scenario 1000:24 --isolate
+uv run python scripts/benchmark_scale.py --scenario 1000:168 --chunk-hours 24 --isolate
+```

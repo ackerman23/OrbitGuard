@@ -13,6 +13,7 @@ This directory contains the engineering documentation for **ORBITGUARD v1.0**, a
 | 5 | [`calculations_and_math.md`](calculations_and_math.md) | **Calculations & Mathematical Reference:** TEME invariance, WGS-72 constants, ~20.1 µs split-JD floor, SGP4 error codes, Stage 0 Hoots shell filter, Stage 1 non-skipping $R_{\text{coarse}}$, Stage 2 `brentq` TCA root-finding + RIC decomposition, and memory/runtime scaling arithmetic. |
 | 6 | [`sources_and_references.md`](sources_and_references.md) | **Data Sources, Oracles & Future Plans:** CelesTrak GP API rules (including July 11, 2026 5-digit NORAD exhaustion), Vallado `SGP4-VER.TLE` & SOCRATES Plus oracles, prior-art comparison, full academic/CCSDS citations, grounded post-v1.0 extensions (v1.1 Live 3D Web UI, v1.5/v2.0/v2.5), and permanent non-goals. |
 | 7 | [`debugging_and_profiling.md`](debugging_and_profiling.md) | **Debugging & Profiling Guide:** Logging conventions (`--verbose`/`--debug`), offline fixture workflow, `.vscode/launch.json`, and `cProfile`/`tracemalloc` usage. |
+| 8 | [`validation_report.md`](validation_report.md) | **Validation & Benchmark Report:** Recorded Tier-1 Vallado, Tier-2 synthetic/Hypothesis, Tier-3 SOCRATES Plus reconciliation, and `OG-16` laptop-scale runtime/RSS results. |
 
 ## Adaptable Iteration Plan & GitHub Backlog (`docs/plan/`)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -100,6 +101,9 @@ class SGP4Propagator:
             raise ValueError(msg)
         self._sats: list[Satrec] = list(sats)
         self._sat_array = SatrecArray(self._sats)
+        self._last_t0: datetime | None = None
+        self._last_jd0: float = 0.0
+        self._last_fr0: float = 0.0
 
     @classmethod
     def from_omm_records(cls, records: Sequence[OMMRecord]) -> SGP4Propagator:
@@ -178,7 +182,15 @@ class SGP4Propagator:
         offset_s: float,
     ) -> PairState:
         """Propagate pair (idx_a, idx_b) at exact instant t0 + offset_s in TEME (km, km/s)."""
-        jd, fr = _split_jd_scalar(t0, offset_s)
+        if self._last_t0 != t0:
+            jd0, fr0 = jday_datetime(_to_utc(t0))
+            self._last_t0 = t0
+            self._last_jd0 = float(jd0)
+            self._last_fr0 = float(fr0)
+        fr_total = self._last_fr0 + offset_s / 86400.0
+        day_shift = math.floor(fr_total)
+        jd = self._last_jd0 + day_shift
+        fr = fr_total - day_shift
         err_a, r_a_raw, v_a_raw = self._sats[idx_a].sgp4(jd, fr)
         err_b, r_b_raw, v_b_raw = self._sats[idx_b].sgp4(jd, fr)
 

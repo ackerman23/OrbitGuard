@@ -46,24 +46,32 @@ def compute_ric(
     r_rel: FloatArray,
 ) -> tuple[float, float, float]:
     """Project TEME relative position r_rel into primary's orthonormal RIC (RTN) frame."""
-    r_norm = float(np.linalg.norm(r_primary))
+    rx, ry, rz = float(r_primary[0]), float(r_primary[1]), float(r_primary[2])
+    r_norm = float(np.sqrt(rx * rx + ry * ry + rz * rz))
     if r_norm == 0.0:
         msg = "Primary position vector has zero magnitude; RIC frame is undefined"
         raise ValueError(msg)
-    r_hat = r_primary / r_norm
+    rhx, rhy, rhz = rx / r_norm, ry / r_norm, rz / r_norm
 
-    h_vec = np.cross(r_primary, v_primary)
-    h_norm = float(np.linalg.norm(h_vec))
+    vx, vy, vz = float(v_primary[0]), float(v_primary[1]), float(v_primary[2])
+    hx = ry * vz - rz * vy
+    hy = rz * vx - rx * vz
+    hz = rx * vy - ry * vx
+    h_norm = float(np.sqrt(hx * hx + hy * hy + hz * hz))
     if h_norm == 0.0:
         msg = "Primary angular momentum (r x v) is zero; RIC frame is undefined"
         raise ValueError(msg)
-    c_hat = h_vec / h_norm
-    i_hat = np.cross(c_hat, r_hat)
+    chx, chy, chz = hx / h_norm, hy / h_norm, hz / h_norm
 
+    ihx = chy * rhz - chz * rhy
+    ihy = chz * rhx - chx * rhz
+    ihz = chx * rhy - chy * rhx
+
+    dx, dy, dz = float(r_rel[0]), float(r_rel[1]), float(r_rel[2])
     return (
-        float(np.dot(r_hat, r_rel)),
-        float(np.dot(i_hat, r_rel)),
-        float(np.dot(c_hat, r_rel)),
+        rhx * dx + rhy * dy + rhz * dz,
+        ihx * dx + ihy * dy + ihz * dz,
+        chx * dx + chy * dy + chz * dz,
     )
 
 
@@ -108,6 +116,7 @@ def refine_interval(
     t_right_s: float,
     *,
     xtol: float = 1e-4,
+    threshold_km: float | None = None,
     state_left: PairState | None = None,
     state_right: PairState | None = None,
 ) -> PairEncounter | None:
@@ -188,37 +197,40 @@ def refine_interval(
             if star_state.err_a == 0 and star_state.err_b == 0:
                 candidates.append((t_star, star_state))
 
-    # Fallback: check for a strictly interior local minimum (e.g., wide step with multiple extrema)
-    # via bounded minimization of d^2(t). Monotonic endpoints are handled by screen_pair.
-    def dist_sq(t_s: float) -> float:
-        st = propagator.propagate_pair(idx_a, idx_b, t0, float(t_s))
-        if st.err_a != 0 or st.err_b != 0:
-            return float("inf")
-        r_rel = st.r_b - st.r_a
-        return float(np.dot(r_rel, r_rel))
+    # Fallback: bounded minimization of d^2(t) only if brentq failed to converge on a
+    # sign-change bracket or if the step is wide enough (> 300 s) for multiple extrema.
+    if not candidates and (
+        (effective_left < -zero_tol and effective_right > zero_tol) or span_s > 300.0
+    ):
 
-    res = minimize_scalar(
-        dist_sq,
-        bounds=(t_left_s, t_right_s),
-        method="bounded",
-        options={"xatol": xtol},
-    )
-    t_mid = float(res.x)
-    d2_left = float(np.dot(state_left.r_b - state_left.r_a, state_left.r_b - state_left.r_a))
-    d2_right = float(np.dot(state_right.r_b - state_right.r_a, state_right.r_b - state_right.r_a))
-    candidate_mid_state_raw = propagator.propagate_pair(idx_a, idx_b, t0, t_mid)
-    candidate_mid_state: PairState | None = None
-    if candidate_mid_state_raw.err_a == 0 and candidate_mid_state_raw.err_b == 0:
-        candidate_mid_state = candidate_mid_state_raw
-    if candidate_mid_state is not None:
-        d2_mid = float(
-            np.dot(
-                candidate_mid_state.r_b - candidate_mid_state.r_a,
-                candidate_mid_state.r_b - candidate_mid_state.r_a,
-            )
+        def dist_sq(t_s: float) -> float:
+            st = propagator.propagate_pair(idx_a, idx_b, t0, float(t_s))
+            if st.err_a != 0 or st.err_b != 0:
+                return float("inf")
+            r_rel = st.r_b - st.r_a
+            return float(np.dot(r_rel, r_rel))
+
+        res = minimize_scalar(
+            dist_sq,
+            bounds=(t_left_s, t_right_s),
+            method="bounded",
+            options={"xatol": xtol},
         )
-        if d2_mid < min(d2_left, d2_right):
-            candidates.append((t_mid, candidate_mid_state))
+        t_mid = float(res.x)
+        d2_left = float(np.dot(state_left.r_b - state_left.r_a, state_left.r_b - state_left.r_a))
+        d2_right = float(
+            np.dot(state_right.r_b - state_right.r_a, state_right.r_b - state_right.r_a)
+        )
+        candidate_mid_state_raw = propagator.propagate_pair(idx_a, idx_b, t0, t_mid)
+        if candidate_mid_state_raw.err_a == 0 and candidate_mid_state_raw.err_b == 0:
+            d2_mid = float(
+                np.dot(
+                    candidate_mid_state_raw.r_b - candidate_mid_state_raw.r_a,
+                    candidate_mid_state_raw.r_b - candidate_mid_state_raw.r_a,
+                )
+            )
+            if d2_mid < min(d2_left, d2_right):
+                candidates.append((t_mid, candidate_mid_state_raw))
 
     if not candidates:
         return None
@@ -229,6 +241,10 @@ def refine_interval(
         return float(np.dot(r_rel, r_rel))
 
     best_t, best_state = min(candidates, key=candidate_d2)
+    if threshold_km is not None:
+        r_rel_best = best_state.r_b - best_state.r_a
+        if float(np.dot(r_rel_best, r_rel_best)) > threshold_km * threshold_km:
+            return None
     return _pair_encounter_from_state(idx_a, idx_b, t0, best_t, best_state)
 
 
@@ -489,6 +505,21 @@ def _query_epoch_pairs(
     return pairs
 
 
+def _chunk_slices(n_epochs: int, max_steps_per_chunk: int) -> list[tuple[int, int]]:
+    """Partition epoch indices [0, n_epochs) into overlapping chunks sharing 1 boundary epoch."""
+    if n_epochs <= 1 or max_steps_per_chunk <= 0 or n_epochs <= max_steps_per_chunk + 1:
+        return [(0, n_epochs)]
+    slices: list[tuple[int, int]] = []
+    start = 0
+    while start < n_epochs - 1:
+        end = min(start + max_steps_per_chunk + 1, n_epochs)
+        slices.append((start, end))
+        if end >= n_epochs:
+            break
+        start = end - 1
+    return slices
+
+
 def screen_catalog(
     propagator: Propagator,
     config: ScreeningConfig,
@@ -496,12 +527,20 @@ def screen_catalog(
     *,
     xtol: float = 1e-4,
     dedup_tol_s: float = 1e-2,
+    chunk_hours: float | None = None,
 ) -> ScreeningResult:
-    """Screen all object pairs in propagator using Stage 0 Hoots, Stage 1 cKDTree, Stage 2 TCA."""
+    """Screen all object pairs in propagator using Stage 0 Hoots, Stage 1 cKDTree, Stage 2 TCA.
+
+    Pass ``chunk_hours`` (e.g. ``24.0``) to propagate and screen the window in overlapping
+    time chunks, bounding peak grid memory for large catalogs (N >= 1,000 over 7 days).
+    """
     t_wall_start = time.perf_counter()
     n_obj = propagator.num_objects
     if records is not None and len(records) != n_obj:
         msg = f"records length ({len(records)}) does not match propagator.num_objects ({n_obj})"
+        raise ValueError(msg)
+    if chunk_hours is not None and chunk_hours <= 0.0:
+        msg = f"chunk_hours must be strictly positive, got {chunk_hours}"
         raise ValueError(msg)
 
     offsets_s = build_time_grid(config)
@@ -522,11 +561,10 @@ def screen_catalog(
         hoots_surviving = total_pairs
         hoots_pruned = 0
 
-    grid = propagator.propagate_grid(config.t_start, offsets_s)
-    errored_states = int(np.count_nonzero(grid.errors != 0))
-    grid_props = n_obj * n_epochs
-
     if n_obj < 2 or hoots_surviving == 0:
+        grid = propagator.propagate_grid(config.t_start, offsets_s)
+        errored_states = int(np.count_nonzero(grid.errors != 0))
+        grid_props = n_obj * n_epochs
         wall_s = time.perf_counter() - t_wall_start
         return ScreeningResult(
             encounters=[],
@@ -547,94 +585,134 @@ def screen_catalog(
             ),
         )
 
+    if chunk_hours is not None:
+        max_steps = max(1, round((chunk_hours * 3600.0) / config.coarse_step_s))
+        chunks = _chunk_slices(n_epochs, max_steps)
+    else:
+        chunks = [(0, n_epochs)]
+
     r_coarse = config.coarse_radius_km
     thresh = config.threshold_km
-    flagged_intervals: set[tuple[int, int, int]] = set()
-    pairs_first = np.empty((0, 2), dtype=np.intp)
-    pairs_last = np.empty((0, 2), dtype=np.intp)
-
-    for k in range(n_epochs):
-        pairs_k = _query_epoch_pairs(grid, k, r_coarse, allowed_mask)
-        if k == 0:
-            pairs_first = pairs_k
-        if k == n_epochs - 1:
-            pairs_last = pairs_k
-
-        for idx_a_raw, idx_b_raw in pairs_k:
-            idx_a = int(idx_a_raw)
-            idx_b = int(idx_b_raw)
-            if k > 0 and grid.errors[idx_a, k - 1] == 0 and grid.errors[idx_b, k - 1] == 0:
-                flagged_intervals.add((idx_a, idx_b, k - 1))
-            if (
-                k < n_epochs - 1
-                and grid.errors[idx_a, k + 1] == 0
-                and grid.errors[idx_b, k + 1] == 0
-            ):
-                flagged_intervals.add((idx_a, idx_b, k))
-
     counting_prop = _CountingPropagator(propagator)
     raw_hits: list[PairEncounter] = []
-    for idx_a, idx_b, k in sorted(flagged_intervals):
-        enc = refine_interval(
-            counting_prop,
-            idx_a,
-            idx_b,
-            config.t_start,
-            float(offsets_s[k]),
-            float(offsets_s[k + 1]),
-            xtol=xtol,
-            state_left=_pair_state_from_grid(grid, idx_a, idx_b, k),
-            state_right=_pair_state_from_grid(grid, idx_a, idx_b, k + 1),
-        )
-        if enc is not None and enc.miss_distance_km <= thresh:
-            raw_hits.append(enc)
+    total_errored_states = 0
+    total_grid_props = 0
+    total_flagged_intervals = 0
 
-    # Window boundary checks (t_start receding, t_end approaching).
-    for idx_a_raw, idx_b_raw in pairs_first:
-        idx_a = int(idx_a_raw)
-        idx_b = int(idx_b_raw)
-        st0 = _pair_state_from_grid(grid, idx_a, idx_b, 0)
-        if (
-            st0.err_a == 0
-            and st0.err_b == 0
-            and float(np.linalg.norm(st0.r_b - st0.r_a)) <= thresh
-            and _range_rate_numerator(st0) >= 0.0
-        ):
-            raw_hits.append(
-                _pair_encounter_from_state(idx_a, idx_b, config.t_start, float(offsets_s[0]), st0)
+    for chunk_idx, (c_start, c_end) in enumerate(chunks):
+        chunk_offsets = offsets_s[c_start:c_end]
+        chunk_len = len(chunk_offsets)
+        grid = propagator.propagate_grid(config.t_start, chunk_offsets)
+        total_errored_states += int(np.count_nonzero(grid.errors != 0))
+        total_grid_props += n_obj * chunk_len
+
+        flagged_intervals: set[tuple[int, int, int]] = set()
+        pairs_first = np.empty((0, 2), dtype=np.intp)
+        pairs_last = np.empty((0, 2), dtype=np.intp)
+
+        for k in range(chunk_len):
+            pairs_k = _query_epoch_pairs(grid, k, r_coarse, allowed_mask)
+            if chunk_idx == 0 and k == 0:
+                pairs_first = pairs_k
+            if chunk_idx == len(chunks) - 1 and k == chunk_len - 1:
+                pairs_last = pairs_k
+
+            for idx_a_raw, idx_b_raw in pairs_k:
+                idx_a = int(idx_a_raw)
+                idx_b = int(idx_b_raw)
+                if k > 0 and grid.errors[idx_a, k - 1] == 0 and grid.errors[idx_b, k - 1] == 0:
+                    flagged_intervals.add((idx_a, idx_b, k - 1))
+                if (
+                    k < chunk_len - 1
+                    and grid.errors[idx_a, k + 1] == 0
+                    and grid.errors[idx_b, k + 1] == 0
+                ):
+                    flagged_intervals.add((idx_a, idx_b, k))
+
+        total_flagged_intervals += len(flagged_intervals)
+        r_grid = grid.r
+        v_grid = grid.v
+        for idx_a, idx_b, k in sorted(flagged_intervals):
+            t_l = float(chunk_offsets[k])
+            t_r = float(chunk_offsets[k + 1])
+            if t_r - t_l <= 300.0:
+                dr_l = r_grid[idx_b, k] - r_grid[idx_a, k]
+                dv_l = v_grid[idx_b, k] - v_grid[idx_a, k]
+                f_l = float(dr_l[0] * dv_l[0] + dr_l[1] * dv_l[1] + dr_l[2] * dv_l[2])
+                dr_r = r_grid[idx_b, k + 1] - r_grid[idx_a, k + 1]
+                dv_r = v_grid[idx_b, k + 1] - v_grid[idx_a, k + 1]
+                f_r = float(dr_r[0] * dv_r[0] + dr_r[1] * dv_r[1] + dr_r[2] * dv_r[2])
+                if (f_l < -1e-8 and f_r < -1e-8) or (f_l > 1e-8 and f_r > 1e-8):
+                    continue
+                if f_l > 1e-8 and f_r < -1e-8:
+                    continue
+
+            enc = refine_interval(
+                counting_prop,
+                idx_a,
+                idx_b,
+                config.t_start,
+                t_l,
+                t_r,
+                xtol=xtol,
+                threshold_km=thresh,
+                state_left=_pair_state_from_grid(grid, idx_a, idx_b, k),
+                state_right=_pair_state_from_grid(grid, idx_a, idx_b, k + 1),
             )
+            if enc is not None and enc.miss_distance_km <= thresh:
+                raw_hits.append(enc)
 
-    last = n_epochs - 1
-    if last > 0:
-        for idx_a_raw, idx_b_raw in pairs_last:
-            idx_a = int(idx_a_raw)
-            idx_b = int(idx_b_raw)
-            st_end = _pair_state_from_grid(grid, idx_a, idx_b, last)
-            if (
-                st_end.err_a == 0
-                and st_end.err_b == 0
-                and float(np.linalg.norm(st_end.r_b - st_end.r_a)) <= thresh
-                and _range_rate_numerator(st_end) <= 0.0
-            ):
-                raw_hits.append(
-                    _pair_encounter_from_state(
-                        idx_a, idx_b, config.t_start, float(offsets_s[last]), st_end
+        # Global window boundary checks (t_start receding, t_end approaching).
+        if chunk_idx == 0:
+            for idx_a_raw, idx_b_raw in pairs_first:
+                idx_a = int(idx_a_raw)
+                idx_b = int(idx_b_raw)
+                st0 = _pair_state_from_grid(grid, idx_a, idx_b, 0)
+                if (
+                    st0.err_a == 0
+                    and st0.err_b == 0
+                    and float(np.linalg.norm(st0.r_b - st0.r_a)) <= thresh
+                    and _range_rate_numerator(st0) >= 0.0
+                ):
+                    raw_hits.append(
+                        _pair_encounter_from_state(
+                            idx_a, idx_b, config.t_start, float(chunk_offsets[0]), st0
+                        )
                     )
-                )
+
+        if chunk_idx == len(chunks) - 1 and n_epochs > 1:
+            last = chunk_len - 1
+            for idx_a_raw, idx_b_raw in pairs_last:
+                idx_a = int(idx_a_raw)
+                idx_b = int(idx_b_raw)
+                st_end = _pair_state_from_grid(grid, idx_a, idx_b, last)
+                if (
+                    st_end.err_a == 0
+                    and st_end.err_b == 0
+                    and float(np.linalg.norm(st_end.r_b - st_end.r_a)) <= thresh
+                    and _range_rate_numerator(st_end) <= 0.0
+                ):
+                    raw_hits.append(
+                        _pair_encounter_from_state(
+                            idx_a, idx_b, config.t_start, float(chunk_offsets[last]), st_end
+                        )
+                    )
+
+        del grid, r_grid, v_grid
 
     encounters = deduplicate_encounters(raw_hits, tol_s=dedup_tol_s)
     wall_s = time.perf_counter() - t_wall_start
-    total_props = grid_props + 2 * counting_prop.pair_calls
+    total_props = total_grid_props + 2 * counting_prop.pair_calls
     stats = ScreeningStats(
         num_objects=n_obj,
         num_epochs=n_epochs,
         total_pairs=total_pairs,
         hoots_pairs_surviving=hoots_surviving,
         hoots_pairs_pruned=hoots_pruned,
-        coarse_candidate_intervals=len(flagged_intervals),
+        coarse_candidate_intervals=total_flagged_intervals,
         refined_encounters=len(encounters),
-        errored_grid_states=errored_states,
-        grid_propagations=grid_props,
+        errored_grid_states=total_errored_states,
+        grid_propagations=total_grid_props,
         refinement_pair_calls=counting_prop.pair_calls,
         total_propagations=total_props,
         wall_time_s=wall_s,
@@ -646,7 +724,7 @@ def screen_catalog(
         n_epochs,
         hoots_surviving,
         total_pairs,
-        len(flagged_intervals),
+        total_flagged_intervals,
         len(encounters),
         wall_s,
     )

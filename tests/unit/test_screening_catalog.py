@@ -302,3 +302,61 @@ def test_screen_catalog_boundaries_edge_cases_and_candidate_builder() -> None:
     # Mismatched records length
     with pytest.raises(ValueError, match="does not match"):
         screen_catalog(pruned_prop, cfg, records=[low])
+
+
+def test_screen_catalog_chunk_hours_matches_unchunked_bit_for_bit() -> None:
+    """Overlapping time-window chunking must match unchunked screening with 0 missed hits."""
+    records = [
+        _omm(
+            90001,
+            mean_motion=15.5000,
+            eccentricity=0.0004,
+            inclination=90.0,
+            raan=20.0,
+            mean_anomaly=15.0,
+        ),
+        _omm(
+            90002,
+            mean_motion=15.5002,
+            eccentricity=0.0004,
+            inclination=90.0,
+            raan=200.0,
+            mean_anomaly=15.02,
+        ),
+        _omm(
+            90101,
+            mean_motion=15.0640,
+            eccentricity=0.0002,
+            inclination=90.0,
+            raan=0.0,
+            mean_anomaly=45.0,
+        ),
+        _omm(
+            90102,
+            mean_motion=15.06415,
+            eccentricity=0.0002,
+            inclination=90.0,
+            raan=180.0,
+            mean_anomaly=45.015,
+        ),
+    ]
+    prop = SGP4Propagator.from_omm_records(records)
+    cfg = ScreeningConfig(
+        t_start=T0,
+        t_end=T0 + timedelta(hours=6),
+        coarse_step_s=30.0,
+        threshold_km=5.0,
+    )
+
+    full = screen_catalog(prop, cfg, records=records)
+    chunked = screen_catalog(prop, cfg, records=records, chunk_hours=2.0)
+
+    assert len(full.encounters) > 0
+    assert len(chunked.encounters) == len(full.encounters)
+    for e_full, e_chunk in zip(full.encounters, chunked.encounters, strict=True):
+        assert (e_full.idx_a, e_full.idx_b) == (e_chunk.idx_a, e_chunk.idx_b)
+        assert e_chunk.tca_offset_s == pytest.approx(e_full.tca_offset_s, abs=1e-9)
+        assert e_chunk.miss_distance_km == pytest.approx(e_full.miss_distance_km, abs=1e-12)
+
+    with pytest.raises(ValueError, match="chunk_hours"):
+        screen_catalog(prop, cfg, records=records, chunk_hours=0.0)

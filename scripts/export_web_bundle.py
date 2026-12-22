@@ -439,7 +439,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         datefmt="%Y-%m-%dT%H:%M:%S",
     )
     args = _build_parser().parse_args(argv)
-    groups: Sequence[str] = args.groups if args.groups else DEFAULT_GROUPS
+    if args.groups:
+        groups: Sequence[str] = [
+            part.strip() for raw in args.groups for part in raw.split(",") if part.strip()
+        ]
+    else:
+        groups = DEFAULT_GROUPS
     t_start = _parse_utc(args.start) if args.start else None
 
     try:

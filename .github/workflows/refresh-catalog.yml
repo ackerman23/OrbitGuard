@@ -59,18 +59,9 @@ jobs:
           INPUT_HOURS: ${{ github.event.inputs.hours || '24' }}
           INPUT_THRESHOLD: ${{ github.event.inputs.threshold_km || '5.0' }}
         run: |
-          GROUP_ARGS=()
-          IFS=',' read -ra GROUPS <<< "$INPUT_GROUPS"
-          for grp in "${GROUPS[@]}"; do
-            trimmed="$(echo "$grp" | xargs)"
-            if [ -n "$trimmed" ]; then
-              GROUP_ARGS+=(--group "$trimmed")
-            fi
-          done
-
           uv run python scripts/export_web_bundle.py \
             --out-dir web/public/data \
-            "${GROUP_ARGS[@]}" \
+            --group "$INPUT_GROUPS" \
             --hours "$INPUT_HOURS" \
             --threshold "$INPUT_THRESHOLD" \
             --keep-existing-on-error

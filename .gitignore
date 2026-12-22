@@ -38,6 +38,7 @@ experiments/*
 # Web frontend build & dependencies
 web/node_modules/
 web/dist/
+web/.vite/
 
 # OS & editor files
 .DS_Store

@@ -31,6 +31,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("conjunctions");
   const [conjFilter, setConjFilter] = useState<ConjFilter>("all");
+  const [hideDocked, setHideDocked] = useState(true);
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -38,6 +39,7 @@ export function App() {
   const [selectedConj, setSelectedConj] = useState<ConjunctionCandidate | null>(null);
   const [telemetry, setTelemetry] = useState<LiveTelemetry | null>(null);
   const [flyNonce, setFlyNonce] = useState(0);
+  const [resetViewNonce, setResetViewNonce] = useState(0);
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [warp, setWarp] = useState<number>(60);
@@ -122,12 +124,13 @@ export function App() {
   const filteredConjunctions = useMemo(() => {
     const list = conjReport?.CANDIDATES ?? [];
     return list.filter((c) => {
+      if (hideDocked && c.RELATIVE_SPEED_KMS < 0.05) return false;
       if (conjFilter === "close") return c.MISS_DISTANCE_KM < 1.0;
       if (conjFilter === "fast") return c.RELATIVE_SPEED_KMS > 12.0;
       if (conjFilter === "stale") return c.OBJECT1.STALE_WARNING || c.OBJECT2.STALE_WARNING;
       return true;
     });
-  }, [conjReport, conjFilter]);
+  }, [conjReport, conjFilter, hideDocked]);
 
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -167,8 +170,7 @@ export function App() {
   const handleSelectConjunction = (c: ConjunctionCandidate) => {
     setSelectedConj(c);
     setSelectedSat(null);
-    const replayStart = new Date(new Date(c.TCA).getTime() - 45_000);
-    jumpClock(replayStart);
+    jumpClock(new Date(new Date(c.TCA).getTime() - 45_000));
     setWarp(5);
     setIsPlaying(true);
     setFlyNonce((n) => n + 1);
@@ -191,168 +193,228 @@ export function App() {
     jumpClock(target);
   };
 
-  return (
-    <div className="app-shell">
-      <OrbitalGlobe
-        objects={catalog?.objects ?? []}
-        visibleIds={visibleIds}
-        simTimeRef={simTimeRef}
-        selectedId={selectedSat?.NORAD_CAT_ID_STR ?? null}
-        selectedConjunction={selectedConj}
-        flyNonce={flyNonce}
-        onSelectObject={handleSelectSatellite}
-        onTelemetryUpdate={setTelemetry}
-      />
+  const hasRightInspector = selectedConj !== null || selectedSat !== null;
 
-      {/* Top-left identity */}
-      <header className="hud-panel hud-top-left">
-        <div className="brand-row">
-          <h1 className="brand-title">OrbitGuard</h1>
-          <span className="status-pill">Non-operational screening</span>
+  return (
+    <div className="console-shell">
+      {/* Top 44px Telemetry Bar */}
+      <header className="topbar">
+        <div className="topbar-left">
+          <button
+            type="button"
+            className="btn-subtle"
+            onClick={() => setSidebarOpen((o) => !o)}
+            aria-label={sidebarOpen ? "Hide operations panel" : "Show operations panel"}
+          >
+            {sidebarOpen ? "Hide panel" : "Show panel"}
+          </button>
+          <span className="brand-wordmark">OrbitGuard</span>
+          <span className="non-op-tag">Non-operational screening</span>
         </div>
-        <p className="brand-meta">
-          {catalog ? (
-            <>
-              <span className="mono">{catalog.record_count}</span> tracked objects &bull;{" "}
-              <span className="mono">{conjReport?.CANDIDATES.length ?? 0}</span> close approaches
-            </>
-          ) : error ? (
+
+        <div className="topbar-metrics mono">
+          {error ? (
             <span className="error-text">{error}</span>
           ) : (
-            "Loading orbital catalog..."
+            <>
+              <span>
+                <strong>{catalog?.record_count ?? "—"}</strong> objects
+              </span>
+              <span className="sep">|</span>
+              <span>
+                <strong>{filteredConjunctions.length}</strong> passes
+              </span>
+              {meta ? (
+                <>
+                  <span className="sep">|</span>
+                  <span className="muted">Sync {formatUtc(new Date(meta.last_updated_utc))}</span>
+                </>
+              ) : null}
+            </>
           )}
-        </p>
-        {meta ? (
-          <p className="brand-sub">
-            Updated <span className="mono">{formatUtc(new Date(meta.last_updated_utc))}</span>
-          </p>
-        ) : null}
+        </div>
+
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="btn-subtle"
+            onClick={() => setResetViewNonce((n) => n + 1)}
+          >
+            Reset camera
+          </button>
+          <a
+            className="btn-subtle link-btn"
+            href="https://github.com/ackerman23/OrbitGuard"
+            target="_blank"
+            rel="noreferrer"
+          >
+            GitHub
+          </a>
+        </div>
       </header>
 
-      {/* Left collapsible conjunction & catalog sidebar */}
-      <Sidebar
-        isOpen={sidebarOpen}
-        onToggleOpen={() => setSidebarOpen((o) => !o)}
-        tab={sidebarTab}
-        onTabChange={setSidebarTab}
-        conjunctions={filteredConjunctions}
-        conjFilter={conjFilter}
-        onConjFilterChange={setConjFilter}
-        selectedConjunction={selectedConj}
-        onSelectConjunction={handleSelectConjunction}
-        catalogObjects={filteredCatalog}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        catalogFilter={catalogFilter}
-        onCatalogFilterChange={setCatalogFilter}
-        selectedSatId={selectedSat?.NORAD_CAT_ID_STR ?? null}
-        onSelectSatellite={handleSelectSatellite}
-      />
+      {/* Main Docked Workspace */}
+      <div
+        className="workspace"
+        data-left={sidebarOpen ? "open" : "closed"}
+        data-right={hasRightInspector ? "open" : "closed"}
+      >
+        {sidebarOpen ? (
+          <Sidebar
+            tab={sidebarTab}
+            onTabChange={setSidebarTab}
+            conjunctions={filteredConjunctions}
+            conjFilter={conjFilter}
+            onConjFilterChange={setConjFilter}
+            hideDocked={hideDocked}
+            onToggleHideDocked={() => setHideDocked((v) => !v)}
+            selectedConjunction={selectedConj}
+            onSelectConjunction={handleSelectConjunction}
+            catalogObjects={filteredCatalog}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            catalogFilter={catalogFilter}
+            onCatalogFilterChange={setCatalogFilter}
+            selectedSatId={selectedSat?.NORAD_CAT_ID_STR ?? null}
+            onSelectSatellite={handleSelectSatellite}
+          />
+        ) : null}
 
-      {/* Right inspector: Conjunction detail OR single satellite detail */}
-      {selectedConj ? (
-        <ConjunctionInspector
-          candidate={selectedConj}
-          objectsById={objectsById}
-          simTime={displayTime}
-          onReplay={() => {
-            jumpClock(new Date(new Date(selectedConj.TCA).getTime() - 45_000));
-            setWarp(5);
-            setIsPlaying(true);
-            setFlyNonce((n) => n + 1);
-          }}
-          onJumpToTca={() => {
-            jumpClock(new Date(selectedConj.TCA));
-            setIsPlaying(false);
-            setFlyNonce((n) => n + 1);
-          }}
-          onScrubDt={(dtSeconds) => {
-            jumpClock(new Date(new Date(selectedConj.TCA).getTime() + dtSeconds * 1000));
-            setIsPlaying(false);
-          }}
-          onClose={() => setSelectedConj(null)}
-        />
-      ) : selectedSat ? (
-        <aside className="hud-panel hud-top-right" aria-label="Selected satellite details">
-          <div className="inspector-header">
-            <div>
-              <h2 className="inspector-title">{selectedSat.OBJECT_NAME}</h2>
-              <p className="inspector-id mono">
-                NORAD {selectedSat.NORAD_CAT_ID_STR} &bull; {selectedSat.REGIME}
-              </p>
-            </div>
+        {/* Center 3D Earth Viewport + Docked Bottom Timebar */}
+        <main className="viewport-stage">
+          <OrbitalGlobe
+            objects={catalog?.objects ?? []}
+            visibleIds={visibleIds}
+            simTimeRef={simTimeRef}
+            selectedId={selectedSat?.NORAD_CAT_ID_STR ?? null}
+            selectedConjunction={selectedConj}
+            flyNonce={flyNonce}
+            resetViewNonce={resetViewNonce}
+            onSelectObject={handleSelectSatellite}
+            onTelemetryUpdate={setTelemetry}
+          />
+
+          <footer className="timebar" aria-label="Simulation time controls">
             <button
               type="button"
-              className="ghost-btn compact-btn"
-              onClick={() => setSelectedSat(null)}
+              className="btn-accent"
+              onClick={() => setIsPlaying((prev) => !prev)}
             >
-              Clear
+              {isPlaying ? "Pause" : "Play"}
             </button>
-          </div>
 
-          <dl className="telemetry-grid">
-            <div>
-              <dt>Altitude</dt>
-              <dd className="mono">
-                {telemetry
-                  ? `${telemetry.altitudeKm.toFixed(1)} km`
-                  : `${selectedSat.PERIGEE_KM.toFixed(0)} km`}
-              </dd>
-            </div>
-            <div>
-              <dt>Speed</dt>
-              <dd className="mono">{telemetry ? `${telemetry.speedKms.toFixed(2)} km/s` : "—"}</dd>
-            </div>
-            <div>
-              <dt>Orbit band</dt>
-              <dd className="mono">
-                {selectedSat.PERIGEE_KM.toFixed(0)}–{selectedSat.APOGEE_KM.toFixed(0)} km
-              </dd>
-            </div>
-            <div>
-              <dt>Element age</dt>
-              <dd className={selectedSat.STALE_WARNING ? "mono warn-text" : "mono"}>
-                {Math.abs(selectedSat.ELEMENT_AGE_DAYS).toFixed(2)} d
-                {selectedSat.STALE_WARNING ? " (stale)" : ""}
-              </dd>
-            </div>
-          </dl>
-        </aside>
-      ) : (
-        <div className="hud-hint">Select a pass or click any satellite</div>
-      )}
+            <span className="timebar-clock mono" aria-live="off">
+              {formatUtc(displayTime)}
+            </span>
 
-      {/* Bottom-center timeline dock */}
-      <footer className="hud-panel hud-bottom-dock" aria-label="Simulation time controls">
-        <button
-          type="button"
-          className="primary-btn"
-          onClick={() => setIsPlaying((prev) => !prev)}
-        >
-          {isPlaying ? "Pause" : "Play"}
-        </button>
+            <div className="warp-strip" role="group" aria-label="Time warp speed">
+              {WARP_SPEEDS.map((speed) => (
+                <button
+                  key={speed}
+                  type="button"
+                  className={warp === speed ? "warp-item active" : "warp-item"}
+                  onClick={() => setWarp(speed)}
+                >
+                  {speed}x
+                </button>
+              ))}
+            </div>
 
-        <div className="clock-readout mono" aria-live="off">
-          {formatUtc(displayTime)}
-        </div>
-
-        <div className="warp-group" role="group" aria-label="Time warp speed">
-          {WARP_SPEEDS.map((speed) => (
-            <button
-              key={speed}
-              type="button"
-              className={warp === speed ? "warp-btn active" : "warp-btn"}
-              onClick={() => setWarp(speed)}
-            >
-              {speed}x
+            <button type="button" className="btn-subtle" onClick={handleJumpNow}>
+              Live UTC
             </button>
-          ))}
-        </div>
+          </footer>
+        </main>
 
-        <button type="button" className="ghost-btn" onClick={handleJumpNow}>
-          Reset clock
-        </button>
-      </footer>
+        {/* Right Docked Telemetry Inspector */}
+        {selectedConj ? (
+          <ConjunctionInspector
+            candidate={selectedConj}
+            objectsById={objectsById}
+            simTime={displayTime}
+            onReplay={() => {
+              jumpClock(new Date(new Date(selectedConj.TCA).getTime() - 45_000));
+              setWarp(5);
+              setIsPlaying(true);
+              setFlyNonce((n) => n + 1);
+            }}
+            onJumpToTca={() => {
+              jumpClock(new Date(selectedConj.TCA));
+              setIsPlaying(false);
+              setFlyNonce((n) => n + 1);
+            }}
+            onScrubDt={(dtSeconds) => {
+              jumpClock(new Date(new Date(selectedConj.TCA).getTime() + dtSeconds * 1000));
+              setIsPlaying(false);
+            }}
+            onClose={() => setSelectedConj(null)}
+          />
+        ) : selectedSat ? (
+          <aside className="dock-right" aria-label="Selected satellite details">
+            <div className="insp-section insp-head">
+              <div className="insp-head-top">
+                <span className="regime-badge mono">{selectedSat.REGIME}</span>
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={() => setSelectedSat(null)}
+                >
+                  Close
+                </button>
+              </div>
+              <h2 className="sat-heading">{selectedSat.OBJECT_NAME}</h2>
+              <div className="field-sub mono">
+                NORAD #{selectedSat.NORAD_CAT_ID_STR} &middot; {selectedSat.OBJECT_ID}
+              </div>
+            </div>
+
+            <div className="insp-section">
+              <div className="kpi-two-col">
+                <div>
+                  <div className="field-label">Live altitude</div>
+                  <div className="kpi-num mono">
+                    {telemetry
+                      ? `${telemetry.altitudeKm.toFixed(1)} km`
+                      : `${selectedSat.PERIGEE_KM.toFixed(0)} km`}
+                  </div>
+                </div>
+                <div>
+                  <div className="field-label">Orbital speed</div>
+                  <div className="kpi-num mono">
+                    {telemetry ? `${telemetry.speedKms.toFixed(2)} km/s` : "—"}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="insp-section">
+              <dl className="kv-list">
+                <div>
+                  <dt>Perigee / Apogee</dt>
+                  <dd className="mono">
+                    {selectedSat.PERIGEE_KM.toFixed(1)} / {selectedSat.APOGEE_KM.toFixed(1)} km
+                  </dd>
+                </div>
+                <div>
+                  <dt>Inclination</dt>
+                  <dd className="mono">{selectedSat.INCLINATION.toFixed(2)}&deg;</dd>
+                </div>
+                <div>
+                  <dt>Element age</dt>
+                  <dd className={selectedSat.STALE_WARNING ? "mono warn-inline" : "mono"}>
+                    {Math.abs(selectedSat.ELEMENT_AGE_DAYS).toFixed(2)} d
+                    {selectedSat.STALE_WARNING ? " (stale)" : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Groups</dt>
+                  <dd className="mono">{selectedSat.GROUPS.join(", ")}</dd>
+                </div>
+              </dl>
+            </div>
+          </aside>
+        ) : null}
+      </div>
     </div>
   );
 }

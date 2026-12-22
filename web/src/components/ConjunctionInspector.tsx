@@ -50,59 +50,58 @@ export function ConjunctionInspector({
   const maxRic = Math.max(0.001, Math.abs(rKm), Math.abs(iKm), Math.abs(cKm));
 
   return (
-    <aside className="hud-panel inspector-drawer" aria-label="Conjunction encounter inspector">
-      <div className="inspector-header">
-        <div>
-          <span className="status-pill">Non-operational screening</span>
-          <h2 className="inspector-title" style={{ marginTop: "0.45rem" }}>
-            <span className="dot-primary" /> {candidate.OBJECT1.OBJECT_NAME}
-          </h2>
-          <h2 className="inspector-title">
-            <span className="dot-secondary" /> {candidate.OBJECT2.OBJECT_NAME}
-          </h2>
-          <p className="inspector-id mono">
-            {candidate.OBJECT1.OBJECT_DESIGNATOR} vs {candidate.OBJECT2.OBJECT_DESIGNATOR}
-          </p>
+    <aside className="dock-right" aria-label="Conjunction encounter inspector">
+      <div className="insp-section insp-head">
+        <div className="insp-head-top">
+          <span className="non-op-tag">Non-operational candidate</span>
+          <button type="button" className="btn-subtle" onClick={onClose}>
+            Close
+          </button>
         </div>
-        <button type="button" className="ghost-btn compact-btn" onClick={onClose}>
-          Close
-        </button>
+        <div className="pair-stack">
+          <div className="pair-line">
+            <span className="dot-primary" />
+            <span className="pair-name">{candidate.OBJECT1.OBJECT_NAME}</span>
+            <span className="pair-id mono">#{candidate.OBJECT1.OBJECT_DESIGNATOR}</span>
+          </div>
+          <div className="pair-line">
+            <span className="dot-secondary" />
+            <span className="pair-name">{candidate.OBJECT2.OBJECT_NAME}</span>
+            <span className="pair-id mono">#{candidate.OBJECT2.OBJECT_DESIGNATOR}</span>
+          </div>
+        </div>
+        <div className="action-bar">
+          <button type="button" className="btn-accent" onClick={onReplay}>
+            Replay TCA &minus; 45s
+          </button>
+          <button type="button" className="btn-subtle" onClick={onJumpToTca}>
+            Jump to TCA
+          </button>
+        </div>
       </div>
 
-      {/* Replay controls */}
-      <div className="replay-row">
-        <button type="button" className="primary-btn" onClick={onReplay}>
-          Replay TCA − 45s
-        </button>
-        <button type="button" className="ghost-btn" onClick={onJumpToTca}>
-          Jump to TCA
-        </button>
-      </div>
-
-      {/* Relatable metrics */}
-      <div className="metric-block">
-        <div className="metric-pair">
+      <div className="insp-section">
+        <div className="kpi-two-col">
           <div>
-            <div className="metric-label">Miss distance</div>
-            <div className="metric-big hot mono">{candidate.MISS_DISTANCE_KM.toFixed(4)} km</div>
-            <div className="metric-context">{missCtx}</div>
+            <div className="field-label">Miss distance</div>
+            <div className="kpi-num hot mono">{candidate.MISS_DISTANCE_KM.toFixed(4)} km</div>
+            <div className="field-sub">{missCtx}</div>
           </div>
           <div>
-            <div className="metric-label">Relative speed</div>
-            <div className="metric-big mono">{candidate.RELATIVE_SPEED_KMS.toFixed(2)} km/s</div>
-            <div className="metric-context">
-              {speedCtx.kmh} &bull; {speedCtx.spherePassSec}
+            <div className="field-label">Relative speed</div>
+            <div className="kpi-num mono">{candidate.RELATIVE_SPEED_KMS.toFixed(2)} km/s</div>
+            <div className="field-sub">
+              {speedCtx.kmh} &middot; {speedCtx.spherePassSec}
             </div>
           </div>
         </div>
-        <div className="tca-line mono">
-          TCA: {candidate.TCA.replace("T", " ").slice(0, 23)} UTC
+        <div className="tca-strip mono">
+          TCA {candidate.TCA.replace("T", " ").slice(0, 23)} UTC
         </div>
       </div>
 
-      {/* Verified Python RIC breakdown */}
-      <div className="ric-block">
-        <div className="section-label">Primary-frame RIC breakdown (km)</div>
+      <div className="insp-section">
+        <div className="field-label">Primary-frame RIC vector (km)</div>
         {(
           [
             ["Radial (R)", rKm],
@@ -126,41 +125,44 @@ export function ConjunctionInspector({
         ))}
       </div>
 
-      {/* Interactive d(t) chart */}
-      <DistanceChart
-        points={curvePoints}
-        thresholdKm={candidate.SCREENING_THRESHOLD_KM}
-        currentDtSeconds={currentDtSeconds}
-        onScrubDt={onScrubDt}
-      />
+      <div className="insp-section">
+        <DistanceChart
+          points={curvePoints}
+          thresholdKm={candidate.SCREENING_THRESHOLD_KM}
+          currentDtSeconds={currentDtSeconds}
+          onScrubDt={onScrubDt}
+        />
+      </div>
 
-      {/* Element freshness & honest SGP4 uncertainty note */}
-      <div className="freshness-block">
-        <div className="freshness-row">
-          <span>{candidate.OBJECT1.OBJECT_NAME}</span>
-          <span className={`fresh-pill tone-${fresh1.tone} mono`}>
-            {Math.abs(candidate.OBJECT1.ELEMENT_AGE_DAYS).toFixed(2)}d &bull; {fresh1.label}
+      <div className="insp-section">
+        <div className="field-label" style={{ marginBottom: "0.45rem" }}>
+          Element freshness
+        </div>
+        <div className="fresh-row">
+          <span className="fresh-name">{candidate.OBJECT1.OBJECT_NAME}</span>
+          <span className={`fresh-badge tone-${fresh1.tone} mono`}>
+            {Math.abs(candidate.OBJECT1.ELEMENT_AGE_DAYS).toFixed(2)}d &middot; {fresh1.label}
           </span>
         </div>
-        <div className="freshness-row">
-          <span>{candidate.OBJECT2.OBJECT_NAME}</span>
-          <span className={`fresh-pill tone-${fresh2.tone} mono`}>
-            {Math.abs(candidate.OBJECT2.ELEMENT_AGE_DAYS).toFixed(2)}d &bull; {fresh2.label}
+        <div className="fresh-row">
+          <span className="fresh-name">{candidate.OBJECT2.OBJECT_NAME}</span>
+          <span className={`fresh-badge tone-${fresh2.tone} mono`}>
+            {Math.abs(candidate.OBJECT2.ELEMENT_AGE_DAYS).toFixed(2)}d &middot; {fresh2.label}
           </span>
         </div>
 
         <button
           type="button"
-          className="link-toggle"
+          className="text-link-btn"
           onClick={() => setShowWhyOpen((v) => !v)}
         >
-          {showWhyOpen ? "Hide" : "Why SGP4 ≠ collision warning"}
+          {showWhyOpen ? "Hide uncertainty note" : "Why SGP4 is not an operational warning"}
         </button>
         {showWhyOpen ? (
-          <p className="explainer-text">
+          <p className="explainer-copy">
             Public CelesTrak GP elements carry no covariance matrices and drift roughly 1–3 km/day
-            in-track due to atmospheric drag and unmodeled maneuvers ({fresh1.driftNote}). Real
-            collision avoidance requires Special Perturbations ephemerides and covariance CDMs.
+            in-track due to drag and unmodeled maneuvers ({fresh1.driftNote}). Real flight-safety
+            decisions require Special Perturbations ephemerides and covariance CDMs.
           </p>
         ) : null}
       </div>

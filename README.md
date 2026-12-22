@@ -69,7 +69,7 @@ orbitguard plot \
 Here is what that produces:
 
 ```text
-ORBITGUARD 0.1.0 — NON_OPERATIONAL_SCREENING_CANDIDATE
+ORBITGUARD 1.0.0 — NON_OPERATIONAL_SCREENING_CANDIDATE
 Window:       2026-12-10T12:00:00+00:00 -> 2026-12-10T18:00:00+00:00 (dt=30 s, thresh=5 km, R_coarse=260 km)
 Catalog:      30 objects, 721 epochs, 435 pairs
 Hoots filter: 339 pruned (77.9%), 96 surviving

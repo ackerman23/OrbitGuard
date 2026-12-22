@@ -138,7 +138,10 @@ def test_hypothesis_coarse_step_invariance(
         assert len(other) == len(base)
         for e_base, e_other in zip(base, other, strict=True):
             assert abs(e_base.tca_offset_s - e_other.tca_offset_s) <= 1e-3
-            assert abs(e_base.miss_distance_km - e_other.miss_distance_km) <= 1e-4
+            # At an exact 0 km cusp, d(t) = v_rel * |dt| so brentq xtol=1e-4 s allows
+            # up to v_rel * 1e-4 km (~1.5 m); for smooth misses (d* > 0) d'(t*)=0 gives <1e-4 km.
+            miss_tol = 1e-4 if radial_miss_km > 0.0 else max(1e-4, e_base.relative_speed_kms * 1e-4)
+            assert abs(e_base.miss_distance_km - e_other.miss_distance_km) <= miss_tol
 
 
 @settings(max_examples=20, deadline=None, derandomize=True)

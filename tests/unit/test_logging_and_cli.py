@@ -6,6 +6,7 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
+from orbitguard import __version__
 from orbitguard.cli import app, configure_logging
 
 SRC_DIR = Path(__file__).resolve().parents[2] / "src" / "orbitguard"
@@ -22,7 +23,7 @@ def test_configure_logging_levels() -> None:
 def test_cli_version_and_verbosity_flags() -> None:
     result = runner.invoke(app, ["--debug", "version"])
     assert result.exit_code == 0
-    assert "orbitguard 0.1.0" in result.stdout
+    assert f"orbitguard {__version__}" in result.stdout
 
 
 def test_no_print_calls_in_library_modules() -> None:

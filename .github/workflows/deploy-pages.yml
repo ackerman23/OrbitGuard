@@ -1,0 +1,116 @@
+name: Deploy 3D Web UI to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "scripts/export_web_bundle.py"
+      - ".github/workflows/deploy-pages.yml"
+  schedule:
+    # Refresh live CelesTrak catalog and redeploy every 6 hours UTC
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      groups:
+        description: "Comma-separated CelesTrak groups (default: stations,visual,last-30-days)"
+        required: false
+        default: "stations,visual,last-30-days"
+      hours:
+        description: "Screening window duration in hours"
+        required: false
+        default: "24"
+      threshold_km:
+        description: "Conjunction miss-distance threshold in km"
+        required: false
+        default: "5.0"
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    name: Refresh Data & Build Web UI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Restore last live Pages bundle for fail-safe fallback
+        continue-on-error: true
+        run: |
+          mkdir -p web/public/data
+          BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data"
+          for f in catalog.json conjunctions.json meta.json; do
+            curl -fsSL --max-time 15 "$BASE_URL/$f" -o "web/public/data/$f.live" && mv "web/public/data/$f.live" "web/public/data/$f" || rm -f "web/public/data/$f.live"
+          done
+
+      - name: Refresh CelesTrak catalog & run OrbitGuard screening
+        env:
+          INPUT_GROUPS: ${{ github.event.inputs.groups || 'stations,visual,last-30-days' }}
+          INPUT_HOURS: ${{ github.event.inputs.hours || '24' }}
+          INPUT_THRESHOLD: ${{ github.event.inputs.threshold_km || '5.0' }}
+        run: |
+          GROUP_ARGS=()
+          IFS=',' read -ra GROUPS <<< "$INPUT_GROUPS"
+          for grp in "${GROUPS[@]}"; do
+            trimmed="$(echo "$grp" | xargs)"
+            if [ -n "$trimmed" ]; then
+              GROUP_ARGS+=(--group "$trimmed")
+            fi
+          done
+
+          uv run python scripts/export_web_bundle.py \
+            --out-dir web/public/data \
+            "${GROUP_ARGS[@]}" \
+            --hours "$INPUT_HOURS" \
+            --threshold "$INPUT_THRESHOLD" \
+            --keep-existing-on-error
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies & build static site
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

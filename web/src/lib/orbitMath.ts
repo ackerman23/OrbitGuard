@@ -1,0 +1,100 @@
+import * as satellite from "satellite.js";
+import type { CatalogObject, LiveTelemetry } from "../types";
+
+export const EARTH_RADIUS_KM = 6378.135;
+
+/**
+ * Initialize a satellite.js SatRec directly from a CelesTrak OMM JSON record.
+ */
+export function initSatrec(obj: CatalogObject): satellite.SatRec | null {
+  try {
+    const omm: satellite.OMMJsonObject = {
+      OBJECT_NAME: obj.OBJECT_NAME,
+      OBJECT_ID: obj.OBJECT_ID,
+      EPOCH: obj.EPOCH,
+      MEAN_MOTION: obj.MEAN_MOTION,
+      ECCENTRICITY: obj.ECCENTRICITY,
+      INCLINATION: obj.INCLINATION,
+      RA_OF_ASC_NODE: obj.RA_OF_ASC_NODE,
+      ARG_OF_PERICENTER: obj.ARG_OF_PERICENTER,
+      MEAN_ANOMALY: obj.MEAN_ANOMALY,
+      EPHEMERIS_TYPE: 0,
+      CLASSIFICATION_TYPE: obj.CLASSIFICATION_TYPE === "C" ? "C" : "U",
+      NORAD_CAT_ID: obj.NORAD_CAT_ID,
+      ELEMENT_SET_NO: obj.ELEMENT_SET_NO,
+      REV_AT_EPOCH: obj.REV_AT_EPOCH,
+      BSTAR: obj.BSTAR,
+      MEAN_MOTION_DOT: obj.MEAN_MOTION_DOT,
+      MEAN_MOTION_DDOT: obj.MEAN_MOTION_DDOT,
+    };
+    const satrec = satellite.json2satrec(omm);
+    if (satrec.error !== 0) {
+      return null;
+    }
+    return satrec;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Propagate a satellite to `date` and return Three.js Earth-fixed scene coordinates
+ * (R_earth = 1.0, +Y = North Pole) along with altitude (km) and inertial speed (km/s).
+ */
+export function propagateScenePosition(
+  satrec: satellite.SatRec,
+  date: Date,
+): LiveTelemetry | null {
+  const pv = satellite.propagate(satrec, date);
+  if (!pv || typeof pv.position === "boolean" || typeof pv.velocity === "boolean") {
+    return null;
+  }
+  const posEci = pv.position;
+  const velEci = pv.velocity;
+  if (
+    !Number.isFinite(posEci.x) ||
+    !Number.isFinite(posEci.y) ||
+    !Number.isFinite(posEci.z)
+  ) {
+    return null;
+  }
+
+  const gmst = satellite.gstime(date);
+  const ecf = satellite.eciToEcf(posEci, gmst);
+  const rKm = Math.hypot(posEci.x, posEci.y, posEci.z);
+  const speedKms = Math.hypot(velEci.x, velEci.y, velEci.z);
+
+  // Map ECEF (X, Y, Z) -> Three.js (X, Z, -Y) so +Y points to the North Pole.
+  return {
+    x: ecf.x / EARTH_RADIUS_KM,
+    y: ecf.z / EARTH_RADIUS_KM,
+    z: -ecf.y / EARTH_RADIUS_KM,
+    altitudeKm: Math.max(0, rKm - EARTH_RADIUS_KM),
+    speedKms,
+  };
+}
+
+/**
+ * Sample one full orbital period around `centerDate` in Earth-fixed Three.js coordinates.
+ */
+export function sampleOrbitTrack(
+  satrec: satellite.SatRec,
+  meanMotionRevPerDay: number,
+  centerDate: Date,
+  segments = 160,
+): Float32Array {
+  const periodMs = (86_400 / Math.max(meanMotionRevPerDay, 0.2)) * 1000;
+  const clampedPeriodMs = Math.min(periodMs, 24 * 3600 * 1000);
+  const halfMs = clampedPeriodMs / 2;
+  const points: number[] = [];
+
+  for (let i = 0; i <= segments; i++) {
+    const frac = i / segments;
+    const t = new Date(centerDate.getTime() - halfMs + frac * clampedPeriodMs);
+    const state = propagateScenePosition(satrec, t);
+    if (state) {
+      points.push(state.x, state.y, state.z);
+    }
+  }
+  return new Float32Array(points);
+}

@@ -28,10 +28,16 @@ data/snapshots/*
 !data/snapshots/.gitkeep
 
 # Local outputs & personal scratch notebooks
+out/
 outputs/
 experiments/*
 !experiments/03_stationary_endpoint_regression.ipynb
 *.html
+!web/index.html
+
+# Web frontend build & dependencies
+web/node_modules/
+web/dist/
 
 # OS & editor files
 .DS_Store

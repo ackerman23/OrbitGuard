@@ -1,9 +1,8 @@
 name: Refresh Catalog Bundle
 
 on:
-  schedule:
-    # Run every 6 hours UTC to stay well within CelesTrak rate limits
-    - cron: "0 */6 * * *"
+  # Scheduled 6-hourly refresh & live deployment is handled by deploy-pages.yml
+  # to avoid duplicate CelesTrak requests. Keep this workflow for manual bundle artifact runs.
   workflow_dispatch:
     inputs:
       groups:

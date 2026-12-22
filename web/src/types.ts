@@ -1,0 +1,108 @@
+export interface CatalogObject {
+  OBJECT_NAME: string;
+  OBJECT_ID: string;
+  EPOCH: string;
+  MEAN_MOTION: number;
+  ECCENTRICITY: number;
+  INCLINATION: number;
+  RA_OF_ASC_NODE: number;
+  ARG_OF_PERICENTER: number;
+  MEAN_ANOMALY: number;
+  EPHEMERIS_TYPE: number;
+  CLASSIFICATION_TYPE: string;
+  NORAD_CAT_ID: number;
+  NORAD_CAT_ID_STR: string;
+  ELEMENT_SET_NO: number;
+  REV_AT_EPOCH: number;
+  BSTAR: number;
+  MEAN_MOTION_DOT: number;
+  MEAN_MOTION_DDOT: number;
+  GROUPS: string[];
+  PERIGEE_KM: number;
+  APOGEE_KM: number;
+  REGIME: "LEO" | "MEO" | "GEO" | "HEO";
+  ELEMENT_AGE_DAYS: number;
+  STALE_WARNING: boolean;
+}
+
+export interface WebCatalogBundle {
+  schema_version: string;
+  orbitguard_version: string;
+  operational_status: string;
+  generated_utc: string;
+  source_groups: string[];
+  catalog_sha256: string;
+  record_count: number;
+  stale_count: number;
+  objects: CatalogObject[];
+}
+
+export interface WebBundleMeta {
+  schema_version: string;
+  orbitguard_version: string;
+  operational_status: string;
+  last_updated_utc: string;
+  window_start_utc: string;
+  window_end_utc: string;
+  coarse_step_s: number;
+  threshold_km: number;
+  source_groups: string[];
+  object_count: number;
+  stale_count: number;
+  candidate_count: number;
+  catalog_sha256: string;
+  config_sha256: string;
+}
+
+export interface ConjunctionObjectSummary {
+  OBJECT_DESIGNATOR: string;
+  OBJECT_NAME: string;
+  INTERNATIONAL_DESIGNATOR: string;
+  ELEMENT_EPOCH: string;
+  ELEMENT_AGE_DAYS: number;
+  STALE_WARNING: boolean;
+}
+
+export interface ConjunctionCandidate {
+  SCHEMA_VERSION: string;
+  OPERATIONAL_STATUS: string;
+  CREATION_DATE: string;
+  TCA: string;
+  MISS_DISTANCE_KM: number;
+  RELATIVE_SPEED_KMS: number;
+  RELATIVE_POSITION_TEME_KM: [number, number, number];
+  RELATIVE_VELOCITY_TEME_KMS: [number, number, number];
+  RELATIVE_POSITION_RIC_KM: [number, number, number];
+  OBJECT1: ConjunctionObjectSummary;
+  OBJECT2: ConjunctionObjectSummary;
+  PROPAGATOR: string;
+  SCREENING_THRESHOLD_KM: number;
+  INPUT_CATALOG_SHA256: string;
+  CONFIG_SHA256: string;
+}
+
+export interface ScreeningSummary {
+  ORBITGUARD_VERSION: string;
+  OPERATIONAL_STATUS: string;
+  CANDIDATES_FOUND: number;
+  OBJECTS_SCREENED: number;
+  WALL_TIME_S: number;
+}
+
+export interface ConjunctionReportBundle {
+  SUMMARY: ScreeningSummary;
+  CANDIDATES: ConjunctionCandidate[];
+}
+
+export interface LiveTelemetry {
+  x: number;
+  y: number;
+  z: number;
+  altitudeKm: number;
+  speedKms: number;
+}
+
+export interface DistancePoint {
+  dtSeconds: number;
+  distanceKm: number;
+}

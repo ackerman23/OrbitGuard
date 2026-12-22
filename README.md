@@ -1,6 +1,10 @@
 # ORBITGUARD
 
-I built ORBITGUARD to have a clean, fast, and verifiable Python engine for screening satellite close approaches using public CelesTrak GP (OMM) catalogs and SGP4.
+I built ORBITGUARD to have a clean, fast, and verifiable Python engine for screening satellite close approaches using public CelesTrak GP (OMM) catalogs and SGP4—plus a live 3D orbital globe you can explore right in the browser.
+
+**Live 3D Globe (auto-refreshed every 6 hours):** https://ackerman23.github.io/OrbitGuard/
+
+![ORBITGUARD Live 3D Orbital Globe Web UI](docs/assets/web_globe_ui.png)
 
 > **A quick reality check:** This is **not** an operational collision-avoidance or Space Situational Awareness (SSA) tool. Public GP elements propagated with SGP4 drift roughly 1–3 km/day in LEO (mostly in-track) and do not include covariance matrices. Real satellite operators rely on operational Conjunction Data Messages (CDMs) with Special Perturbations ephemerides from USSPACECOM/18th SDS (Space-Track) and NOAA TraCSS. I built ORBITGUARD as a transparent reference engine for learning, benchmarking, and experimenting with astrodynamics without hiding the math behind a black box.
 
@@ -147,13 +151,24 @@ A few choices I kept strict throughout:
 
 ---
 
+## Live 3D Web UI (GitHub Pages)
+
+The static `web/` app (Vite + React + TypeScript + Three.js + `satellite.js`) renders live 60 FPS satellites and connects directly to ORBITGUARD's verified `conjunctions.json`—with camera fly-to, slow-motion `TCA ± 45 s` encounter replay, relatable human-scale metrics, RIC breakdown bars, an interactive `d(t)` scrubber, and catalog search/filters.
+
+- **Zero backend server & zero visitor hits on CelesTrak:** GitHub Actions refreshes `stations` + `visual` + `last-30-days` every 6 hours and deploys static files to GitHub Pages.
+- **Pure Python PyPI builds:** `web/` is excluded from both the wheel and `sdist` in `pyproject.toml`, so `pip install orbitguard` stays 100% pure Python.
+- **Run locally:** `npm --prefix web install && npm --prefix web run dev` (or refresh live data first with `uv run python scripts/export_web_bundle.py --out-dir web/public/data`).
+
+---
+
 ## Roadmap
 
-Work is tracked across Milestones `M0`–`M6` ([Issues #1–#22](https://github.com/ackerman23/OrbitGuard/issues)):
+Work is tracked across Milestones `M0`–`M8` ([Issues](https://github.com/ackerman23/OrbitGuard/issues)):
 
-- **v1.0 Core Python Engine (`M0`–`M5`, `#1`–`#18`):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES validation → `v1.0.0` release.
-- **v1.1 Live 3D Orbital Globe UI (`M6`, `#19`–`#22`):** A static `web/` app (CesiumJS / Three.js + `satellite.js` for 60 FPS client-side orbits and a clickable conjunction/RIC inspector) hosted on GitHub Pages and refreshed every 6 hours via GitHub Actions.
-- **Later (Post-v1.1):** Optional CCSDS OCM ephemeris mode (`v1.5`) and a pure-Python 2D collision probability ($P_c$) module validated against NASA CARA test cases (`v2.0`).
+- **v1.0 Core Python Engine (`M0`–`M5`, shipped):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES validation → [`v1.0.0` release](https://github.com/ackerman23/OrbitGuard/releases/tag/v1.0.0).
+- **v1.1 Live 3D Orbital Globe UI (`M6`, shipped):** Static `web/` frontend (Three.js + `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` math panel, catalog search) deployed to GitHub Pages with a 6-hourly GitHub Actions refresh.
+- **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`):** GP freshness grading, maneuver-jump detection, and a plug-in `EphemerisPropagator` for public CCSDS OEM/OCM Special Perturbations ephemerides (SpaceX, ISS, NOAA TraCSS).
+- **v2.0 Collision Probability (`M8`, `#44`–`#45`):** Pure-Python 2D collision probability ($P_c$ + Alfano $P_{c,\max}$) validated against NASA CARA test cases.
 
 ---
 

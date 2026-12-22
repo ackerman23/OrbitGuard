@@ -1,0 +1,30 @@
+{
+  "schema_version": "orbitguard-web-meta-v1",
+  "orbitguard_version": "1.0.0",
+  "operational_status": "NON_OPERATIONAL_SCREENING_CANDIDATE",
+  "last_updated_utc": "2026-12-22T10:15:25.674397+00:00",
+  "window_start_utc": "2026-12-22T10:15:17.792711+00:00",
+  "window_end_utc": "2026-12-23T10:15:17.792711+00:00",
+  "coarse_step_s": 30.0,
+  "threshold_km": 5.0,
+  "source_groups": [
+    "stations",
+    "visual",
+    "last-30-days"
+  ],
+  "object_count": 321,
+  "stale_count": 0,
+  "candidate_count": 216,
+  "catalog_sha256": "14fe69c2b8d1f7250f5e51e827632b3eeb86d95fecb60f2dd5addda367d205c5",
+  "config_sha256": "0a7afac316ca6e343fe4deea3b6ede2e7c7ee7405f7934fc13000e077e7b867a",
+  "bundle_files": {
+    "catalog.json": {
+      "bytes": 254456,
+      "sha256": "e59c93923687a5d0843b0e7acfc638da9d1253ce2de4a3f15bc347bfaf9270b5"
+    },
+    "conjunctions.json": {
+      "bytes": 338720,
+      "sha256": "7447e63ccf3b9a62f45f46e4e7616a24f12b24ca7b66f93c4bec8183c53b6ab1"
+    }
+  }
+}

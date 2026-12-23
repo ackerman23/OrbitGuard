@@ -4,6 +4,13 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type * as satellite from "satellite.js";
 import type { CatalogObject, ConjunctionCandidate, LiveTelemetry } from "../types";
 import { initSatrec, propagateScenePosition, sampleOrbitTrack } from "../lib/orbitMath";
+import {
+  classifyObject,
+  createMarkerTexture,
+  createSpacecraftModel,
+  disposeGroup,
+  type ObjectClass,
+} from "./spacecraftModels";
 
 interface OrbitalGlobeProps {
   objects: CatalogObject[];
@@ -20,22 +27,24 @@ interface OrbitalGlobeProps {
 interface PropagatableSat {
   obj: CatalogObject;
   satrec: satellite.SatRec;
+  kind: ObjectClass;
 }
 
-const COLOR_FRESH = new THREE.Color("#7dd3fc");
+const COLOR_PAYLOAD = new THREE.Color("#7dd3fc");
+const COLOR_DEBRIS = new THREE.Color("#d6a56e");
+const COLOR_STATION = new THREE.Color("#f8fafc");
 const COLOR_STALE = new THREE.Color("#f59e0b");
-const COLOR_DIM = new THREE.Color("#263244");
-const COLOR_PRIMARY = new THREE.Color("#38bdf8");
-const COLOR_SECONDARY = new THREE.Color("#fb923c");
-const COLOR_SELECTED = new THREE.Color("#ffffff");
+const COLOR_DIM = new THREE.Color("#293548");
 
-const DEFAULT_CAM_POS = new THREE.Vector3(2.45, 1.25, 2.45);
+const DEFAULT_CAM_POS = new THREE.Vector3(2.55, 1.25, 2.55);
 
 /** Approximate sub-solar direction in ECEF-aligned Three.js coordinates (+Y = North). */
 function computeSunDirection(date: Date): THREE.Vector3 {
   const startOfYear = Date.UTC(date.getUTCFullYear(), 0, 1);
   const dayOfYear = (date.getTime() - startOfYear) / 86_400_000;
-  const declRad = THREE.MathUtils.degToRad(-23.44 * Math.cos(((2 * Math.PI) / 365) * (dayOfYear + 10)));
+  const declRad = THREE.MathUtils.degToRad(
+    -23.44 * Math.cos(((2 * Math.PI) / 365) * (dayOfYear + 10)),
+  );
   const utcHours =
     date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
   const subSolarLonRad = THREE.MathUtils.degToRad((12 - utcHours) * 15);
@@ -45,6 +54,38 @@ function computeSunDirection(date: Date): THREE.Vector3 {
   const y = Math.sin(declRad);
   const z = -cosD * Math.sin(subSolarLonRad);
   return new THREE.Vector3(x, y, z).normalize();
+}
+
+/** Orient a 3D spacecraft model along its nadir (-radial) and velocity tangent vectors. */
+function orientSpacecraft(
+  mesh: THREE.Group,
+  pos: THREE.Vector3,
+  nextPos: THREE.Vector3 | null,
+  camera: THREE.Camera,
+): void {
+  mesh.position.copy(pos);
+  const upRadial = pos.clone().normalize();
+  const forward = nextPos
+    ? nextPos.clone().sub(pos).normalize()
+    : new THREE.Vector3(0, 1, 0).cross(upRadial).normalize();
+
+  if (forward.lengthSq() > 0.001) {
+    const right = new THREE.Vector3().crossVectors(upRadial, forward).normalize();
+    const orthoForward = new THREE.Vector3().crossVectors(right, upRadial).normalize();
+    const basis = new THREE.Matrix4().makeBasis(right, upRadial, orthoForward);
+    mesh.quaternion.setFromRotationMatrix(basis);
+  }
+
+  // Keep the 3D craft clearly readable at both global and zoomed-in close-approach scales
+  const camDist = camera.position.distanceTo(pos);
+  const scale = THREE.MathUtils.clamp(camDist * 0.017, 0.015, 0.062);
+  mesh.scale.setScalar(scale);
+
+  // Face the beacon ring toward the camera for crisp readability
+  const beacon = mesh.getObjectByName("beaconRing");
+  if (beacon) {
+    beacon.lookAt(camera.position);
+  }
 }
 
 export function OrbitalGlobe({
@@ -80,7 +121,7 @@ export function OrbitalGlobe({
     for (const obj of objects) {
       const satrec = initSatrec(obj);
       if (satrec) {
-        list.push({ obj, satrec });
+        list.push({ obj, satrec, kind: classifyObject(obj) });
       }
     }
     return list;
@@ -91,25 +132,30 @@ export function OrbitalGlobe({
     if (!container) return;
 
     const satById = new Map<string, PropagatableSat>();
+    const byClass: Record<ObjectClass, PropagatableSat[]> = {
+      payload: [],
+      debris: [],
+      station: [],
+    };
     for (const s of sats) {
       satById.set(s.obj.NORAD_CAT_ID_STR, s);
+      byClass[s.kind].push(s);
     }
 
     THREE.ColorManagement.enabled = true;
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color("#07090e");
+    scene.background = new THREE.Color("#080d17");
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.05, 140);
-    // Position initial camera slightly off the sunlit side for a dramatic day/night terminator
+    const camera = new THREE.PerspectiveCamera(39, width / height, 0.03, 140);
     const initSunDir = computeSunDirection(simTimeRef.current);
     const initCamDir = initSunDir
       .clone()
-      .applyAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(-38))
-      .add(new THREE.Vector3(0, 0.35, 0))
+      .applyAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(-42))
+      .add(new THREE.Vector3(0, 0.24, 0))
       .normalize();
-    camera.position.copy(initCamDir.multiplyScalar(3.45));
+    camera.position.copy(initCamDir.multiplyScalar(3.55));
 
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -117,7 +163,7 @@ export function OrbitalGlobe({
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+    renderer.toneMappingExposure = 1.28;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     container.appendChild(renderer.domElement);
@@ -125,78 +171,258 @@ export function OrbitalGlobe({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.06;
-    controls.minDistance = 1.18;
+    controls.minDistance = 1.16;
     controls.maxDistance = 18;
     controls.enablePan = false;
 
-    // Subtle crisp starfield
-    const starCount = 1600;
+    // Realistic deep-space celestial skydome (subtle Milky Way band + solar zodiacal scatter)
+    const skyGeo = new THREE.SphereGeometry(95, 48, 32);
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: {
+        uSunDir: { value: initSunDir.clone() },
+      },
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        varying vec3 vDir;
+
+        float hash(vec3 p) {
+          p = fract(p * 0.3183099 + 0.1);
+          p *= 17.0;
+          return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+        }
+
+        float noise(vec3 x) {
+          vec3 i = floor(x);
+          vec3 f = fract(x);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(
+              mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
+              mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x),
+              f.y
+            ),
+            mix(
+              mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+              mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x),
+              f.y
+            ),
+            f.z
+          );
+        }
+
+        float fbm(vec3 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p = p * 2.08 + vec3(13.1, 7.7, 5.3);
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vDir);
+
+          vec3 col = mix(vec3(0.032, 0.048, 0.082), vec3(0.052, 0.078, 0.125), 0.5 + 0.5 * dir.y);
+
+          vec3 galNormal = normalize(vec3(0.32, 0.52, -0.79));
+          float galLat = abs(dot(dir, galNormal));
+          float band = exp(-galLat * galLat * 14.0);
+          float cloud = fbm(dir * 3.8);
+          float dustLane = smoothstep(0.42, 0.72, fbm(dir * 7.5 + vec3(4.2)));
+          vec3 mwColor = mix(vec3(0.11, 0.16, 0.26), vec3(0.24, 0.27, 0.34), cloud);
+          col += mwColor * band * (0.52 + 0.55 * cloud) * (1.0 - 0.38 * dustLane);
+
+          float sunAlign = max(dot(dir, normalize(uSunDir)), 0.0);
+          col += vec3(0.16, 0.22, 0.34) * pow(sunAlign, 8.0) * 0.45;
+          col += vec3(0.38, 0.42, 0.48) * pow(sunAlign, 64.0) * 0.55;
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    scene.add(new THREE.Mesh(skyGeo, skyMat));
+
+    // Multi-magnitude spectral starfield with incandescent cores & 4-point diffraction spikes
+    const starCount = 3400;
     const starPositions = new Float32Array(starCount * 3);
+    const starColors = new Float32Array(starCount * 3);
+    const starSizes = new Float32Array(starCount);
+    const starSpark = new Float32Array(starCount);
+    const spectralPalette = [
+      new THREE.Color("#cfe4ff"),
+      new THREE.Color("#edf5ff"),
+      new THREE.Color("#fffcf5"),
+      new THREE.Color("#ffe7c2"),
+      new THREE.Color("#ffd4ad"),
+    ];
     for (let i = 0; i < starCount; i++) {
-      const r = 40 + Math.random() * 55;
-      const theta = Math.random() * Math.PI * 2;
-      const phi = Math.acos(2 * Math.random() - 1);
-      starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-      starPositions[i * 3 + 1] = r * Math.cos(phi);
-      starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+      const r = 48 + Math.random() * 38;
+      let x = 0;
+      let y = 0;
+      let z = 0;
+      if (i < starCount * 0.4) {
+        const angle = Math.random() * Math.PI * 2;
+        const spread = (Math.random() - 0.5) * 0.48;
+        const v = new THREE.Vector3(Math.cos(angle), spread, Math.sin(angle))
+          .normalize()
+          .applyAxisAngle(new THREE.Vector3(1, 0, 0.4).normalize(), 1.05);
+        x = v.x * r;
+        y = v.y * r;
+        z = v.z * r;
+      } else {
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        x = r * Math.sin(phi) * Math.cos(theta);
+        y = r * Math.cos(phi);
+        z = r * Math.sin(phi) * Math.sin(theta);
+      }
+      starPositions[i * 3] = x;
+      starPositions[i * 3 + 1] = y;
+      starPositions[i * 3 + 2] = z;
+
+      const mag = Math.pow(Math.random(), 3.6);
+      const tint = spectralPalette[Math.floor(Math.random() * spectralPalette.length)];
+      const brightness = 0.42 + mag * 0.85;
+      starColors[i * 3] = tint.r * brightness;
+      starColors[i * 3 + 1] = tint.g * brightness;
+      starColors[i * 3 + 2] = tint.b * brightness;
+      starSizes[i] = 1.0 + mag * 5.2;
+      starSpark[i] = mag > 0.55 ? (mag - 0.55) / 0.45 : 0.0;
     }
     const starGeo = new THREE.BufferGeometry();
     starGeo.setAttribute("position", new THREE.BufferAttribute(starPositions, 3));
-    const starMat = new THREE.PointsMaterial({
-      color: "#cbd5e1",
-      size: 0.11,
+    starGeo.setAttribute("color", new THREE.BufferAttribute(starColors, 3));
+    starGeo.setAttribute("aSize", new THREE.BufferAttribute(starSizes, 1));
+    starGeo.setAttribute("aSpark", new THREE.BufferAttribute(starSpark, 1));
+    const starMat = new THREE.ShaderMaterial({
       transparent: true,
-      opacity: 0.5,
-      sizeAttenuation: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      vertexColors: true,
+      vertexShader: `
+        attribute float aSize;
+        attribute float aSpark;
+        varying vec3 vColor;
+        varying float vSpark;
+        void main() {
+          vColor = color;
+          vSpark = aSpark;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(aSize * (220.0 / max(-mvPosition.z, 1.0)), 1.5, 22.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vColor;
+        varying float vSpark;
+        void main() {
+          vec2 uv = gl_PointCoord - vec2(0.5);
+          float d = length(uv);
+          if (d > 0.5) discard;
+
+          float core = exp(-d * d * 78.0);
+          float halo = exp(-d * 9.5) * 0.38;
+
+          float spikeX = exp(-abs(uv.y) * 44.0) * exp(-abs(uv.x) * 6.5);
+          float spikeY = exp(-abs(uv.x) * 44.0) * exp(-abs(uv.y) * 6.5);
+          float spikes = (spikeX + spikeY) * 0.65 * vSpark;
+
+          float intensity = core + halo + spikes;
+          if (intensity < 0.015) discard;
+
+          vec3 finalCol = mix(vColor, vec3(1.0, 1.0, 1.0), clamp(core * 0.85, 0.0, 1.0));
+          gl_FragColor = vec4(finalCol * intensity, clamp(intensity, 0.0, 1.0));
+        }
+      `,
     });
     scene.add(new THREE.Points(starGeo, starMat));
 
-    // Real solar directional lighting + subtle dark-side fill
-    const ambient = new THREE.AmbientLight("#475569", 0.55);
-    scene.add(ambient);
-    const sun = new THREE.DirectionalLight("#fff8ed", 2.35);
-    sun.position.copy(computeSunDirection(simTimeRef.current).multiplyScalar(12));
+    // Balanced day/night terminator lighting: clear night shadow while continents stay distinguishable
+    const hemiLight = new THREE.HemisphereLight("#6b93c2", "#17263d", 0.52);
+    scene.add(hemiLight);
+
+    const sunDirInit = computeSunDirection(simTimeRef.current);
+    const sun = new THREE.DirectionalLight("#fffaf0", 2.95);
+    sun.position.copy(sunDirInit.clone().multiplyScalar(12));
     scene.add(sun);
 
-    // Real NASA photographic Earth textures
+    const nightFill = new THREE.DirectionalLight("#567fb3", 0.28);
+    nightFill.position.copy(sunDirInit.clone().multiplyScalar(-10));
+    scene.add(nightFill);
+
+    // Real NASA photographic Earth textures (matte natural PBR, zero ocean glare)
     const loader = new THREE.TextureLoader();
     const dayTex = loader.load("./textures/earth_day.jpg");
     dayTex.colorSpace = THREE.SRGBColorSpace;
     dayTex.anisotropy = 8;
 
     const normalTex = loader.load("./textures/earth_normal.jpg");
-    const specTex = loader.load("./textures/earth_specular.jpg");
     const cloudsTex = loader.load("./textures/earth_clouds.png");
     cloudsTex.colorSpace = THREE.SRGBColorSpace;
 
     const earthGeo = new THREE.SphereGeometry(1, 72, 54);
-    const earthMat = new THREE.MeshPhongMaterial({
+    const earthMat = new THREE.MeshStandardMaterial({
       map: dayTex,
       normalMap: normalTex,
-      normalScale: new THREE.Vector2(0.45, 0.45),
-      specularMap: specTex,
-      specular: new THREE.Color("#2b4c7e"),
-      shininess: 18,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughness: 0.94,
+      metalness: 0.0,
     });
     const earthMesh = new THREE.Mesh(earthGeo, earthMat);
-    // Align Prime Meridian (0 deg lon) with +X ECEF axis
     earthMesh.rotation.y = Math.PI;
     scene.add(earthMesh);
 
-    // Subtle real cloud deck
+    // Real NASA cloud deck
     const cloudsGeo = new THREE.SphereGeometry(1.007, 64, 48);
     const cloudsMat = new THREE.MeshPhongMaterial({
       map: cloudsTex,
+      color: new THREE.Color("#ffffff"),
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.52,
       depthWrite: false,
     });
     const cloudsMesh = new THREE.Mesh(cloudsGeo, cloudsMat);
     cloudsMesh.rotation.y = Math.PI;
     scene.add(cloudsMesh);
 
-    // Rayleigh atmospheric rim glow
-    const atmoGeo = new THREE.SphereGeometry(1.032, 64, 48);
+    // Inner horizon atmospheric scatter
+    const innerAtmoGeo = new THREE.SphereGeometry(1.012, 64, 48);
+    const innerAtmoMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+      vertexShader: `
+        varying vec3 vNormal;
+        void main() {
+          vNormal = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vNormal;
+        void main() {
+          float rim = 1.0 - max(dot(vNormal, vec3(0.0, 0.0, 1.0)), 0.0);
+          float intensity = pow(rim, 3.6) * 0.62;
+          gl_FragColor = vec4(0.36, 0.68, 1.0, 1.0) * intensity;
+        }
+      `,
+    });
+    scene.add(new THREE.Mesh(innerAtmoGeo, innerAtmoMat));
+
+    // Outer Rayleigh atmospheric limb glow
+    const atmoGeo = new THREE.SphereGeometry(1.045, 64, 48);
     const atmoMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -212,20 +438,91 @@ export function OrbitalGlobe({
       fragmentShader: `
         varying vec3 vNormal;
         void main() {
-          float intensity = pow(0.65 - dot(vNormal, vec3(0.0, 0.0, 1.0)), 3.2);
-          gl_FragColor = vec4(0.24, 0.56, 0.96, 1.0) * intensity * 0.95;
+          float intensity = pow(0.68 - dot(vNormal, vec3(0.0, 0.0, 1.0)), 3.0);
+          gl_FragColor = vec4(0.32, 0.66, 1.0, 1.0) * intensity * 1.15;
         }
       `,
     });
     scene.add(new THREE.Mesh(atmoGeo, atmoMat));
 
-    // Crisp micro-satellite instanced markers (aerospace scale, not chunky blobs)
-    const satCount = Math.max(sats.length, 1);
-    const satGeo = new THREE.SphereGeometry(0.009, 10, 10);
-    const satMat = new THREE.MeshBasicMaterial({ color: "#ffffff" });
-    const satMesh = new THREE.InstancedMesh(satGeo, satMat, satCount);
-    satMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    scene.add(satMesh);
+    // Typed fleet reticle layers (diamond for payloads, cross for R/B debris, crosshair for stations)
+    interface FleetLayer {
+      kind: ObjectClass;
+      list: PropagatableSat[];
+      positions: Float32Array;
+      colors: Float32Array;
+      geo: THREE.BufferGeometry;
+      mat: THREE.PointsMaterial;
+      tex: THREE.CanvasTexture;
+      points: THREE.Points;
+    }
+
+    const fleetLayers: FleetLayer[] = (["payload", "debris", "station"] as const).map((kind) => {
+      const list = byClass[kind];
+      const count = Math.max(list.length, 1);
+      const positions = new Float32Array(count * 3);
+      const colors = new Float32Array(count * 3);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+      const tex = createMarkerTexture(kind);
+      const mat = new THREE.PointsMaterial({
+        map: tex,
+        vertexColors: true,
+        size: kind === "station" ? 0.088 : kind === "payload" ? 0.064 : 0.056,
+        sizeAttenuation: true,
+        transparent: true,
+        alphaTest: 0.12,
+        depthWrite: false,
+      });
+      const points = new THREE.Points(geo, mat);
+      points.frustumCulled = false;
+      scene.add(points);
+      return { kind, list, positions, colors, geo, mat, tex, points };
+    });
+
+    // Dynamic 3D miniature spacecraft models for selected object or active conjunction pair
+    let focusMeshA: THREE.Group | null = null;
+    let focusMeshAKind: string = "";
+    let focusMeshB: THREE.Group | null = null;
+    let focusMeshBKind: string = "";
+
+    const ensureFocusModel = (
+      slot: "A" | "B",
+      sat: PropagatableSat | null,
+      beaconHex: string,
+    ): THREE.Group | null => {
+      const targetKey = sat ? `${sat.kind}:${beaconHex}` : "";
+      if (slot === "A") {
+        if (focusMeshAKind !== targetKey) {
+          if (focusMeshA) {
+            scene.remove(focusMeshA);
+            disposeGroup(focusMeshA);
+            focusMeshA = null;
+          }
+          focusMeshAKind = targetKey;
+          if (sat) {
+            focusMeshA = createSpacecraftModel(sat.kind, beaconHex);
+            scene.add(focusMeshA);
+          }
+        }
+        return focusMeshA;
+      } else {
+        if (focusMeshBKind !== targetKey) {
+          if (focusMeshB) {
+            scene.remove(focusMeshB);
+            disposeGroup(focusMeshB);
+            focusMeshB = null;
+          }
+          focusMeshBKind = targetKey;
+          if (sat) {
+            focusMeshB = createSpacecraftModel(sat.kind, beaconHex);
+            scene.add(focusMeshB);
+          }
+        }
+        return focusMeshB;
+      }
+    };
 
     // Primary & secondary 1-orbit ribbons
     const orbitGeoA = new THREE.BufferGeometry();
@@ -240,7 +537,7 @@ export function OrbitalGlobe({
 
     const orbitGeoB = new THREE.BufferGeometry();
     const orbitMatB = new THREE.LineBasicMaterial({
-      color: "#fb923c",
+      color: "#f59e0b",
       transparent: true,
       opacity: 0.9,
     });
@@ -248,10 +545,10 @@ export function OrbitalGlobe({
     orbitLineB.visible = false;
     scene.add(orbitLineB);
 
-    // TCA encounter marker ring
-    const tcaGeo = new THREE.SphereGeometry(0.018, 14, 14);
+    // TCA encounter marker
+    const tcaGeo = new THREE.SphereGeometry(0.016, 14, 14);
     const tcaMat = new THREE.MeshBasicMaterial({
-      color: "#ef4444",
+      color: "#fb7185",
       transparent: true,
       opacity: 0.95,
     });
@@ -264,6 +561,7 @@ export function OrbitalGlobe({
     let lastHandledResetNonce = resetNonceRef.current;
 
     const raycaster = new THREE.Raycaster();
+    raycaster.params.Points = { threshold: 0.04 };
     const pointer = new THREE.Vector2();
     let pointerDownPos = { x: 0, y: 0 };
 
@@ -281,9 +579,20 @@ export function OrbitalGlobe({
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
 
-      const hits = raycaster.intersectObject(satMesh, false);
-      if (hits.length > 0 && hits[0].instanceId !== undefined && hits[0].instanceId < sats.length) {
-        onSelectRef.current(sats[hits[0].instanceId].obj);
+      let bestDist = Infinity;
+      let bestObj: CatalogObject | null = null;
+      for (const layer of fleetLayers) {
+        if (layer.list.length === 0) continue;
+        const hits = raycaster.intersectObject(layer.points, false);
+        if (hits.length > 0 && hits[0].index !== undefined && hits[0].index < layer.list.length) {
+          if (hits[0].distance < bestDist) {
+            bestDist = hits[0].distance;
+            bestObj = layer.list[hits[0].index].obj;
+          }
+        }
+      }
+      if (bestObj) {
+        onSelectRef.current(bestObj);
       }
     };
 
@@ -299,7 +608,6 @@ export function OrbitalGlobe({
     });
     resizeObserver.observe(container);
 
-    const dummy = new THREE.Object3D();
     let lastOrbitKeyA = "";
     let lastOrbitKeyB = "";
     let lastTcaKey = "";
@@ -307,18 +615,26 @@ export function OrbitalGlobe({
     let lastSunBucket = -1;
     let rafId = 0;
 
+    const posVecA = new THREE.Vector3();
+    const nextVecA = new THREE.Vector3();
+    const posVecB = new THREE.Vector3();
+    const nextVecB = new THREE.Vector3();
+
     const animate = (nowMs: number) => {
       rafId = window.requestAnimationFrame(animate);
       const simDate = simTimeRef.current;
+      const aheadDate = new Date(simDate.getTime() + 5_000);
       const activeConj = selectedConjRef.current;
       const activeId = selectedIdRef.current;
       const filterSet = visibleIdsRef.current;
 
-      // Update sun direction every 60s of sim time
       const sunBucket = Math.floor(simDate.getTime() / 60_000);
       if (sunBucket !== lastSunBucket) {
         lastSunBucket = sunBucket;
-        sun.position.copy(computeSunDirection(simDate).multiplyScalar(12));
+        const sunDir = computeSunDirection(simDate);
+        sun.position.copy(sunDir.clone().multiplyScalar(12));
+        nightFill.position.copy(sunDir.clone().multiplyScalar(-10));
+        skyMat.uniforms.uSunDir.value.copy(sunDir);
       }
 
       const conjId1 = activeConj?.OBJECT1.OBJECT_DESIGNATOR ?? null;
@@ -326,58 +642,105 @@ export function OrbitalGlobe({
 
       let selectedSat: PropagatableSat | null = null;
       let selectedTelemetry: LiveTelemetry | null = null;
+      let primaryState: LiveTelemetry | null = null;
+      let secondaryState: LiveTelemetry | null = null;
 
-      for (let i = 0; i < sats.length; i++) {
-        const sat = sats[i];
-        const nid = sat.obj.NORAD_CAT_ID_STR;
-        const state = propagateScenePosition(sat.satrec, simDate);
+      for (const layer of fleetLayers) {
+        const defaultColor =
+          layer.kind === "station"
+            ? COLOR_STATION
+            : layer.kind === "debris"
+              ? COLOR_DEBRIS
+              : COLOR_PAYLOAD;
 
-        const isConj1 = conjId1 !== null && nid === conjId1;
-        const isConj2 = conjId2 !== null && nid === conjId2;
-        const isSelected = activeId !== null && nid === activeId;
-        const isVisible = filterSet === null || filterSet.has(nid) || isConj1 || isConj2 || isSelected;
+        for (let i = 0; i < layer.list.length; i++) {
+          const sat = layer.list[i];
+          const nid = sat.obj.NORAD_CAT_ID_STR;
+          const state = propagateScenePosition(sat.satrec, simDate);
 
-        if (state) {
-          dummy.position.set(state.x, state.y, state.z);
-          const scale = isConj1 || isConj2 ? 2.1 : isSelected ? 2.0 : isVisible ? 1.0 : 0.45;
-          dummy.scale.setScalar(scale);
-          dummy.updateMatrix();
-          satMesh.setMatrixAt(i, dummy.matrix);
+          const isConj1 = conjId1 !== null && nid === conjId1;
+          const isConj2 = conjId2 !== null && nid === conjId2;
+          const isSelected = activeId !== null && nid === activeId;
+          const isFocused3D = isConj1 || isConj2 || isSelected;
+          const isVisible = filterSet === null || filterSet.has(nid) || isFocused3D;
 
-          const color = isConj1
-            ? COLOR_PRIMARY
-            : isConj2
-              ? COLOR_SECONDARY
-              : isSelected
-                ? COLOR_SELECTED
-                : !isVisible
-                  ? COLOR_DIM
-                  : sat.obj.STALE_WARNING
-                    ? COLOR_STALE
-                    : COLOR_FRESH;
-          satMesh.setColorAt(i, color);
-
-          if (isSelected) {
+          if (state && isSelected) {
             selectedSat = sat;
             selectedTelemetry = state;
           }
-        } else {
-          dummy.position.set(0, 0, 0);
-          dummy.scale.setScalar(0.0001);
-          dummy.updateMatrix();
-          satMesh.setMatrixAt(i, dummy.matrix);
+          if (state && isConj1) {
+            primaryState = state;
+          }
+          if (state && isConj2) {
+            secondaryState = state;
+          }
+
+          if (state && !isFocused3D) {
+            layer.positions[i * 3] = state.x;
+            layer.positions[i * 3 + 1] = state.y;
+            layer.positions[i * 3 + 2] = state.z;
+
+            const col = !isVisible
+              ? COLOR_DIM
+              : sat.obj.STALE_WARNING
+                ? COLOR_STALE
+                : defaultColor;
+            layer.colors[i * 3] = col.r;
+            layer.colors[i * 3 + 1] = col.g;
+            layer.colors[i * 3 + 2] = col.b;
+          } else {
+            // Hide out-of-range or promoted-to-3D objects inside Earth's center
+            layer.positions[i * 3] = 0;
+            layer.positions[i * 3 + 1] = 0;
+            layer.positions[i * 3 + 2] = 0;
+            layer.colors[i * 3] = 0;
+            layer.colors[i * 3 + 1] = 0;
+            layer.colors[i * 3 + 2] = 0;
+          }
+        }
+
+        if (layer.list.length > 0) {
+          (layer.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+          (layer.geo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
         }
       }
 
-      if (sats.length > 0) {
-        satMesh.instanceMatrix.needsUpdate = true;
-        if (satMesh.instanceColor) satMesh.instanceColor.needsUpdate = true;
+      // Render procedural 3D miniature spacecraft for active focus object(s)
+      const primarySat = conjId1 ? (satById.get(conjId1) ?? null) : selectedSat;
+      const secondarySat = conjId2 ? (satById.get(conjId2) ?? null) : null;
+      const focusStateA = conjId1 ? primaryState : selectedTelemetry;
+
+      const meshA = ensureFocusModel("A", primarySat, conjId1 ? "#38bdf8" : "#eef2f6");
+      if (meshA && primarySat && focusStateA) {
+        posVecA.set(focusStateA.x, focusStateA.y, focusStateA.z);
+        const aheadA = propagateScenePosition(primarySat.satrec, aheadDate);
+        orientSpacecraft(
+          meshA,
+          posVecA,
+          aheadA ? nextVecA.set(aheadA.x, aheadA.y, aheadA.z) : null,
+          camera,
+        );
+        meshA.visible = true;
+      } else if (meshA) {
+        meshA.visible = false;
+      }
+
+      const meshB = ensureFocusModel("B", secondarySat, "#f59e0b");
+      if (meshB && secondarySat && secondaryState) {
+        posVecB.set(secondaryState.x, secondaryState.y, secondaryState.z);
+        const aheadB = propagateScenePosition(secondarySat.satrec, aheadDate);
+        orientSpacecraft(
+          meshB,
+          posVecB,
+          aheadB ? nextVecB.set(aheadB.x, aheadB.y, aheadB.z) : null,
+          camera,
+        );
+        meshB.visible = true;
+      } else if (meshB) {
+        meshB.visible = false;
       }
 
       const orbitBucket = Math.floor(simDate.getTime() / 30_000);
-      const primarySat = conjId1 ? (satById.get(conjId1) ?? null) : selectedSat;
-      const secondarySat = conjId2 ? (satById.get(conjId2) ?? null) : null;
-
       if (primarySat) {
         const keyA = `${primarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}`;
         if (keyA !== lastOrbitKeyA) {
@@ -446,7 +809,7 @@ export function OrbitalGlobe({
         }
         if (focusVec && focusVec.lengthSq() > 0.01) {
           const dir = focusVec.clone().normalize();
-          const dist = Math.max(focusVec.length() + 1.15, 2.2);
+          const dist = Math.max(focusVec.length() + 1.1, 2.15);
           flyDesiredCamPos = dir.multiplyScalar(dist);
         }
       }
@@ -479,16 +842,24 @@ export function OrbitalGlobe({
       earthMat.dispose();
       dayTex.dispose();
       normalTex.dispose();
-      specTex.dispose();
       cloudsGeo.dispose();
       cloudsMat.dispose();
       cloudsTex.dispose();
+      innerAtmoGeo.dispose();
+      innerAtmoMat.dispose();
       atmoGeo.dispose();
       atmoMat.dispose();
+      skyGeo.dispose();
+      skyMat.dispose();
       starGeo.dispose();
       starMat.dispose();
-      satGeo.dispose();
-      satMat.dispose();
+      for (const layer of fleetLayers) {
+        layer.geo.dispose();
+        layer.mat.dispose();
+        layer.tex.dispose();
+      }
+      if (focusMeshA) disposeGroup(focusMeshA);
+      if (focusMeshB) disposeGroup(focusMeshB);
       orbitGeoA.dispose();
       orbitMatA.dispose();
       orbitGeoB.dispose();

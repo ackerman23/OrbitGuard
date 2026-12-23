@@ -15,8 +15,8 @@ export function DistanceChart({
 }: DistanceChartProps) {
   if (points.length < 2) return null;
 
-  const width = 300;
-  const height = 112;
+  const width = 308;
+  const height = 116;
   const padL = 34;
   const padR = 10;
   const padT = 10;
@@ -32,13 +32,30 @@ export function DistanceChart({
   const yOf = (d: number) => padT + (1 - Math.min(d, maxDist) / maxDist) * plotH;
 
   const pathD = points
-    .map((p, idx) => `${idx === 0 ? "M" : "L"}${xOf(p.dtSeconds).toFixed(1)},${yOf(p.distanceKm).toFixed(1)}`)
+    .map(
+      (p, idx) =>
+        `${idx === 0 ? "M" : "L"}${xOf(p.dtSeconds).toFixed(1)},${yOf(p.distanceKm).toFixed(1)}`,
+    )
     .join(" ");
+
+  const areaD = `${pathD} L${xOf(maxDt).toFixed(1)},${(height - padB).toFixed(1)} L${xOf(minDt).toFixed(1)},${(height - padB).toFixed(1)} Z`;
 
   const threshY = yOf(thresholdKm);
   const tcaX = xOf(0);
   const clampedDt = Math.max(minDt, Math.min(maxDt, currentDtSeconds));
   const curX = xOf(clampedDt);
+
+  // Nearest point for cursor dot on curve
+  let nearestPt = points[0];
+  let bestDiff = Math.abs(points[0].dtSeconds - clampedDt);
+  for (const p of points) {
+    const diff = Math.abs(p.dtSeconds - clampedDt);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      nearestPt = p;
+    }
+  }
+  const curY = yOf(nearestPt.distanceKm);
 
   const handleClick = (e: React.MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -51,8 +68,10 @@ export function DistanceChart({
   return (
     <div className="chart-wrap">
       <div className="chart-header">
-        <span>Separation d(t)</span>
-        <span className="chart-hint">Click chart to scrub time</span>
+        <span className="section-title" style={{ marginBottom: 0 }}>
+          Separation curve
+        </span>
+        <span className="chart-hint">Click to scrub</span>
       </div>
       <svg
         viewBox={`0 0 ${width} ${height}`}
@@ -61,7 +80,22 @@ export function DistanceChart({
         role="img"
         aria-label="Miss distance versus time around TCA"
       >
-        {/* Threshold reference */}
+        <defs>
+          <linearGradient id="og-dist-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.01" />
+          </linearGradient>
+        </defs>
+
+        <line
+          x1={padL}
+          x2={width - padR}
+          y1={height - padB}
+          y2={height - padB}
+          stroke="#1f2733"
+          strokeWidth="1"
+        />
+
         <line
           x1={padL}
           x2={width - padR}
@@ -70,36 +104,38 @@ export function DistanceChart({
           stroke="#f59e0b"
           strokeWidth="1"
           strokeDasharray="3 3"
-          opacity="0.7"
+          opacity="0.65"
         />
-        {/* TCA vertical guide */}
+
         <line
           x1={tcaX}
           x2={tcaX}
           y1={padT}
           y2={height - padB}
-          stroke="#ef4444"
+          stroke="#fb7185"
           strokeWidth="1"
           strokeDasharray="2 2"
-          opacity="0.65"
+          opacity="0.6"
         />
-        {/* Distance curve */}
-        <path d={pathD} fill="none" stroke="#4cc9f0" strokeWidth="1.8" />
-        {/* Current simulation clock cursor */}
+
+        <path d={areaD} fill="url(#og-dist-fill)" />
+        <path d={pathD} fill="none" stroke="#38bdf8" strokeWidth="1.6" />
+
         <line
           x1={curX}
           x2={curX}
           y1={padT}
           y2={height - padB}
-          stroke="#ffffff"
-          strokeWidth="1.2"
-          opacity="0.85"
+          stroke="#eef2f6"
+          strokeWidth="1"
+          opacity="0.55"
         />
-        {/* Axes labels */}
-        <text x={padL - 4} y={padT + 8} textAnchor="end" className="svg-label">
+        <circle cx={curX} cy={curY} r="2.8" fill="#eef2f6" />
+
+        <text x={padL - 5} y={padT + 7} textAnchor="end" className="svg-label">
           {Math.round(maxDist)}
         </text>
-        <text x={padL - 4} y={height - padB} textAnchor="end" className="svg-label">
+        <text x={padL - 5} y={height - padB} textAnchor="end" className="svg-label">
           0 km
         </text>
         <text x={padL} y={height - 6} textAnchor="start" className="svg-label">

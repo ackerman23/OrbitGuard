@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ConjunctionInspector } from "./components/ConjunctionInspector";
 import {
+  IconClose,
+  IconExternal,
+  IconPause,
+  IconPlay,
+  IconResetView,
+  IconSidebar,
+} from "./components/Icons";
+import {
   Sidebar,
   type CatalogFilter,
   type ConjFilter,
@@ -18,8 +26,18 @@ import type {
 
 const WARP_SPEEDS = [1, 5, 15, 60, 300] as const;
 
-function formatUtc(date: Date): string {
+function formatUtcClock(date: Date): string {
   return date.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+}
+
+function formatSyncShort(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const month = d.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+  const day = d.getUTCDate();
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${month} ${day}, ${hh}:${mm} UTC`;
 }
 
 export function App() {
@@ -28,7 +46,9 @@ export function App() {
   const [meta, setMeta] = useState<WebBundleMeta | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth > 960 : true,
+  );
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("conjunctions");
   const [conjFilter, setConjFilter] = useState<ConjFilter>("all");
   const [hideDocked, setHideDocked] = useState(true);
@@ -197,37 +217,45 @@ export function App() {
 
   return (
     <div className="console-shell">
-      {/* Top 44px Telemetry Bar */}
       <header className="topbar">
         <div className="topbar-left">
           <button
             type="button"
-            className="btn-subtle"
+            className="icon-btn"
             onClick={() => setSidebarOpen((o) => !o)}
-            aria-label={sidebarOpen ? "Hide operations panel" : "Show operations panel"}
+            aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+            title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
           >
-            {sidebarOpen ? "Hide panel" : "Show panel"}
+            <IconSidebar />
           </button>
           <span className="brand-wordmark">OrbitGuard</span>
-          <span className="non-op-tag">Non-operational screening</span>
+          <span
+            className="status-pill"
+            title="Public CelesTrak GP screening without covariance matrices"
+          >
+            <span className="status-dot" aria-hidden="true" />
+            Non-operational
+          </span>
         </div>
 
-        <div className="topbar-metrics mono">
+        <div className="topbar-summary">
           {error ? (
             <span className="error-text">{error}</span>
           ) : (
             <>
-              <span>
-                <strong>{catalog?.record_count ?? "—"}</strong> objects
+              <span className="summary-item">
+                <strong className="mono">{catalog?.record_count ?? "—"}</strong> tracked
               </span>
-              <span className="sep">|</span>
-              <span>
-                <strong>{filteredConjunctions.length}</strong> passes
+              <span className="summary-divider" aria-hidden="true" />
+              <span className="summary-item">
+                <strong className="mono">{filteredConjunctions.length}</strong> close passes
               </span>
               {meta ? (
                 <>
-                  <span className="sep">|</span>
-                  <span className="muted">Sync {formatUtc(new Date(meta.last_updated_utc))}</span>
+                  <span className="summary-divider" aria-hidden="true" />
+                  <span className="summary-item muted">
+                    Updated {formatSyncShort(meta.last_updated_utc)}
+                  </span>
                 </>
               ) : null}
             </>
@@ -237,23 +265,24 @@ export function App() {
         <div className="topbar-right">
           <button
             type="button"
-            className="btn-subtle"
+            className="btn-ghost has-icon-left"
             onClick={() => setResetViewNonce((n) => n + 1)}
           >
-            Reset camera
+            <IconResetView />
+            <span>Reset view</span>
           </button>
           <a
-            className="btn-subtle link-btn"
+            className="btn-ghost has-icon-right link-btn"
             href="https://github.com/ackerman23/OrbitGuard"
             target="_blank"
             rel="noreferrer"
           >
-            GitHub
+            <span>GitHub</span>
+            <IconExternal />
           </a>
         </div>
       </header>
 
-      {/* Main Docked Workspace */}
       <div
         className="workspace"
         data-left={sidebarOpen ? "open" : "closed"}
@@ -280,7 +309,6 @@ export function App() {
           />
         ) : null}
 
-        {/* Center 3D Earth Viewport + Docked Bottom Timebar */}
         <main className="viewport-stage">
           <OrbitalGlobe
             objects={catalog?.objects ?? []}
@@ -294,39 +322,46 @@ export function App() {
             onTelemetryUpdate={setTelemetry}
           />
 
-          <footer className="timebar" aria-label="Simulation time controls">
-            <button
-              type="button"
-              className="btn-accent"
-              onClick={() => setIsPlaying((prev) => !prev)}
-            >
-              {isPlaying ? "Pause" : "Play"}
-            </button>
+          <div className="time-dock-wrap">
+            <div className="time-dock" role="region" aria-label="Simulation time controls">
+              <button
+                type="button"
+                className="dock-play-btn"
+                onClick={() => setIsPlaying((prev) => !prev)}
+                aria-label={isPlaying ? "Pause simulation" : "Play simulation"}
+                title={isPlaying ? "Pause simulation" : "Play simulation"}
+              >
+                {isPlaying ? <IconPause /> : <IconPlay />}
+              </button>
 
-            <span className="timebar-clock mono" aria-live="off">
-              {formatUtc(displayTime)}
-            </span>
+              <span className="dock-clock mono" aria-live="off">
+                {formatUtcClock(displayTime)}
+              </span>
 
-            <div className="warp-strip" role="group" aria-label="Time warp speed">
-              {WARP_SPEEDS.map((speed) => (
-                <button
-                  key={speed}
-                  type="button"
-                  className={warp === speed ? "warp-item active" : "warp-item"}
-                  onClick={() => setWarp(speed)}
-                >
-                  {speed}x
-                </button>
-              ))}
+              <span className="dock-sep" aria-hidden="true" />
+
+              <div className="warp-strip" role="group" aria-label="Time warp speed">
+                {WARP_SPEEDS.map((speed) => (
+                  <button
+                    key={speed}
+                    type="button"
+                    className={warp === speed ? "warp-item active" : "warp-item"}
+                    onClick={() => setWarp(speed)}
+                  >
+                    {speed}&times;
+                  </button>
+                ))}
+              </div>
+
+              <span className="dock-sep" aria-hidden="true" />
+
+              <button type="button" className="dock-now-btn" onClick={handleJumpNow}>
+                Now
+              </button>
             </div>
-
-            <button type="button" className="btn-subtle" onClick={handleJumpNow}>
-              Live UTC
-            </button>
-          </footer>
+          </div>
         </main>
 
-        {/* Right Docked Telemetry Inspector */}
         {selectedConj ? (
           <ConjunctionInspector
             candidate={selectedConj}
@@ -356,22 +391,24 @@ export function App() {
                 <span className="regime-badge mono">{selectedSat.REGIME}</span>
                 <button
                   type="button"
-                  className="btn-subtle"
+                  className="icon-btn"
                   onClick={() => setSelectedSat(null)}
+                  aria-label="Close inspector"
+                  title="Close inspector"
                 >
-                  Close
+                  <IconClose />
                 </button>
               </div>
               <h2 className="sat-heading">{selectedSat.OBJECT_NAME}</h2>
               <div className="field-sub mono">
-                NORAD #{selectedSat.NORAD_CAT_ID_STR} &middot; {selectedSat.OBJECT_ID}
+                NORAD #{selectedSat.NORAD_CAT_ID_STR} &nbsp;/&nbsp; {selectedSat.OBJECT_ID}
               </div>
             </div>
 
             <div className="insp-section">
               <div className="kpi-two-col">
                 <div>
-                  <div className="field-label">Live altitude</div>
+                  <div className="field-label">Altitude</div>
                   <div className="kpi-num mono">
                     {telemetry
                       ? `${telemetry.altitudeKm.toFixed(1)} km`

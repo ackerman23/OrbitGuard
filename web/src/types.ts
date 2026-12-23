@@ -100,6 +100,15 @@ export interface LiveTelemetry {
   z: number;
   altitudeKm: number;
   speedKms: number;
+  latitudeDeg: number;
+  longitudeDeg: number;
+}
+
+export interface HoveredSatInfo {
+  obj: CatalogObject;
+  altitudeKm: number;
+  screenX: number;
+  screenY: number;
 }
 
 export interface DistancePoint {

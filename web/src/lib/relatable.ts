@@ -11,17 +11,17 @@ export interface FreshnessInfo {
 export function formatMissContext(missKm: number): string {
   const meters = missKm * 1000;
   if (meters < 120) {
-    return `~${Math.round(meters)} m — about one football field`;
+    return `~${Math.round(meters)} m (about one football field)`;
   }
-  if (meters < 500) {
-    const fields = Math.max(1, Math.round(meters / 100));
-    return `~${Math.round(meters)} m — ~${fields} football fields apart`;
+  if (meters < 1000) {
+    const blocks = Math.max(1, Math.round(meters / 100));
+    return `~${Math.round(meters)} m (~${blocks} city blocks)`;
   }
-  if (missKm < 2.0) {
-    const towers = Math.round(meters / 330);
-    return `~${towers} Eiffel Towers stacked end-to-end`;
+  if (missKm < 3.5) {
+    const bridges = Math.max(1, Math.round((missKm / 2.7) * 10) / 10);
+    return `~${bridges} Golden Gate Bridge spans`;
   }
-  return `~${Math.round(missKm / 0.1)} football fields across`;
+  return `~${(missKm / 1.609).toFixed(1)} miles across`;
 }
 
 export function formatSpeedContext(vRelKms: number): { kmh: string; spherePassSec: string } {
@@ -29,8 +29,21 @@ export function formatSpeedContext(vRelKms: number): { kmh: string; spherePassSe
   const spherePass = vRelKms > 0.01 ? (10 / vRelKms).toFixed(2) : "—";
   return {
     kmh: `${kmh} km/h`,
-    spherePassSec: `${spherePass} s across a 5 km sphere`,
+    spherePassSec: `${spherePass} s across a 5 km radius sphere`,
   };
+}
+
+export function computeAgeDaysAt(
+  epochIso: string,
+  targetIso: string,
+  fallbackAgeDays: number,
+): number {
+  const epochMs = Date.parse(epochIso);
+  const targetMs = Date.parse(targetIso);
+  if (!Number.isFinite(epochMs) || !Number.isFinite(targetMs)) {
+    return Math.abs(fallbackAgeDays);
+  }
+  return Math.abs(targetMs - epochMs) / 86_400_000;
 }
 
 export function getFreshnessInfo(ageDays: number): FreshnessInfo {

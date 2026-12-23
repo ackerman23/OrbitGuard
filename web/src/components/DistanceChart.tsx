@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import type { DistancePoint } from "../types";
 
 interface DistanceChartProps {
@@ -13,6 +14,8 @@ export function DistanceChart({
   currentDtSeconds,
   onScrubDt,
 }: DistanceChartProps) {
+  const isDraggingRef = useRef(false);
+
   if (points.length < 2) return null;
 
   const width = 308;
@@ -45,7 +48,6 @@ export function DistanceChart({
   const clampedDt = Math.max(minDt, Math.min(maxDt, currentDtSeconds));
   const curX = xOf(clampedDt);
 
-  // Nearest point for cursor dot on curve
   let nearestPt = points[0];
   let bestDiff = Math.abs(points[0].dtSeconds - clampedDt);
   for (const p of points) {
@@ -57,12 +59,50 @@ export function DistanceChart({
   }
   const curY = yOf(nearestPt.distanceKm);
 
-  const handleClick = (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = ((e.clientX - rect.left) / rect.width) * width;
+  const scrubFromClientX = (svgEl: SVGSVGElement, clientX: number) => {
+    const rect = svgEl.getBoundingClientRect();
+    const relX = ((clientX - rect.left) / rect.width) * width;
     const clampedX = Math.max(padL, Math.min(width - padR, relX));
     const dt = minDt + ((clampedX - padL) / plotW) * (maxDt - minDt);
     onScrubDt(dt);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    isDraggingRef.current = true;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    scrubFromClientX(e.currentTarget, e.clientX);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!isDraggingRef.current) return;
+    scrubFromClientX(e.currentTarget, e.clientX);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    isDraggingRef.current = false;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<SVGSVGElement>) => {
+    const step = e.shiftKey ? 10 : 1;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      onScrubDt(Math.max(minDt, clampedDt - step));
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      onScrubDt(Math.min(maxDt, clampedDt + step));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      onScrubDt(minDt);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      onScrubDt(maxDt);
+    } else if (e.key === "0") {
+      e.preventDefault();
+      onScrubDt(0);
+    }
   };
 
   return (
@@ -71,14 +111,22 @@ export function DistanceChart({
         <span className="section-title" style={{ marginBottom: 0 }}>
           Separation curve
         </span>
-        <span className="chart-hint">Click to scrub</span>
+        <span className="chart-hint">Drag or use arrows to scrub</span>
       </div>
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="distance-svg"
-        onClick={handleClick}
-        role="img"
-        aria-label="Miss distance versus time around TCA"
+        tabIndex={0}
+        role="slider"
+        aria-label="Scrub separation time around TCA"
+        aria-valuemin={minDt}
+        aria-valuemax={maxDt}
+        aria-valuenow={Math.round(clampedDt)}
+        aria-valuetext={`${Math.round(clampedDt)} seconds from TCA, ${nearestPt.distanceKm.toFixed(2)} km separation`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onKeyDown={handleKeyDown}
       >
         <defs>
           <linearGradient id="og-dist-fill" x1="0" y1="0" x2="0" y2="1">
@@ -92,7 +140,7 @@ export function DistanceChart({
           x2={width - padR}
           y1={height - padB}
           y2={height - padB}
-          stroke="#1f2733"
+          stroke="#253041"
           strokeWidth="1"
         />
 
@@ -104,7 +152,7 @@ export function DistanceChart({
           stroke="#f59e0b"
           strokeWidth="1"
           strokeDasharray="3 3"
-          opacity="0.65"
+          opacity="0.7"
         />
 
         <line
@@ -115,7 +163,7 @@ export function DistanceChart({
           stroke="#fb7185"
           strokeWidth="1"
           strokeDasharray="2 2"
-          opacity="0.6"
+          opacity="0.65"
         />
 
         <path d={areaD} fill="url(#og-dist-fill)" />
@@ -128,9 +176,9 @@ export function DistanceChart({
           y2={height - padB}
           stroke="#eef2f6"
           strokeWidth="1"
-          opacity="0.55"
+          opacity="0.6"
         />
-        <circle cx={curX} cy={curY} r="2.8" fill="#eef2f6" />
+        <circle cx={curX} cy={curY} r="3" fill="#eef2f6" />
 
         <text x={padL - 5} y={padT + 7} textAnchor="end" className="svg-label">
           {Math.round(maxDist)}

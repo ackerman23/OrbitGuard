@@ -1,5 +1,5 @@
 import * as satellite from "satellite.js";
-import type { CatalogObject, LiveTelemetry } from "../types";
+import type { CatalogObject, LiveTelemetry, OrbitFrame } from "../types";
 
 export const EARTH_RADIUS_KM = 6378.135;
 
@@ -42,13 +42,14 @@ export function initSatrec(obj: CatalogObject): satellite.SatRec | null {
 }
 
 /**
- * Propagate a satellite to `date` and return Three.js Earth-fixed (ECEF) scene coordinates
- * (R_earth = 1.0, +Y = North Pole) along with WGS-84 geodetic altitude/lat/lon and inertial speed.
+ * Propagate a satellite to `date` and return Three.js scene coordinates in either
+ * ECEF (Earth-fixed) or ECI (TEME inertial) frame, plus WGS-84 geodetic altitude/lat/lon.
  */
 export function propagateScenePosition(
   satrec: satellite.SatRec,
   date: Date,
   precomputedGmst?: number,
+  frame: OrbitFrame = "ecef",
 ): LiveTelemetry | null {
   const pv = satellite.propagate(satrec, date);
   if (!pv || typeof pv.position === "boolean" || typeof pv.velocity === "boolean") {
@@ -65,15 +66,16 @@ export function propagateScenePosition(
   }
 
   const gmst = precomputedGmst ?? satellite.gstime(date);
-  const ecf = satellite.eciToEcf(posEci, gmst);
   const geodetic = satellite.eciToGeodetic(posEci, gmst);
   const speedKms = Math.hypot(velEci.x, velEci.y, velEci.z);
 
-  // Map ECEF (X, Y, Z) -> Three.js (X, Z, -Y) so +Y points to the North Pole.
+  const vec = frame === "eci" ? posEci : satellite.eciToEcf(posEci, gmst);
+
+  // Map (X, Y, Z) -> Three.js (X, Z, -Y) so +Y points to the North Pole.
   return {
-    x: ecf.x / EARTH_RADIUS_KM,
-    y: ecf.z / EARTH_RADIUS_KM,
-    z: -ecf.y / EARTH_RADIUS_KM,
+    x: vec.x / EARTH_RADIUS_KM,
+    y: vec.z / EARTH_RADIUS_KM,
+    z: -vec.y / EARTH_RADIUS_KM,
     altitudeKm: Math.max(0, geodetic.height),
     speedKms,
     latitudeDeg: satellite.degreesLat(geodetic.latitude),
@@ -82,13 +84,14 @@ export function propagateScenePosition(
 }
 
 /**
- * Sample one full orbital period around `centerDate` in Earth-fixed Three.js coordinates.
+ * Sample one full orbital period around `centerDate` in the requested Three.js frame.
  */
 export function sampleOrbitTrack(
   satrec: satellite.SatRec,
   meanMotionRevPerDay: number,
   centerDate: Date,
   segments = 160,
+  frame: OrbitFrame = "ecef",
 ): Float32Array {
   const periodMs = (86_400 / Math.max(meanMotionRevPerDay, 0.2)) * 1000;
   const clampedPeriodMs = Math.min(periodMs, 24 * 3600 * 1000);
@@ -98,7 +101,7 @@ export function sampleOrbitTrack(
   for (let i = 0; i <= segments; i++) {
     const frac = i / segments;
     const t = new Date(centerDate.getTime() - halfMs + frac * clampedPeriodMs);
-    const state = propagateScenePosition(satrec, t);
+    const state = propagateScenePosition(satrec, t, undefined, frame);
     if (state) {
       points.push(state.x, state.y, state.z);
     }

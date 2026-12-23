@@ -94,6 +94,8 @@ export interface ConjunctionReportBundle {
   CANDIDATES: ConjunctionCandidate[];
 }
 
+export type OrbitFrame = "ecef" | "eci";
+
 export interface LiveTelemetry {
   x: number;
   y: number;

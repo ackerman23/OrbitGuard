@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
+import { useSimClock, type SimClockStore } from "../lib/clockStore";
+import { downloadCandidateJson, downloadEncounterCardPng } from "../lib/exportUtils";
 import { initSatrec } from "../lib/orbitMath";
 import {
   computeAgeDaysAt,
@@ -9,12 +11,23 @@ import {
   sampleDistanceCurve,
 } from "../lib/relatable";
 import { DistanceChart } from "./DistanceChart";
-import { IconChevron, IconClose, IconCrosshair, IconReplay } from "./Icons";
+import {
+  IconChevron,
+  IconClose,
+  IconCopy,
+  IconCrosshair,
+  IconDownload,
+  IconFocus,
+  IconReplay,
+} from "./Icons";
 
 interface ConjunctionInspectorProps {
   candidate: ConjunctionCandidate;
   objectsById: Map<string, CatalogObject>;
-  simTime: Date;
+  clockStore: SimClockStore;
+  followFocus: boolean;
+  onToggleFollow: () => void;
+  onCopyLink: () => void;
   onReplay: () => void;
   onJumpToTca: () => void;
   onScrubDt: (dtSeconds: number) => void;
@@ -24,17 +37,23 @@ interface ConjunctionInspectorProps {
 export function ConjunctionInspector({
   candidate,
   objectsById,
-  simTime,
+  clockStore,
+  followFocus,
+  onToggleFollow,
+  onCopyLink,
   onReplay,
   onJumpToTca,
   onScrubDt,
   onClose,
 }: ConjunctionInspectorProps) {
   const [showWhyOpen, setShowWhyOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
   const asideRef = useRef<HTMLElement | null>(null);
+  const simTime = useSimClock(clockStore);
 
   useEffect(() => {
     asideRef.current?.focus();
+    setCopied(false);
   }, [candidate.TCA, candidate.OBJECT1.OBJECT_DESIGNATOR, candidate.OBJECT2.OBJECT_DESIGNATOR]);
 
   const curvePoints = useMemo(() => {
@@ -68,6 +87,12 @@ export function ConjunctionInspector({
   const [rKm, iKm, cKm] = candidate.RELATIVE_POSITION_RIC_KM;
   const maxRic = Math.max(0.001, Math.abs(rKm), Math.abs(iKm), Math.abs(cKm));
 
+  const handleCopy = () => {
+    onCopyLink();
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
+  };
+
   return (
     <aside
       ref={asideRef}
@@ -78,15 +103,36 @@ export function ConjunctionInspector({
       <div className="insp-section insp-head">
         <div className="insp-head-top">
           <h2 className="insp-kicker">Close approach</h2>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label="Close inspector"
-            title="Close inspector (Esc)"
-          >
-            <IconClose />
-          </button>
+          <div className="insp-head-actions">
+            <button
+              type="button"
+              className={followFocus ? "icon-btn active-toggle" : "icon-btn"}
+              aria-pressed={followFocus}
+              onClick={onToggleFollow}
+              aria-label={followFocus ? "Return to Earth view" : "Follow spacecraft"}
+              title={followFocus ? "Return to Earth view" : "Follow spacecraft"}
+            >
+              <IconFocus />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={handleCopy}
+              aria-label="Copy shareable link"
+              title={copied ? "Link copied" : "Copy shareable link"}
+            >
+              <IconCopy />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onClose}
+              aria-label="Close inspector"
+              title="Close inspector (Esc)"
+            >
+              <IconClose />
+            </button>
+          </div>
         </div>
 
         <div className="pair-stack">
@@ -112,6 +158,8 @@ export function ConjunctionInspector({
             <span>Jump to TCA</span>
           </button>
         </div>
+
+        {copied ? <div className="copied-hint">Shareable link copied to clipboard</div> : null}
       </div>
 
       <div className="insp-section">
@@ -208,6 +256,28 @@ export function ConjunctionInspector({
             Flight-safety decisions require Special Perturbations ephemerides and covariance CDMs.
           </p>
         ) : null}
+      </div>
+
+      <div className="insp-section">
+        <div className="section-title">Export encounter</div>
+        <div className="action-bar">
+          <button
+            type="button"
+            className="btn-subtle has-icon-left"
+            onClick={() => downloadCandidateJson(candidate)}
+          >
+            <IconDownload />
+            <span>JSON</span>
+          </button>
+          <button
+            type="button"
+            className="btn-subtle has-icon-left"
+            onClick={() => downloadEncounterCardPng(candidate)}
+          >
+            <IconDownload />
+            <span>PNG card</span>
+          </button>
+        </div>
       </div>
     </aside>
   );

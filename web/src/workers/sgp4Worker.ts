@@ -1,0 +1,310 @@
+import * as satellite from "satellite.js";
+import type { CatalogObject, ConjunctionCandidate, OrbitFrame } from "../types";
+import { EARTH_RADIUS_KM, initSatrec } from "../lib/orbitMath";
+
+interface WorkerSat {
+  obj: CatalogObject;
+  satrec: satellite.SatRec;
+  id: string;
+}
+
+type WorkerRequest =
+  | { type: "init"; objects: CatalogObject[] }
+  | { type: "propagate"; simTimeMs: number; frame: OrbitFrame; hiddenIds: string[] }
+  | {
+      type: "screen_tle";
+      name: string;
+      line1: string;
+      line2: string;
+      startMs: number;
+      durationHours: number;
+      thresholdKm: number;
+    };
+
+let satList: WorkerSat[] = [];
+
+function vec3Cross(
+  a: [number, number, number],
+  b: [number, number, number],
+): [number, number, number] {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+function vec3Dot(a: [number, number, number], b: [number, number, number]): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function vec3Norm(a: [number, number, number]): [number, number, number] {
+  const m = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / m, a[1] / m, a[2] / m];
+}
+
+function computeRic(
+  r1: [number, number, number],
+  v1: [number, number, number],
+  dr: [number, number, number],
+): [number, number, number] {
+  const rHat = vec3Norm(r1);
+  const cHat = vec3Norm(vec3Cross(r1, v1));
+  const iHat = vec3Cross(cHat, rHat);
+  return [vec3Dot(dr, rHat), vec3Dot(dr, iHat), vec3Dot(dr, cHat)];
+}
+
+function propagateEci(
+  satrec: satellite.SatRec,
+  date: Date,
+): { r: [number, number, number]; v: [number, number, number] } | null {
+  const pv = satellite.propagate(satrec, date);
+  if (!pv || typeof pv.position === "boolean" || typeof pv.velocity === "boolean") return null;
+  const p = pv.position;
+  const v = pv.velocity;
+  if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return null;
+  return { r: [p.x, p.y, p.z], v: [v.x, v.y, v.z] };
+}
+
+function screenCustomTle(
+  name: string,
+  line1: string,
+  line2: string,
+  startMs: number,
+  durationHours: number,
+  thresholdKm: number,
+) {
+  const customSatrec = satellite.twoline2satrec(line1.trim(), line2.trim());
+  if (!customSatrec || customSatrec.error !== 0) {
+    throw new Error("Invalid TLE lines — check formatting and checksums.");
+  }
+
+  const noradStr = String(customSatrec.satnum).replace(/\D/g, "") || "99999";
+  const meanMotionRevDay = (customSatrec.no * 1440) / (2 * Math.PI);
+  const mu = 398600.4418;
+  const nRadS = customSatrec.no / 60;
+  const aKm = Math.cbrt(mu / (nRadS * nRadS));
+  const perigeeKm = Math.max(0, aKm * (1 - customSatrec.ecco) - EARTH_RADIUS_KM);
+  const apogeeKm = Math.max(0, aKm * (1 + customSatrec.ecco) - EARTH_RADIUS_KM);
+
+  // Coarse pre-filter by altitude band (Hoots-style apsis overlap + margin)
+  const marginKm = thresholdKm + 120;
+  const eligible = satList.filter(
+    (s) =>
+      s.id !== noradStr &&
+      s.obj.APOGEE_KM + marginKm >= perigeeKm &&
+      s.obj.PERIGEE_KM - marginKm <= apogeeKm,
+  );
+
+  const stepMs = 60_000;
+  const steps = Math.max(2, Math.floor((durationHours * 3600_000) / stepMs));
+  const customStates: ({ r: [number, number, number]; v: [number, number, number] } | null)[] = [];
+  for (let k = 0; k <= steps; k++) {
+    customStates.push(propagateEci(customSatrec, new Date(startMs + k * stepMs)));
+  }
+
+  const coarseGateKm = thresholdKm + 60 * 16.0; // Non-skipping conservative 1-min gate
+  const candidates: ConjunctionCandidate[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const target of eligible) {
+    const dists = new Float64Array(steps + 1);
+    dists.fill(1e9);
+
+    for (let k = 0; k <= steps; k++) {
+      const cState = customStates[k];
+      if (!cState) continue;
+      const tState = propagateEci(target.satrec, new Date(startMs + k * stepMs));
+      if (!tState) continue;
+      dists[k] = Math.hypot(
+        tState.r[0] - cState.r[0],
+        tState.r[1] - cState.r[1],
+        tState.r[2] - cState.r[2],
+      );
+    }
+
+    for (let k = 1; k < steps; k++) {
+      if (dists[k] > coarseGateKm) continue;
+      if (dists[k] <= dists[k - 1] && dists[k] <= dists[k + 1]) {
+        // Refine local minimum with golden-section search in [k-1, k+1]
+        let lo = startMs + (k - 1) * stepMs;
+        let hi = startMs + (k + 1) * stepMs;
+        const phi = 0.618033988749895;
+
+        const evalDist = (tMs: number): number => {
+          const a = propagateEci(customSatrec, new Date(tMs));
+          const b = propagateEci(target.satrec, new Date(tMs));
+          if (!a || !b) return 1e9;
+          return Math.hypot(b.r[0] - a.r[0], b.r[1] - a.r[1], b.r[2] - a.r[2]);
+        };
+
+        let x1 = hi - phi * (hi - lo);
+        let x2 = lo + phi * (hi - lo);
+        let f1 = evalDist(x1);
+        let f2 = evalDist(x2);
+
+        for (let iter = 0; iter < 22; iter++) {
+          if (f1 < f2) {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - phi * (hi - lo);
+            f1 = evalDist(x1);
+          } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + phi * (hi - lo);
+            f2 = evalDist(x2);
+          }
+        }
+
+        const tcaMs = 0.5 * (lo + hi);
+        const s1 = propagateEci(customSatrec, new Date(tcaMs));
+        const s2 = propagateEci(target.satrec, new Date(tcaMs));
+        if (!s1 || !s2) continue;
+
+        const dr: [number, number, number] = [
+          s2.r[0] - s1.r[0],
+          s2.r[1] - s1.r[1],
+          s2.r[2] - s1.r[2],
+        ];
+        const dv: [number, number, number] = [
+          s2.v[0] - s1.v[0],
+          s2.v[1] - s1.v[1],
+          s2.v[2] - s1.v[2],
+        ];
+        const missKm = Math.hypot(dr[0], dr[1], dr[2]);
+        if (missKm > thresholdKm) continue;
+
+        const vRel = Math.hypot(dv[0], dv[1], dv[2]);
+        const ric = computeRic(s1.r, s1.v, dr);
+
+        candidates.push({
+          SCHEMA_VERSION: "1.0-client-worker",
+          OPERATIONAL_STATUS: "NON_OPERATIONAL_SCREENING_CANDIDATE",
+          CREATION_DATE: nowIso,
+          TCA: new Date(tcaMs).toISOString(),
+          MISS_DISTANCE_KM: missKm,
+          RELATIVE_SPEED_KMS: vRel,
+          RELATIVE_POSITION_TEME_KM: dr,
+          RELATIVE_VELOCITY_TEME_KMS: dv,
+          RELATIVE_POSITION_RIC_KM: ric,
+          OBJECT1: {
+            OBJECT_DESIGNATOR: noradStr,
+            OBJECT_NAME: name.trim() || `CUSTOM #${noradStr}`,
+            INTERNATIONAL_DESIGNATOR: "CUSTOM-TLE",
+            ELEMENT_EPOCH: nowIso,
+            ELEMENT_AGE_DAYS: 0,
+            STALE_WARNING: false,
+          },
+          OBJECT2: {
+            OBJECT_DESIGNATOR: target.obj.NORAD_CAT_ID_STR,
+            OBJECT_NAME: target.obj.OBJECT_NAME,
+            INTERNATIONAL_DESIGNATOR: target.obj.OBJECT_ID,
+            ELEMENT_EPOCH: target.obj.EPOCH,
+            ELEMENT_AGE_DAYS: target.obj.ELEMENT_AGE_DAYS,
+            STALE_WARNING: target.obj.STALE_WARNING,
+          },
+          PROPAGATOR: "SGP4 (satellite.js Web Worker)",
+          SCREENING_THRESHOLD_KM: thresholdKm,
+          INPUT_CATALOG_SHA256: "client-browser-screening",
+          CONFIG_SHA256: "client-browser-screening",
+        });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a.MISS_DISTANCE_KM - b.MISS_DISTANCE_KM);
+  return {
+    candidates,
+    screenedCount: eligible.length,
+    customMeta: {
+      noradStr,
+      perigeeKm,
+      apogeeKm,
+      meanMotionRevDay,
+    },
+  };
+}
+
+self.onmessage = (event: MessageEvent<WorkerRequest>) => {
+  const msg = event.data;
+
+  if (msg.type === "init") {
+    satList = [];
+    for (const obj of msg.objects) {
+      const satrec = initSatrec(obj);
+      if (satrec) {
+        satList.push({ obj, satrec, id: obj.NORAD_CAT_ID_STR });
+      }
+    }
+    self.postMessage({ type: "ready", count: satList.length });
+    return;
+  }
+
+  if (msg.type === "propagate") {
+    const count = satList.length;
+    const positions = new Float32Array(count * 3);
+    const date = new Date(msg.simTimeMs);
+    const gmst = satellite.gstime(date);
+    const hiddenSet = msg.hiddenIds.length > 0 ? new Set(msg.hiddenIds) : null;
+    const isEci = msg.frame === "eci";
+
+    for (let i = 0; i < count; i++) {
+      const sat = satList[i];
+      if (hiddenSet && hiddenSet.has(sat.id)) {
+        positions[i * 3] = 1e6;
+        positions[i * 3 + 1] = 1e6;
+        positions[i * 3 + 2] = 1e6;
+        continue;
+      }
+
+      const pv = satellite.propagate(sat.satrec, date);
+      if (!pv || typeof pv.position === "boolean") {
+        positions[i * 3] = 1e6;
+        positions[i * 3 + 1] = 1e6;
+        positions[i * 3 + 2] = 1e6;
+        continue;
+      }
+      const p = pv.position;
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) {
+        positions[i * 3] = 1e6;
+        positions[i * 3 + 1] = 1e6;
+        positions[i * 3 + 2] = 1e6;
+        continue;
+      }
+
+      const vec = isEci ? p : satellite.eciToEcf(p, gmst);
+      positions[i * 3] = vec.x / EARTH_RADIUS_KM;
+      positions[i * 3 + 1] = vec.z / EARTH_RADIUS_KM;
+      positions[i * 3 + 2] = -vec.y / EARTH_RADIUS_KM;
+    }
+
+    (self as unknown as Worker).postMessage(
+      {
+        type: "positions",
+        simTimeMs: msg.simTimeMs,
+        gmst,
+        buffer: positions.buffer,
+      },
+      [positions.buffer],
+    );
+    return;
+  }
+
+  if (msg.type === "screen_tle") {
+    try {
+      const result = screenCustomTle(
+        msg.name,
+        msg.line1,
+        msg.line2,
+        msg.startMs,
+        msg.durationHours,
+        msg.thresholdKm,
+      );
+      self.postMessage({ type: "screen_tle_result", ...result });
+    } catch (err) {
+      self.postMessage({
+        type: "screen_tle_error",
+        error: err instanceof Error ? err.message : "Failed to screen TLE.",
+      });
+    }
+  }
+};

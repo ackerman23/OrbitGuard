@@ -144,18 +144,15 @@ def _serialize_catalog_entry(
     return entry
 
 
-def _write_bundle_atomically(out_dir: Path, payloads: dict[str, dict[str, object]]) -> None:
-    """Write all bundle JSON files to a staging temp dir and atomically replace targets."""
+def _write_bundle_atomically(out_dir: Path, raw_files: dict[str, bytes]) -> None:
+    """Write all pre-serialized bundle JSON files to a temp dir and atomically replace targets."""
     out_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix=".orbitguard-bundle-", dir=out_dir))
     try:
         staged_paths: dict[str, Path] = {}
-        for filename, data in payloads.items():
-            text = json.dumps(data, indent=2) + "\n"
-            # Sanity-check round-trip before touching out_dir
-            json.loads(text)
+        for filename, payload_bytes in raw_files.items():
             staged = staging_dir / filename
-            staged.write_text(text, encoding="utf-8")
+            staged.write_bytes(payload_bytes)
             staged_paths[filename] = staged
 
         for filename, staged in staged_paths.items():
@@ -291,8 +288,12 @@ def export_web_bundle(
         }
         conjunctions_payload: dict[str, object] = report.model_dump(mode="json")
 
-        catalog_bytes = (json.dumps(catalog_payload, indent=2) + "\n").encode("utf-8")
-        conj_bytes = (json.dumps(conjunctions_payload, indent=2) + "\n").encode("utf-8")
+        catalog_bytes = (
+            json.dumps(catalog_payload, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
+        conj_bytes = (
+            json.dumps(conjunctions_payload, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
         meta_payload: dict[str, object] = {
             "schema_version": "orbitguard-web-meta-v1",
             "orbitguard_version": __version__,
@@ -319,13 +320,16 @@ def export_web_bundle(
                 },
             },
         }
+        meta_bytes = (
+            json.dumps(meta_payload, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
 
         _write_bundle_atomically(
             out_dir,
             {
-                "catalog.json": catalog_payload,
-                "conjunctions.json": conjunctions_payload,
-                "meta.json": meta_payload,
+                "catalog.json": catalog_bytes,
+                "conjunctions.json": conj_bytes,
+                "meta.json": meta_bytes,
             },
         )
         return ExportResult(

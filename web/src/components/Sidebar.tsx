@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useState, type RefObject } from "react";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import { IconCheck, IconSearch } from "./Icons";
 
@@ -30,7 +30,9 @@ interface SidebarProps {
   onSelectSatellite: (obj: CatalogObject, triggerEl?: HTMLElement | null) => void;
 }
 
-const CATALOG_VISIBLE_CAP = 180;
+const CONJ_ROW_H = 82;
+const CAT_ROW_H = 62;
+const OVERSCAN = 8;
 
 function formatReadableTca(iso: string): string {
   const d = new Date(iso);
@@ -63,6 +65,22 @@ export function Sidebar({
   selectedSatId,
   onSelectSatellite,
 }: SidebarProps) {
+  const [conjScrollTop, setConjScrollTop] = useState(0);
+  const [catScrollTop, setCatScrollTop] = useState(0);
+  const viewportHeight = 820;
+
+  const conjStart = Math.max(0, Math.floor(conjScrollTop / CONJ_ROW_H) - OVERSCAN);
+  const conjEnd = Math.min(
+    conjunctions.length,
+    Math.ceil((conjScrollTop + viewportHeight) / CONJ_ROW_H) + OVERSCAN,
+  );
+
+  const catStart = Math.max(0, Math.floor(catScrollTop / CAT_ROW_H) - OVERSCAN);
+  const catEnd = Math.min(
+    catalogObjects.length,
+    Math.ceil((catScrollTop + viewportHeight) / CAT_ROW_H) + OVERSCAN,
+  );
+
   return (
     <aside className="dock-left" aria-label="Close passes and satellite catalog">
       <div className="sidebar-top">
@@ -153,7 +171,10 @@ export function Sidebar({
             </div>
           </div>
 
-          <div className="scroll-list">
+          <div
+            className="scroll-list"
+            onScroll={(e) => setConjScrollTop(e.currentTarget.scrollTop)}
+          >
             {isLoading ? (
               <div className="skeleton-list" aria-label="Loading close passes">
                 {Array.from({ length: 6 }).map((_, i) => (
@@ -167,48 +188,66 @@ export function Sidebar({
             ) : conjunctions.length === 0 ? (
               <p className="empty-state">No close approaches match this filter.</p>
             ) : (
-              conjunctions.map((c, idx) => {
-                const isSelected =
-                  selectedConjunction?.TCA === c.TCA &&
-                  selectedConjunction.OBJECT1.OBJECT_DESIGNATOR === c.OBJECT1.OBJECT_DESIGNATOR &&
-                  selectedConjunction.OBJECT2.OBJECT_DESIGNATOR === c.OBJECT2.OBJECT_DESIGNATOR;
-                const anyStale = c.OBJECT1.STALE_WARNING || c.OBJECT2.STALE_WARNING;
-                const severity =
-                  c.MISS_DISTANCE_KM < 1.0
-                    ? "sev-high"
-                    : c.MISS_DISTANCE_KM < 3.0
-                      ? "sev-med"
-                      : "sev-low";
+              <div
+                style={{
+                  height: `${conjunctions.length * CONJ_ROW_H}px`,
+                  position: "relative",
+                }}
+              >
+                <div
+                  style={{
+                    transform: `translateY(${conjStart * CONJ_ROW_H}px)`,
+                  }}
+                >
+                  {conjunctions.slice(conjStart, conjEnd).map((c, offset) => {
+                    const idx = conjStart + offset;
+                    const isSelected =
+                      selectedConjunction?.TCA === c.TCA &&
+                      selectedConjunction.OBJECT1.OBJECT_DESIGNATOR ===
+                        c.OBJECT1.OBJECT_DESIGNATOR &&
+                      selectedConjunction.OBJECT2.OBJECT_DESIGNATOR ===
+                        c.OBJECT2.OBJECT_DESIGNATOR;
+                    const anyStale = c.OBJECT1.STALE_WARNING || c.OBJECT2.STALE_WARNING;
+                    const severity =
+                      c.MISS_DISTANCE_KM < 1.0
+                        ? "sev-high"
+                        : c.MISS_DISTANCE_KM < 3.0
+                          ? "sev-med"
+                          : "sev-low";
 
-                return (
-                  <button
-                    key={`${c.OBJECT1.OBJECT_DESIGNATOR}-${c.OBJECT2.OBJECT_DESIGNATOR}-${c.TCA}-${idx}`}
-                    type="button"
-                    aria-current={isSelected ? "true" : undefined}
-                    className={`pass-row ${severity}${isSelected ? " active" : ""}`}
-                    onClick={(e) => onSelectConjunction(c, e.currentTarget)}
-                  >
-                    <div className="row-top">
-                      <span className="miss-group">
-                        <span className={`sev-dot ${severity}`} aria-hidden="true" />
-                        <span className="row-miss mono">{c.MISS_DISTANCE_KM.toFixed(3)} km</span>
-                      </span>
-                      <span className="row-speed mono">{c.RELATIVE_SPEED_KMS.toFixed(2)} km/s</span>
-                    </div>
-                    <div className="row-pair">
-                      <span>{c.OBJECT1.OBJECT_NAME}</span>
-                      <span className="pair-slash" aria-hidden="true">
-                        /
-                      </span>
-                      <span>{c.OBJECT2.OBJECT_NAME}</span>
-                    </div>
-                    <div className="row-meta">
-                      <span className="mono">{formatReadableTca(c.TCA)}</span>
-                      {anyStale ? <span className="stale-tag">Stale GP</span> : null}
-                    </div>
-                  </button>
-                );
-              })
+                    return (
+                      <button
+                        key={`${c.OBJECT1.OBJECT_DESIGNATOR}-${c.OBJECT2.OBJECT_DESIGNATOR}-${c.TCA}-${idx}`}
+                        type="button"
+                        aria-current={isSelected ? "true" : undefined}
+                        className={`pass-row virt-conj ${severity}${isSelected ? " active" : ""}`}
+                        onClick={(e) => onSelectConjunction(c, e.currentTarget)}
+                      >
+                        <div className="row-top">
+                          <span className="miss-group">
+                            <span className={`sev-dot ${severity}`} aria-hidden="true" />
+                            <span className="row-miss mono">{c.MISS_DISTANCE_KM.toFixed(3)} km</span>
+                          </span>
+                          <span className="row-speed mono">
+                            {c.RELATIVE_SPEED_KMS.toFixed(2)} km/s
+                          </span>
+                        </div>
+                        <div className="row-pair">
+                          <span>{c.OBJECT1.OBJECT_NAME}</span>
+                          <span className="pair-slash" aria-hidden="true">
+                            /
+                          </span>
+                          <span>{c.OBJECT2.OBJECT_NAME}</span>
+                        </div>
+                        <div className="row-meta">
+                          <span className="mono">{formatReadableTca(c.TCA)}</span>
+                          {anyStale ? <span className="stale-tag">Stale GP</span> : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -256,7 +295,10 @@ export function Sidebar({
             </div>
           </div>
 
-          <div className="scroll-list">
+          <div
+            className="scroll-list"
+            onScroll={(e) => setCatScrollTop(e.currentTarget.scrollTop)}
+          >
             {isLoading ? (
               <div className="skeleton-list" aria-label="Loading satellite catalog">
                 {Array.from({ length: 6 }).map((_, i) => (
@@ -269,38 +311,43 @@ export function Sidebar({
             ) : catalogObjects.length === 0 ? (
               <p className="empty-state">No satellites match your search.</p>
             ) : (
-              <>
-                {catalogObjects.slice(0, CATALOG_VISIBLE_CAP).map((obj) => {
-                  const isSelected = selectedSatId === obj.NORAD_CAT_ID_STR;
-                  return (
-                    <button
-                      key={obj.NORAD_CAT_ID_STR}
-                      type="button"
-                      aria-current={isSelected ? "true" : undefined}
-                      className={`pass-row sev-neutral${isSelected ? " active" : ""}`}
-                      onClick={(e) => onSelectSatellite(obj, e.currentTarget)}
-                    >
-                      <div className="row-top">
-                        <span className="cat-name">{obj.OBJECT_NAME}</span>
-                        <span className="regime-badge mono">{obj.REGIME}</span>
-                      </div>
-                      <div className="row-meta">
-                        <span className="mono">
-                          #{obj.NORAD_CAT_ID_STR} &nbsp;{obj.PERIGEE_KM.toFixed(0)}–
-                          {obj.APOGEE_KM.toFixed(0)} km
-                        </span>
-                        {obj.STALE_WARNING ? <span className="stale-tag">Stale</span> : null}
-                      </div>
-                    </button>
-                  );
-                })}
-                {catalogObjects.length > CATALOG_VISIBLE_CAP ? (
-                  <p className="list-cap-note">
-                    Showing {CATALOG_VISIBLE_CAP} of {catalogObjects.length} satellites. Use search
-                    or filters to narrow the list.
-                  </p>
-                ) : null}
-              </>
+              <div
+                style={{
+                  height: `${catalogObjects.length * CAT_ROW_H}px`,
+                  position: "relative",
+                }}
+              >
+                <div
+                  style={{
+                    transform: `translateY(${catStart * CAT_ROW_H}px)`,
+                  }}
+                >
+                  {catalogObjects.slice(catStart, catEnd).map((obj) => {
+                    const isSelected = selectedSatId === obj.NORAD_CAT_ID_STR;
+                    return (
+                      <button
+                        key={obj.NORAD_CAT_ID_STR}
+                        type="button"
+                        aria-current={isSelected ? "true" : undefined}
+                        className={`pass-row virt-cat sev-neutral${isSelected ? " active" : ""}`}
+                        onClick={(e) => onSelectSatellite(obj, e.currentTarget)}
+                      >
+                        <div className="row-top">
+                          <span className="cat-name">{obj.OBJECT_NAME}</span>
+                          <span className="regime-badge mono">{obj.REGIME}</span>
+                        </div>
+                        <div className="row-meta">
+                          <span className="mono">
+                            #{obj.NORAD_CAT_ID_STR} &nbsp;{obj.PERIGEE_KM.toFixed(0)}–
+                            {obj.APOGEE_KM.toFixed(0)} km
+                          </span>
+                          {obj.STALE_WARNING ? <span className="stale-tag">Stale</span> : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
         </div>

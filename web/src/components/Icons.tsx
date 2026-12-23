@@ -133,3 +133,34 @@ export function IconCheck({ size = 11, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconCopy({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+      <path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7" />
+    </svg>
+  );
+}
+
+export function IconDownload({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <path d="M8 2.5v7.5" />
+      <polyline points="5 7.2 8 10.2 11 7.2" />
+      <path d="M3 12.5h10" />
+    </svg>
+  );
+}
+
+export function IconFocus({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <circle cx="8" cy="8" r="2.2" />
+      <path d="M2.5 6V3.8A1.3 1.3 0 0 1 3.8 2.5H6" />
+      <path d="M10 2.5h2.2a1.3 1.3 0 0 1 1.3 1.3V6" />
+      <path d="M13.5 10v2.2a1.3 1.3 0 0 1-1.3 1.3H10" />
+      <path d="M6 13.5H3.8a1.3 1.3 0 0 1-1.3-1.3V10" />
+    </svg>
+  );
+}

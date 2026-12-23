@@ -1,13 +1,24 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ConjunctionInspector } from "./components/ConjunctionInspector";
 import {
   IconClose,
+  IconCopy,
   IconExternal,
-  IconPause,
-  IconPlay,
+  IconFocus,
   IconResetView,
   IconSidebar,
 } from "./components/Icons";
+import { ReplayHud } from "./components/ReplayHud";
+import { SceneErrorBoundary } from "./components/SceneErrorBoundary";
+import { ScreenTleModal } from "./components/ScreenTleModal";
 import {
   Sidebar,
   type CatalogFilter,
@@ -15,22 +26,20 @@ import {
   type ConjSort,
   type SidebarTab,
 } from "./components/Sidebar";
-import { OrbitalGlobe } from "./scene/OrbitalGlobe";
+import { TimeDock } from "./components/TimeDock";
+import { SimClockStore } from "./lib/clockStore";
 import type {
   CatalogObject,
   ConjunctionCandidate,
   ConjunctionReportBundle,
   HoveredSatInfo,
   LiveTelemetry,
+  OrbitFrame,
   WebBundleMeta,
   WebCatalogBundle,
 } from "./types";
 
-const WARP_SPEEDS = [1, 5, 15, 60, 300] as const;
-
-function formatUtcClock(date: Date): string {
-  return date.toISOString().replace("T", " ").slice(0, 19) + " UTC";
-}
+const OrbitalGlobe = lazy(() => import("./scene/OrbitalGlobe"));
 
 function formatSyncShort(iso: string): string {
   const d = new Date(iso);
@@ -46,6 +55,10 @@ function formatLatLon(lat: number, lon: number): string {
   const ns = lat >= 0 ? "N" : "S";
   const ew = lon >= 0 ? "E" : "W";
   return `${Math.abs(lat).toFixed(2)}° ${ns}, ${Math.abs(lon).toFixed(2)}° ${ew}`;
+}
+
+function encodePassParam(c: ConjunctionCandidate): string {
+  return `${c.OBJECT1.OBJECT_DESIGNATOR}-${c.OBJECT2.OBJECT_DESIGNATOR}-${c.TCA.slice(0, 19)}`;
 }
 
 export function App() {
@@ -64,9 +77,15 @@ export function App() {
   const [hideDocked, setHideDocked] = useState(true);
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearch = useDeferredValue(searchQuery);
+
   const [statusInfoOpen, setStatusInfoOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(true);
+  const [screenTleOpen, setScreenTleOpen] = useState(false);
+  const [satCopied, setSatCopied] = useState(false);
 
+  const [frame, setFrame] = useState<OrbitFrame>("ecef");
+  const [followFocus, setFollowFocus] = useState(false);
   const [selectedSat, setSelectedSat] = useState<CatalogObject | null>(null);
   const [selectedConj, setSelectedConj] = useState<ConjunctionCandidate | null>(null);
   const [hoveredSat, setHoveredSat] = useState<HoveredSatInfo | null>(null);
@@ -79,9 +98,10 @@ export function App() {
     return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   });
   const [warp, setWarp] = useState<number>(60);
-  const [displayTime, setDisplayTime] = useState<Date>(() => new Date());
 
-  const simTimeRef = useRef<Date>(new Date());
+  // Isolated simulation clock store: zero root App re-renders during 60 FPS playback
+  const clockStore = useMemo(() => new SimClockStore(new Date()), []);
+  const simTimeRef = useRef<Date>(clockStore.current);
   const isPlayingRef = useRef(isPlaying);
   const warpRef = useRef(warp);
   const lastTriggerRef = useRef<HTMLElement | null>(null);
@@ -90,6 +110,11 @@ export function App() {
 
   isPlayingRef.current = isPlaying;
   warpRef.current = warp;
+
+  const jumpClock = (targetDate: Date) => {
+    simTimeRef.current = targetDate;
+    clockStore.set(targetDate, true);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -119,7 +144,29 @@ export function App() {
         const useNow = Math.abs(now.getTime() - initialDate.getTime()) < 24 * 3600 * 1000;
         const startAt = useNow ? now : initialDate;
         simTimeRef.current = startAt;
-        setDisplayTime(startAt);
+        clockStore.set(startAt, true);
+
+        // Restore shareable deep link (?pass=... or ?sat=...)
+        const params = new URLSearchParams(window.location.search);
+        const passParam = params.get("pass");
+        const satParam = params.get("sat");
+        if (passParam && conjData) {
+          const matched = conjData.CANDIDATES.find((c) => encodePassParam(c) === passParam);
+          if (matched) {
+            setSelectedConj(matched);
+            const preTca = new Date(new Date(matched.TCA).getTime() - 45_000);
+            simTimeRef.current = preTca;
+            clockStore.set(preTca, true);
+            setWarp(5);
+            setFlyNonce((n) => n + 1);
+          }
+        } else if (satParam) {
+          const matchedSat = catData.objects.find((o) => o.NORAD_CAT_ID_STR === satParam);
+          if (matchedSat) {
+            setSelectedSat(matchedSat);
+            setFlyNonce((n) => n + 1);
+          }
+        }
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : "Failed to load OrbitGuard data bundle.");
@@ -134,8 +181,26 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [clockStore]);
 
+  // Sync URL query params with current selection for instant shareability
+  useEffect(() => {
+    if (isLoading) return;
+    const url = new URL(window.location.href);
+    if (selectedConj) {
+      url.searchParams.set("pass", encodePassParam(selectedConj));
+      url.searchParams.delete("sat");
+    } else if (selectedSat) {
+      url.searchParams.set("sat", selectedSat.NORAD_CAT_ID_STR);
+      url.searchParams.delete("pass");
+    } else {
+      url.searchParams.delete("pass");
+      url.searchParams.delete("sat");
+    }
+    window.history.replaceState(null, "", url.toString());
+  }, [selectedConj, selectedSat, isLoading]);
+
+  // Isolated animation clock loop (notifies only subscribed clock widgets, never root App)
   useEffect(() => {
     let lastFrame = performance.now();
     let lastUiSync = lastFrame;
@@ -150,22 +215,24 @@ export function App() {
       }
       if (now - lastUiSync > 120) {
         lastUiSync = now;
-        setDisplayTime(new Date(simTimeRef.current.getTime()));
+        clockStore.set(simTimeRef.current, true);
       }
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, []);
+  }, [clockStore]);
 
   useEffect(() => {
     if (selectedSat) {
       satInspectorRef.current?.focus();
+      setSatCopied(false);
     }
   }, [selectedSat]);
 
   const closeInspector = () => {
     setSelectedConj(null);
     setSelectedSat(null);
+    setFollowFocus(false);
     const trigger = lastTriggerRef.current;
     lastTriggerRef.current = null;
     if (trigger && document.contains(trigger)) {
@@ -173,7 +240,6 @@ export function App() {
     }
   };
 
-  // Global keyboard shortcuts (Escape, Space, /)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -185,6 +251,10 @@ export function App() {
           target.isContentEditable);
 
       if (e.key === "Escape") {
+        if (screenTleOpen) {
+          setScreenTleOpen(false);
+          return;
+        }
         if (statusInfoOpen) {
           setStatusInfoOpen(false);
           return;
@@ -213,7 +283,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedConj, selectedSat, sidebarOpen, statusInfoOpen]);
+  }, [selectedConj, selectedSat, sidebarOpen, statusInfoOpen, screenTleOpen]);
 
   const objectsById = useMemo(() => {
     const map = new Map<string, CatalogObject>();
@@ -240,7 +310,7 @@ export function App() {
   }, [conjReport, conjFilter, conjSort, hideDocked]);
 
   const filteredCatalog = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return (catalog?.objects ?? []).filter((obj) => {
       if (q) {
         const hitName = obj.OBJECT_NAME.toLowerCase().includes(q);
@@ -260,19 +330,14 @@ export function App() {
       if (catalogFilter === "stale") return obj.STALE_WARNING;
       return true;
     });
-  }, [catalog, searchQuery, catalogFilter]);
+  }, [catalog, deferredSearch, catalogFilter]);
 
   const visibleIds = useMemo(() => {
-    if (sidebarTab !== "catalog" || (catalogFilter === "all" && searchQuery.trim() === "")) {
+    if (sidebarTab !== "catalog" || (catalogFilter === "all" && deferredSearch.trim() === "")) {
       return null;
     }
     return new Set(filteredCatalog.map((o) => o.NORAD_CAT_ID_STR));
-  }, [sidebarTab, catalogFilter, searchQuery, filteredCatalog]);
-
-  const jumpClock = (targetDate: Date) => {
-    simTimeRef.current = targetDate;
-    setDisplayTime(targetDate);
-  };
+  }, [sidebarTab, catalogFilter, deferredSearch, filteredCatalog]);
 
   const handleSelectConjunction = (c: ConjunctionCandidate, triggerEl?: HTMLElement | null) => {
     if (triggerEl) lastTriggerRef.current = triggerEl;
@@ -291,6 +356,7 @@ export function App() {
     if (obj === null) {
       setSelectedSat(null);
       setSelectedConj(null);
+      setFollowFocus(false);
       return;
     }
     if (triggerEl) lastTriggerRef.current = triggerEl;
@@ -311,10 +377,8 @@ export function App() {
     jumpClock(target);
   };
 
-  const cycleWarp = () => {
-    const idx = WARP_SPEEDS.indexOf(warp as (typeof WARP_SPEEDS)[number]);
-    const next = WARP_SPEEDS[(idx + 1) % WARP_SPEEDS.length];
-    setWarp(next);
+  const copyCurrentUrl = () => {
+    void navigator.clipboard?.writeText(window.location.href);
   };
 
   const hasRightInspector = selectedConj !== null || selectedSat !== null;
@@ -346,13 +410,20 @@ export function App() {
               <span>SGP4 screening</span>
             </button>
             {statusInfoOpen ? (
-              <div className="status-popover" role="dialog" aria-label="Screening disclaimer">
+              <div className="status-popover" role="dialog" aria-label="Screening provenance">
                 <strong>Non-operational SGP4 screening</strong>
                 <p>
                   Uses public CelesTrak GP orbital elements without covariance matrices. Typical
-                  in-track SGP4 drift is 1–3 km/day. Not for flight-safety or collision-avoidance
-                  decisions.
+                  in-track SGP4 drift is 1–3 km/day. Not for flight-safety decisions.
                 </p>
+                {meta ? (
+                  <div className="provenance-block mono">
+                    <div>Engine: v{meta.orbitguard_version}</div>
+                    <div>Threshold: {meta.threshold_km} km (step {meta.coarse_step_s}s)</div>
+                    <div>Catalog SHA: {meta.catalog_sha256.slice(0, 12)}…</div>
+                    <div>Config SHA: {meta.config_sha256.slice(0, 12)}…</div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -381,9 +452,20 @@ export function App() {
         <div className="topbar-right">
           <button
             type="button"
+            className="btn-ghost"
+            onClick={() => setScreenTleOpen(true)}
+            disabled={isLoading || !catalog}
+          >
+            <span>Screen TLE</span>
+          </button>
+          <button
+            type="button"
             className="btn-ghost has-icon-left"
             aria-label="Reset camera view"
-            onClick={() => setResetViewNonce((n) => n + 1)}
+            onClick={() => {
+              setFollowFocus(false);
+              setResetViewNonce((n) => n + 1);
+            }}
           >
             <IconResetView />
             <span>Reset view</span>
@@ -448,20 +530,39 @@ export function App() {
         ) : null}
 
         <main className="viewport-stage">
-          <OrbitalGlobe
-            objects={catalog?.objects ?? []}
-            visibleIds={visibleIds}
-            simTimeRef={simTimeRef}
-            selectedId={selectedSat?.NORAD_CAT_ID_STR ?? null}
-            selectedConjunction={selectedConj}
-            flyNonce={flyNonce}
-            resetViewNonce={resetViewNonce}
-            onSelectObject={(obj) => handleSelectSatellite(obj)}
-            onHoverObject={setHoveredSat}
-            onTelemetryUpdate={setTelemetry}
-          />
+          <SceneErrorBoundary>
+            <Suspense
+              fallback={
+                <div className="scene-fallback" aria-label="Loading 3D globe">
+                  Loading 3D orbital globe…
+                </div>
+              }
+            >
+              <OrbitalGlobe
+                objects={catalog?.objects ?? []}
+                visibleIds={visibleIds}
+                simTimeRef={simTimeRef}
+                frame={frame}
+                followFocus={followFocus}
+                selectedId={selectedSat?.NORAD_CAT_ID_STR ?? null}
+                selectedConjunction={selectedConj}
+                flyNonce={flyNonce}
+                resetViewNonce={resetViewNonce}
+                onSelectObject={(obj) => handleSelectSatellite(obj)}
+                onHoverObject={setHoveredSat}
+                onTelemetryUpdate={setTelemetry}
+              />
+            </Suspense>
+          </SceneErrorBoundary>
 
-          {/* 3D Hover Tooltip */}
+          {selectedConj ? (
+            <ReplayHud
+              candidate={selectedConj}
+              objectsById={objectsById}
+              clockStore={clockStore}
+            />
+          ) : null}
+
           {hoveredSat ? (
             <div
               className="globe-tooltip"
@@ -479,7 +580,6 @@ export function App() {
             </div>
           ) : null}
 
-          {/* Compact 3D Symbol Legend */}
           <div className="legend-wrap">
             {legendOpen ? (
               <div className="legend-pill" aria-label="Orbital marker legend">
@@ -532,61 +632,29 @@ export function App() {
             )}
           </div>
 
-          <div className="time-dock-wrap">
-            <div className="time-dock" role="region" aria-label="Simulation time controls">
-              <button
-                type="button"
-                className="dock-play-btn"
-                onClick={() => setIsPlaying((prev) => !prev)}
-                aria-label={isPlaying ? "Pause simulation" : "Play simulation"}
-                title={isPlaying ? "Pause simulation (Space)" : "Play simulation (Space)"}
-              >
-                {isPlaying ? <IconPause /> : <IconPlay />}
-              </button>
-
-              <span className="dock-clock mono" aria-live="off">
-                {formatUtcClock(displayTime)}
-              </span>
-
-              <span className="dock-sep desktop-only-sep" aria-hidden="true" />
-
-              <div className="warp-strip" role="group" aria-label="Time warp speed">
-                {WARP_SPEEDS.map((speed) => (
-                  <button
-                    key={speed}
-                    type="button"
-                    aria-pressed={warp === speed}
-                    className={warp === speed ? "warp-item active" : "warp-item"}
-                    onClick={() => setWarp(speed)}
-                  >
-                    {speed}&times;
-                  </button>
-                ))}
-              </div>
-
-              <button
-                type="button"
-                className="mobile-warp-btn mono"
-                onClick={cycleWarp}
-                aria-label={`Simulation speed ${warp}x. Tap to change`}
-              >
-                {warp}&times;
-              </button>
-
-              <span className="dock-sep" aria-hidden="true" />
-
-              <button type="button" className="dock-now-btn" onClick={handleJumpNow}>
-                Now
-              </button>
-            </div>
-          </div>
+          <TimeDock
+            clockStore={clockStore}
+            isPlaying={isPlaying}
+            onTogglePlay={() => setIsPlaying((prev) => !prev)}
+            warp={warp}
+            onWarpChange={setWarp}
+            frame={frame}
+            onFrameChange={setFrame}
+            onJumpNow={handleJumpNow}
+          />
         </main>
 
         {selectedConj ? (
           <ConjunctionInspector
             candidate={selectedConj}
             objectsById={objectsById}
-            simTime={displayTime}
+            clockStore={clockStore}
+            followFocus={followFocus}
+            onToggleFollow={() => {
+              setFollowFocus((f) => !f);
+              setFlyNonce((n) => n + 1);
+            }}
+            onCopyLink={copyCurrentUrl}
             onReplay={() => {
               jumpClock(new Date(new Date(selectedConj.TCA).getTime() - 45_000));
               setWarp(5);
@@ -614,20 +682,51 @@ export function App() {
             <div className="insp-section insp-head">
               <div className="insp-head-top">
                 <span className="regime-badge mono">{selectedSat.REGIME}</span>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  onClick={closeInspector}
-                  aria-label="Close inspector"
-                  title="Close inspector (Esc)"
-                >
-                  <IconClose />
-                </button>
+                <div className="insp-head-actions">
+                  <button
+                    type="button"
+                    className={followFocus ? "icon-btn active-toggle" : "icon-btn"}
+                    aria-pressed={followFocus}
+                    onClick={() => {
+                      setFollowFocus((f) => !f);
+                      setFlyNonce((n) => n + 1);
+                    }}
+                    aria-label={followFocus ? "Return to Earth view" : "Follow spacecraft"}
+                    title={followFocus ? "Return to Earth view" : "Follow spacecraft"}
+                  >
+                    <IconFocus />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => {
+                      copyCurrentUrl();
+                      setSatCopied(true);
+                      window.setTimeout(() => setSatCopied(false), 1800);
+                    }}
+                    aria-label="Copy shareable link"
+                    title={satCopied ? "Link copied" : "Copy shareable link"}
+                  >
+                    <IconCopy />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={closeInspector}
+                    aria-label="Close inspector"
+                    title="Close inspector (Esc)"
+                  >
+                    <IconClose />
+                  </button>
+                </div>
               </div>
               <h2 className="sat-heading">{selectedSat.OBJECT_NAME}</h2>
               <div className="field-sub mono">
                 NORAD #{selectedSat.NORAD_CAT_ID_STR} &nbsp;/&nbsp; {selectedSat.OBJECT_ID}
               </div>
+              {satCopied ? (
+                <div className="copied-hint">Shareable link copied to clipboard</div>
+              ) : null}
             </div>
 
             <div className="insp-section">
@@ -685,6 +784,14 @@ export function App() {
           </aside>
         ) : null}
       </div>
+
+      {screenTleOpen && catalog ? (
+        <ScreenTleModal
+          objects={catalog.objects}
+          onClose={() => setScreenTleOpen(false)}
+          onSelectResult={(c) => handleSelectConjunction(c)}
+        />
+      ) : null}
     </div>
   );
 }

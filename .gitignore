@@ -44,3 +44,7 @@ web/.vite/
 .DS_Store
 .idea/
 *.swp
+
+# Local AI agent skills
+.agents/
+skills-lock.json

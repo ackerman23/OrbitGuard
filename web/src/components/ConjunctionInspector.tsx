@@ -8,6 +8,7 @@ import {
   sampleDistanceCurve,
 } from "../lib/relatable";
 import { DistanceChart } from "./DistanceChart";
+import { IconChevron, IconClose, IconCrosshair, IconReplay } from "./Icons";
 
 interface ConjunctionInspectorProps {
   candidate: ConjunctionCandidate;
@@ -50,32 +51,42 @@ export function ConjunctionInspector({
   const maxRic = Math.max(0.001, Math.abs(rKm), Math.abs(iKm), Math.abs(cKm));
 
   return (
-    <aside className="dock-right" aria-label="Conjunction encounter inspector">
+    <aside className="dock-right" aria-label="Close approach inspector">
       <div className="insp-section insp-head">
         <div className="insp-head-top">
-          <span className="non-op-tag">Non-operational candidate</span>
-          <button type="button" className="btn-subtle" onClick={onClose}>
-            Close
+          <span className="insp-kicker">Close approach</span>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            aria-label="Close inspector"
+            title="Close inspector"
+          >
+            <IconClose />
           </button>
         </div>
+
         <div className="pair-stack">
           <div className="pair-line">
-            <span className="dot-primary" />
+            <span className="dot-primary" aria-hidden="true" />
             <span className="pair-name">{candidate.OBJECT1.OBJECT_NAME}</span>
             <span className="pair-id mono">#{candidate.OBJECT1.OBJECT_DESIGNATOR}</span>
           </div>
           <div className="pair-line">
-            <span className="dot-secondary" />
+            <span className="dot-secondary" aria-hidden="true" />
             <span className="pair-name">{candidate.OBJECT2.OBJECT_NAME}</span>
             <span className="pair-id mono">#{candidate.OBJECT2.OBJECT_DESIGNATOR}</span>
           </div>
         </div>
+
         <div className="action-bar">
-          <button type="button" className="btn-accent" onClick={onReplay}>
-            Replay TCA &minus; 45s
+          <button type="button" className="btn-primary has-icon-left" onClick={onReplay}>
+            <IconReplay />
+            <span>Replay pass</span>
           </button>
-          <button type="button" className="btn-subtle" onClick={onJumpToTca}>
-            Jump to TCA
+          <button type="button" className="btn-subtle has-icon-left" onClick={onJumpToTca}>
+            <IconCrosshair />
+            <span>Jump to TCA</span>
           </button>
         </div>
       </div>
@@ -84,24 +95,33 @@ export function ConjunctionInspector({
         <div className="kpi-two-col">
           <div>
             <div className="field-label">Miss distance</div>
-            <div className="kpi-num hot mono">{candidate.MISS_DISTANCE_KM.toFixed(4)} km</div>
+            <div
+              className={
+                candidate.MISS_DISTANCE_KM < 1.0 ? "kpi-num hot mono" : "kpi-num mono"
+              }
+            >
+              {candidate.MISS_DISTANCE_KM.toFixed(3)} km
+            </div>
             <div className="field-sub">{missCtx}</div>
           </div>
           <div>
             <div className="field-label">Relative speed</div>
             <div className="kpi-num mono">{candidate.RELATIVE_SPEED_KMS.toFixed(2)} km/s</div>
             <div className="field-sub">
-              {speedCtx.kmh} &middot; {speedCtx.spherePassSec}
+              {speedCtx.kmh}
+              <br />
+              {speedCtx.spherePassSec}
             </div>
           </div>
         </div>
-        <div className="tca-strip mono">
-          TCA {candidate.TCA.replace("T", " ").slice(0, 23)} UTC
+        <div className="tca-strip">
+          <span className="field-label">Time of closest approach</span>
+          <span className="mono tca-time">{candidate.TCA.replace("T", " ").slice(0, 23)} UTC</span>
         </div>
       </div>
 
       <div className="insp-section">
-        <div className="field-label">Primary-frame RIC vector (km)</div>
+        <div className="section-title">Primary-frame RIC offset (km)</div>
         {(
           [
             ["Radial (R)", rKm],
@@ -135,33 +155,33 @@ export function ConjunctionInspector({
       </div>
 
       <div className="insp-section">
-        <div className="field-label" style={{ marginBottom: "0.45rem" }}>
-          Element freshness
-        </div>
+        <div className="section-title">Orbit data freshness</div>
         <div className="fresh-row">
           <span className="fresh-name">{candidate.OBJECT1.OBJECT_NAME}</span>
           <span className={`fresh-badge tone-${fresh1.tone} mono`}>
-            {Math.abs(candidate.OBJECT1.ELEMENT_AGE_DAYS).toFixed(2)}d &middot; {fresh1.label}
+            {Math.abs(candidate.OBJECT1.ELEMENT_AGE_DAYS).toFixed(2)}d ({fresh1.label})
           </span>
         </div>
         <div className="fresh-row">
           <span className="fresh-name">{candidate.OBJECT2.OBJECT_NAME}</span>
           <span className={`fresh-badge tone-${fresh2.tone} mono`}>
-            {Math.abs(candidate.OBJECT2.ELEMENT_AGE_DAYS).toFixed(2)}d &middot; {fresh2.label}
+            {Math.abs(candidate.OBJECT2.ELEMENT_AGE_DAYS).toFixed(2)}d ({fresh2.label})
           </span>
         </div>
 
         <button
           type="button"
-          className="text-link-btn"
+          className="disclosure-btn"
+          aria-expanded={showWhyOpen}
           onClick={() => setShowWhyOpen((v) => !v)}
         >
-          {showWhyOpen ? "Hide uncertainty note" : "Why SGP4 is not an operational warning"}
+          <IconChevron className={showWhyOpen ? "chevron open" : "chevron"} />
+          <span>Why SGP4 is not an operational warning</span>
         </button>
         {showWhyOpen ? (
           <p className="explainer-copy">
             Public CelesTrak GP elements carry no covariance matrices and drift roughly 1–3 km/day
-            in-track due to drag and unmodeled maneuvers ({fresh1.driftNote}). Real flight-safety
+            in-track due to drag and unmodeled maneuvers ({fresh1.driftNote}). Flight-safety
             decisions require Special Perturbations ephemerides and covariance CDMs.
           </p>
         ) : null}

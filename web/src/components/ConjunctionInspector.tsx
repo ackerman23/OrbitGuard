@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import { initSatrec } from "../lib/orbitMath";
 import {
+  computeAgeDaysAt,
   formatMissContext,
   formatSpeedContext,
   getFreshnessInfo,
@@ -30,6 +31,11 @@ export function ConjunctionInspector({
   onClose,
 }: ConjunctionInspectorProps) {
   const [showWhyOpen, setShowWhyOpen] = useState(false);
+  const asideRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    asideRef.current?.focus();
+  }, [candidate.TCA, candidate.OBJECT1.OBJECT_DESIGNATOR, candidate.OBJECT2.OBJECT_DESIGNATOR]);
 
   const curvePoints = useMemo(() => {
     const objA = objectsById.get(candidate.OBJECT1.OBJECT_DESIGNATOR);
@@ -44,23 +50,40 @@ export function ConjunctionInspector({
 
   const speedCtx = formatSpeedContext(candidate.RELATIVE_SPEED_KMS);
   const missCtx = formatMissContext(candidate.MISS_DISTANCE_KM);
-  const fresh1 = getFreshnessInfo(candidate.OBJECT1.ELEMENT_AGE_DAYS);
-  const fresh2 = getFreshnessInfo(candidate.OBJECT2.ELEMENT_AGE_DAYS);
+
+  const age1AtTca = computeAgeDaysAt(
+    candidate.OBJECT1.ELEMENT_EPOCH,
+    candidate.TCA,
+    candidate.OBJECT1.ELEMENT_AGE_DAYS,
+  );
+  const age2AtTca = computeAgeDaysAt(
+    candidate.OBJECT2.ELEMENT_EPOCH,
+    candidate.TCA,
+    candidate.OBJECT2.ELEMENT_AGE_DAYS,
+  );
+  const fresh1 = getFreshnessInfo(age1AtTca);
+  const fresh2 = getFreshnessInfo(age2AtTca);
+  const worstFresh = age2AtTca > age1AtTca ? fresh2 : fresh1;
 
   const [rKm, iKm, cKm] = candidate.RELATIVE_POSITION_RIC_KM;
   const maxRic = Math.max(0.001, Math.abs(rKm), Math.abs(iKm), Math.abs(cKm));
 
   return (
-    <aside className="dock-right" aria-label="Close approach inspector">
+    <aside
+      ref={asideRef}
+      tabIndex={-1}
+      className="dock-right"
+      aria-label="Close approach inspector"
+    >
       <div className="insp-section insp-head">
         <div className="insp-head-top">
-          <span className="insp-kicker">Close approach</span>
+          <h2 className="insp-kicker">Close approach</h2>
           <button
             type="button"
             className="icon-btn"
             onClick={onClose}
             aria-label="Close inspector"
-            title="Close inspector"
+            title="Close inspector (Esc)"
           >
             <IconClose />
           </button>
@@ -155,17 +178,17 @@ export function ConjunctionInspector({
       </div>
 
       <div className="insp-section">
-        <div className="section-title">Orbit data freshness</div>
+        <div className="section-title">Orbit data age at TCA</div>
         <div className="fresh-row">
           <span className="fresh-name">{candidate.OBJECT1.OBJECT_NAME}</span>
           <span className={`fresh-badge tone-${fresh1.tone} mono`}>
-            {Math.abs(candidate.OBJECT1.ELEMENT_AGE_DAYS).toFixed(2)}d ({fresh1.label})
+            {age1AtTca.toFixed(2)}d ({fresh1.label})
           </span>
         </div>
         <div className="fresh-row">
           <span className="fresh-name">{candidate.OBJECT2.OBJECT_NAME}</span>
           <span className={`fresh-badge tone-${fresh2.tone} mono`}>
-            {Math.abs(candidate.OBJECT2.ELEMENT_AGE_DAYS).toFixed(2)}d ({fresh2.label})
+            {age2AtTca.toFixed(2)}d ({fresh2.label})
           </span>
         </div>
 
@@ -181,8 +204,8 @@ export function ConjunctionInspector({
         {showWhyOpen ? (
           <p className="explainer-copy">
             Public CelesTrak GP elements carry no covariance matrices and drift roughly 1–3 km/day
-            in-track due to drag and unmodeled maneuvers ({fresh1.driftNote}). Flight-safety
-            decisions require Special Perturbations ephemerides and covariance CDMs.
+            in-track due to drag and unmodeled maneuvers (pair worst case: {worstFresh.driftNote}).
+            Flight-safety decisions require Special Perturbations ephemerides and covariance CDMs.
           </p>
         ) : null}
       </div>

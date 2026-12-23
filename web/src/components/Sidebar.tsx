@@ -1,28 +1,36 @@
+import type { RefObject } from "react";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import { IconCheck, IconSearch } from "./Icons";
 
 export type SidebarTab = "conjunctions" | "catalog";
 export type ConjFilter = "all" | "close" | "fast" | "stale";
+export type ConjSort = "miss" | "tca" | "speed";
 export type CatalogFilter = "all" | "stations" | "recent" | "leo" | "high" | "stale";
 
 interface SidebarProps {
+  isLoading: boolean;
   tab: SidebarTab;
   onTabChange: (tab: SidebarTab) => void;
   conjunctions: ConjunctionCandidate[];
   conjFilter: ConjFilter;
   onConjFilterChange: (f: ConjFilter) => void;
+  conjSort: ConjSort;
+  onConjSortChange: (s: ConjSort) => void;
   hideDocked: boolean;
   onToggleHideDocked: () => void;
   selectedConjunction: ConjunctionCandidate | null;
-  onSelectConjunction: (c: ConjunctionCandidate) => void;
+  onSelectConjunction: (c: ConjunctionCandidate, triggerEl?: HTMLElement | null) => void;
   catalogObjects: CatalogObject[];
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  searchInputRef: RefObject<HTMLInputElement | null>;
   catalogFilter: CatalogFilter;
   onCatalogFilterChange: (f: CatalogFilter) => void;
   selectedSatId: string | null;
-  onSelectSatellite: (obj: CatalogObject) => void;
+  onSelectSatellite: (obj: CatalogObject, triggerEl?: HTMLElement | null) => void;
 }
+
+const CATALOG_VISIBLE_CAP = 180;
 
 function formatReadableTca(iso: string): string {
   const d = new Date(iso);
@@ -34,11 +42,14 @@ function formatReadableTca(iso: string): string {
 }
 
 export function Sidebar({
+  isLoading,
   tab,
   onTabChange,
   conjunctions,
   conjFilter,
   onConjFilterChange,
+  conjSort,
+  onConjSortChange,
   hideDocked,
   onToggleHideDocked,
   selectedConjunction,
@@ -46,6 +57,7 @@ export function Sidebar({
   catalogObjects,
   searchQuery,
   onSearchChange,
+  searchInputRef,
   catalogFilter,
   onCatalogFilterChange,
   selectedSatId,
@@ -54,32 +66,41 @@ export function Sidebar({
   return (
     <aside className="dock-left" aria-label="Close passes and satellite catalog">
       <div className="sidebar-top">
-        <div className="seg-control" role="tablist">
+        <div className="seg-control" role="tablist" aria-label="Explorer views">
           <button
             type="button"
             role="tab"
+            id="tab-conjunctions"
+            aria-controls="panel-conjunctions"
             aria-selected={tab === "conjunctions"}
             className={tab === "conjunctions" ? "seg-tab active" : "seg-tab"}
             onClick={() => onTabChange("conjunctions")}
           >
             <span>Close passes</span>
-            <span className="mono tab-count">{conjunctions.length}</span>
+            <span className="mono tab-count">{isLoading ? "…" : conjunctions.length}</span>
           </button>
           <button
             type="button"
             role="tab"
+            id="tab-catalog"
+            aria-controls="panel-catalog"
             aria-selected={tab === "catalog"}
             className={tab === "catalog" ? "seg-tab active" : "seg-tab"}
             onClick={() => onTabChange("catalog")}
           >
             <span>Catalog</span>
-            <span className="mono tab-count">{catalogObjects.length}</span>
+            <span className="mono tab-count">{isLoading ? "…" : catalogObjects.length}</span>
           </button>
         </div>
       </div>
 
       {tab === "conjunctions" ? (
-        <>
+        <div
+          id="panel-conjunctions"
+          role="tabpanel"
+          aria-labelledby="tab-conjunctions"
+          className="tabpanel-body"
+        >
           <div className="panel-controls">
             <div className="chip-row" role="group" aria-label="Filter close passes">
               {(
@@ -93,6 +114,7 @@ export function Sidebar({
                 <button
                   key={key}
                   type="button"
+                  aria-pressed={conjFilter === key}
                   className={conjFilter === key ? "chip active" : "chip"}
                   onClick={() => onConjFilterChange(key)}
                 >
@@ -101,22 +123,48 @@ export function Sidebar({
               ))}
             </div>
 
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={hideDocked}
-              className="custom-check-row"
-              onClick={onToggleHideDocked}
-            >
-              <span className={hideDocked ? "check-box checked" : "check-box"} aria-hidden="true">
-                {hideDocked ? <IconCheck /> : null}
-              </span>
-              <span>Hide docked pairs (&lt; 0.05 km/s)</span>
-            </button>
+            <div className="controls-subrow">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={hideDocked}
+                className="custom-check-row"
+                title="Excludes docked vehicles, formation flyers, and newly deployed satellite trains moving within 50 m/s of each other"
+                onClick={onToggleHideDocked}
+              >
+                <span className={hideDocked ? "check-box checked" : "check-box"} aria-hidden="true">
+                  {hideDocked ? <IconCheck /> : null}
+                </span>
+                <span>Hide docked / co-orbiting</span>
+              </button>
+
+              <label className="sort-select-wrap">
+                <span className="sr-only">Sort close passes</span>
+                <select
+                  className="sort-select"
+                  value={conjSort}
+                  onChange={(e) => onConjSortChange(e.target.value as ConjSort)}
+                >
+                  <option value="miss">Closest</option>
+                  <option value="tca">Soonest</option>
+                  <option value="speed">Fastest</option>
+                </select>
+              </label>
+            </div>
           </div>
 
           <div className="scroll-list">
-            {conjunctions.length === 0 ? (
+            {isLoading ? (
+              <div className="skeleton-list" aria-label="Loading close passes">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="skeleton-row">
+                    <div className="skeleton-line w-45" />
+                    <div className="skeleton-line w-85" />
+                    <div className="skeleton-line w-60" />
+                  </div>
+                ))}
+              </div>
+            ) : conjunctions.length === 0 ? (
               <p className="empty-state">No close approaches match this filter.</p>
             ) : (
               conjunctions.map((c, idx) => {
@@ -136,8 +184,9 @@ export function Sidebar({
                   <button
                     key={`${c.OBJECT1.OBJECT_DESIGNATOR}-${c.OBJECT2.OBJECT_DESIGNATOR}-${c.TCA}-${idx}`}
                     type="button"
+                    aria-current={isSelected ? "true" : undefined}
                     className={`pass-row ${severity}${isSelected ? " active" : ""}`}
-                    onClick={() => onSelectConjunction(c)}
+                    onClick={(e) => onSelectConjunction(c, e.currentTarget)}
                   >
                     <div className="row-top">
                       <span className="miss-group">
@@ -162,16 +211,22 @@ export function Sidebar({
               })
             )}
           </div>
-        </>
+        </div>
       ) : (
-        <>
+        <div
+          id="panel-catalog"
+          role="tabpanel"
+          aria-labelledby="tab-catalog"
+          className="tabpanel-body"
+        >
           <div className="panel-controls">
             <div className="search-wrap">
               <IconSearch className="search-icon" />
               <input
+                ref={searchInputRef}
                 type="search"
                 className="search-field"
-                placeholder="Search by name or NORAD ID"
+                placeholder="Search by name or NORAD ID (/)"
                 value={searchQuery}
                 onChange={(e) => onSearchChange(e.target.value)}
                 aria-label="Search satellite catalog"
@@ -191,6 +246,7 @@ export function Sidebar({
                 <button
                   key={key}
                   type="button"
+                  aria-pressed={catalogFilter === key}
                   className={catalogFilter === key ? "chip active" : "chip"}
                   onClick={() => onCatalogFilterChange(key)}
                 >
@@ -201,35 +257,53 @@ export function Sidebar({
           </div>
 
           <div className="scroll-list">
-            {catalogObjects.length === 0 ? (
+            {isLoading ? (
+              <div className="skeleton-list" aria-label="Loading satellite catalog">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="skeleton-row">
+                    <div className="skeleton-line w-70" />
+                    <div className="skeleton-line w-50" />
+                  </div>
+                ))}
+              </div>
+            ) : catalogObjects.length === 0 ? (
               <p className="empty-state">No satellites match your search.</p>
             ) : (
-              catalogObjects.slice(0, 180).map((obj) => {
-                const isSelected = selectedSatId === obj.NORAD_CAT_ID_STR;
-                return (
-                  <button
-                    key={obj.NORAD_CAT_ID_STR}
-                    type="button"
-                    className={`pass-row sev-neutral${isSelected ? " active" : ""}`}
-                    onClick={() => onSelectSatellite(obj)}
-                  >
-                    <div className="row-top">
-                      <span className="cat-name">{obj.OBJECT_NAME}</span>
-                      <span className="regime-badge mono">{obj.REGIME}</span>
-                    </div>
-                    <div className="row-meta">
-                      <span className="mono">
-                        #{obj.NORAD_CAT_ID_STR} &nbsp;{obj.PERIGEE_KM.toFixed(0)}–
-                        {obj.APOGEE_KM.toFixed(0)} km
-                      </span>
-                      {obj.STALE_WARNING ? <span className="stale-tag">Stale</span> : null}
-                    </div>
-                  </button>
-                );
-              })
+              <>
+                {catalogObjects.slice(0, CATALOG_VISIBLE_CAP).map((obj) => {
+                  const isSelected = selectedSatId === obj.NORAD_CAT_ID_STR;
+                  return (
+                    <button
+                      key={obj.NORAD_CAT_ID_STR}
+                      type="button"
+                      aria-current={isSelected ? "true" : undefined}
+                      className={`pass-row sev-neutral${isSelected ? " active" : ""}`}
+                      onClick={(e) => onSelectSatellite(obj, e.currentTarget)}
+                    >
+                      <div className="row-top">
+                        <span className="cat-name">{obj.OBJECT_NAME}</span>
+                        <span className="regime-badge mono">{obj.REGIME}</span>
+                      </div>
+                      <div className="row-meta">
+                        <span className="mono">
+                          #{obj.NORAD_CAT_ID_STR} &nbsp;{obj.PERIGEE_KM.toFixed(0)}–
+                          {obj.APOGEE_KM.toFixed(0)} km
+                        </span>
+                        {obj.STALE_WARNING ? <span className="stale-tag">Stale</span> : null}
+                      </div>
+                    </button>
+                  );
+                })}
+                {catalogObjects.length > CATALOG_VISIBLE_CAP ? (
+                  <p className="list-cap-note">
+                    Showing {CATALOG_VISIBLE_CAP} of {catalogObjects.length} satellites. Use search
+                    or filters to narrow the list.
+                  </p>
+                ) : null}
+              </>
             )}
           </div>
-        </>
+        </div>
       )}
     </aside>
   );

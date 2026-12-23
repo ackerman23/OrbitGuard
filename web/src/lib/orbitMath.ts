@@ -3,6 +3,10 @@ import type { CatalogObject, LiveTelemetry } from "../types";
 
 export const EARTH_RADIUS_KM = 6378.135;
 
+export function computeGmst(date: Date): number {
+  return satellite.gstime(date);
+}
+
 /**
  * Initialize a satellite.js SatRec directly from a CelesTrak OMM JSON record.
  */
@@ -38,12 +42,13 @@ export function initSatrec(obj: CatalogObject): satellite.SatRec | null {
 }
 
 /**
- * Propagate a satellite to `date` and return Three.js Earth-fixed scene coordinates
- * (R_earth = 1.0, +Y = North Pole) along with altitude (km) and inertial speed (km/s).
+ * Propagate a satellite to `date` and return Three.js Earth-fixed (ECEF) scene coordinates
+ * (R_earth = 1.0, +Y = North Pole) along with WGS-84 geodetic altitude/lat/lon and inertial speed.
  */
 export function propagateScenePosition(
   satrec: satellite.SatRec,
   date: Date,
+  precomputedGmst?: number,
 ): LiveTelemetry | null {
   const pv = satellite.propagate(satrec, date);
   if (!pv || typeof pv.position === "boolean" || typeof pv.velocity === "boolean") {
@@ -59,9 +64,9 @@ export function propagateScenePosition(
     return null;
   }
 
-  const gmst = satellite.gstime(date);
+  const gmst = precomputedGmst ?? satellite.gstime(date);
   const ecf = satellite.eciToEcf(posEci, gmst);
-  const rKm = Math.hypot(posEci.x, posEci.y, posEci.z);
+  const geodetic = satellite.eciToGeodetic(posEci, gmst);
   const speedKms = Math.hypot(velEci.x, velEci.y, velEci.z);
 
   // Map ECEF (X, Y, Z) -> Three.js (X, Z, -Y) so +Y points to the North Pole.
@@ -69,8 +74,10 @@ export function propagateScenePosition(
     x: ecf.x / EARTH_RADIUS_KM,
     y: ecf.z / EARTH_RADIUS_KM,
     z: -ecf.y / EARTH_RADIUS_KM,
-    altitudeKm: Math.max(0, rKm - EARTH_RADIUS_KM),
+    altitudeKm: Math.max(0, geodetic.height),
     speedKms,
+    latitudeDeg: satellite.degreesLat(geodetic.latitude),
+    longitudeDeg: satellite.degreesLong(geodetic.longitude),
   };
 }
 

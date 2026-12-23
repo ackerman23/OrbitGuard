@@ -2,8 +2,13 @@ import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type * as satellite from "satellite.js";
-import type { CatalogObject, ConjunctionCandidate, LiveTelemetry } from "../types";
-import { initSatrec, propagateScenePosition, sampleOrbitTrack } from "../lib/orbitMath";
+import type {
+  CatalogObject,
+  ConjunctionCandidate,
+  HoveredSatInfo,
+  LiveTelemetry,
+} from "../types";
+import { computeGmst, initSatrec, propagateScenePosition, sampleOrbitTrack } from "../lib/orbitMath";
 import {
   classifyObject,
   createMarkerTexture,
@@ -21,6 +26,7 @@ interface OrbitalGlobeProps {
   flyNonce: number;
   resetViewNonce: number;
   onSelectObject: (obj: CatalogObject | null) => void;
+  onHoverObject?: (info: HoveredSatInfo | null) => void;
   onTelemetryUpdate: (telemetry: LiveTelemetry | null) => void;
 }
 
@@ -97,6 +103,7 @@ export function OrbitalGlobe({
   flyNonce,
   resetViewNonce,
   onSelectObject,
+  onHoverObject,
   onTelemetryUpdate,
 }: OrbitalGlobeProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -106,6 +113,7 @@ export function OrbitalGlobe({
   const flyNonceRef = useRef<number>(flyNonce);
   const resetNonceRef = useRef<number>(resetViewNonce);
   const onSelectRef = useRef(onSelectObject);
+  const onHoverRef = useRef(onHoverObject);
   const onTelemetryRef = useRef(onTelemetryUpdate);
 
   selectedIdRef.current = selectedId;
@@ -114,6 +122,7 @@ export function OrbitalGlobe({
   flyNonceRef.current = flyNonce;
   resetNonceRef.current = resetViewNonce;
   onSelectRef.current = onSelectObject;
+  onHoverRef.current = onHoverObject;
   onTelemetryRef.current = onTelemetryUpdate;
 
   const sats = useMemo<PropagatableSat[]>(() => {
@@ -168,12 +177,20 @@ export function OrbitalGlobe({
     renderer.setSize(width, height);
     container.appendChild(renderer.domElement);
 
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
+    controls.enableDamping = !prefersReducedMotion;
     controls.dampingFactor = 0.06;
     controls.minDistance = 1.16;
     controls.maxDistance = 18;
     controls.enablePan = false;
+
+    // Celestial sphere group rotates by -GMST in ECEF mode so stars obey sidereal motion
+    const celestialGroup = new THREE.Group();
+    scene.add(celestialGroup);
 
     // Realistic deep-space celestial skydome (subtle Milky Way band + solar zodiacal scatter)
     const skyGeo = new THREE.SphereGeometry(95, 48, 32);
@@ -251,7 +268,7 @@ export function OrbitalGlobe({
         }
       `,
     });
-    scene.add(new THREE.Mesh(skyGeo, skyMat));
+    celestialGroup.add(new THREE.Mesh(skyGeo, skyMat));
 
     // Multi-magnitude spectral starfield with incandescent cores & 4-point diffraction spikes
     const starCount = 3400;
@@ -346,7 +363,7 @@ export function OrbitalGlobe({
         }
       `,
     });
-    scene.add(new THREE.Points(starGeo, starMat));
+    celestialGroup.add(new THREE.Points(starGeo, starMat));
 
     // Balanced day/night terminator lighting: clear night shadow while continents stay distinguishable
     const hemiLight = new THREE.HemisphereLight("#6b93c2", "#17263d", 0.52);
@@ -564,39 +581,79 @@ export function OrbitalGlobe({
     raycaster.params.Points = { threshold: 0.04 };
     const pointer = new THREE.Vector2();
     let pointerDownPos = { x: 0, y: 0 };
+    let lastHoverCheck = 0;
 
-    const handlePointerDown = (e: PointerEvent) => {
-      pointerDownPos = { x: e.clientX, y: e.clientY };
-      flyDesiredCamPos = null;
-    };
-
-    const handlePointerUp = (e: PointerEvent) => {
-      const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-      if (moved > 5 || sats.length === 0) return;
-
+    const pickFleetAtClient = (
+      clientX: number,
+      clientY: number,
+    ): { sat: PropagatableSat; rect: DOMRect } | null => {
+      if (sats.length === 0) return null;
       const rect = renderer.domElement.getBoundingClientRect();
-      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
 
       let bestDist = Infinity;
-      let bestObj: CatalogObject | null = null;
+      let bestSat: PropagatableSat | null = null;
       for (const layer of fleetLayers) {
         if (layer.list.length === 0) continue;
         const hits = raycaster.intersectObject(layer.points, false);
         if (hits.length > 0 && hits[0].index !== undefined && hits[0].index < layer.list.length) {
           if (hits[0].distance < bestDist) {
             bestDist = hits[0].distance;
-            bestObj = layer.list[hits[0].index].obj;
+            bestSat = layer.list[hits[0].index];
           }
         }
       }
-      if (bestObj) {
-        onSelectRef.current(bestObj);
+      return bestSat ? { sat: bestSat, rect } : null;
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      pointerDownPos = { x: e.clientX, y: e.clientY };
+      flyDesiredCamPos = null;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const now = performance.now();
+      if (now - lastHoverCheck < 45) return;
+      lastHoverCheck = now;
+
+      const hit = pickFleetAtClient(e.clientX, e.clientY);
+      if (hit) {
+        container.dataset.hover = "true";
+        const live = propagateScenePosition(hit.sat.satrec, simTimeRef.current);
+        onHoverRef.current?.({
+          obj: hit.sat.obj,
+          altitudeKm: live ? live.altitudeKm : hit.sat.obj.PERIGEE_KM,
+          screenX: e.clientX - hit.rect.left,
+          screenY: e.clientY - hit.rect.top,
+        });
+      } else {
+        delete container.dataset.hover;
+        onHoverRef.current?.(null);
+      }
+    };
+
+    const handlePointerLeave = () => {
+      delete container.dataset.hover;
+      onHoverRef.current?.(null);
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+      if (moved > 5 || sats.length === 0) return;
+
+      const hit = pickFleetAtClient(e.clientX, e.clientY);
+      if (hit) {
+        onSelectRef.current(hit.sat.obj);
+      } else if (selectedIdRef.current !== null || selectedConjRef.current !== null) {
+        onSelectRef.current(null);
       }
     };
 
     renderer.domElement.addEventListener("pointerdown", handlePointerDown);
+    renderer.domElement.addEventListener("pointermove", handlePointerMove);
+    renderer.domElement.addEventListener("pointerleave", handlePointerLeave);
     renderer.domElement.addEventListener("pointerup", handlePointerUp);
 
     const resizeObserver = new ResizeObserver(() => {
@@ -623,6 +680,8 @@ export function OrbitalGlobe({
     const animate = (nowMs: number) => {
       rafId = window.requestAnimationFrame(animate);
       const simDate = simTimeRef.current;
+      const gmst = computeGmst(simDate);
+      celestialGroup.rotation.y = -gmst;
       const aheadDate = new Date(simDate.getTime() + 5_000);
       const activeConj = selectedConjRef.current;
       const activeId = selectedIdRef.current;
@@ -656,7 +715,7 @@ export function OrbitalGlobe({
         for (let i = 0; i < layer.list.length; i++) {
           const sat = layer.list[i];
           const nid = sat.obj.NORAD_CAT_ID_STR;
-          const state = propagateScenePosition(sat.satrec, simDate);
+          const state = propagateScenePosition(sat.satrec, simDate, gmst);
 
           const isConj1 = conjId1 !== null && nid === conjId1;
           const isConj2 = conjId2 !== null && nid === conjId2;
@@ -781,7 +840,7 @@ export function OrbitalGlobe({
             tcaMarker.visible = false;
           }
         }
-        const pulse = 1.0 + 0.2 * Math.sin(nowMs * 0.005);
+        const pulse = prefersReducedMotion ? 1.0 : 1.0 + 0.2 * Math.sin(nowMs * 0.005);
         tcaMarker.scale.setScalar(pulse);
       } else if (tcaMarker.visible) {
         tcaMarker.visible = false;
@@ -815,9 +874,14 @@ export function OrbitalGlobe({
       }
 
       if (flyDesiredCamPos) {
-        camera.position.lerp(flyDesiredCamPos, 0.075);
-        if (camera.position.distanceTo(flyDesiredCamPos) < 0.03) {
+        if (prefersReducedMotion) {
+          camera.position.copy(flyDesiredCamPos);
           flyDesiredCamPos = null;
+        } else {
+          camera.position.lerp(flyDesiredCamPos, 0.075);
+          if (camera.position.distanceTo(flyDesiredCamPos) < 0.03) {
+            flyDesiredCamPos = null;
+          }
         }
       }
 
@@ -836,6 +900,8 @@ export function OrbitalGlobe({
       window.cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener("pointerdown", handlePointerDown);
+      renderer.domElement.removeEventListener("pointermove", handlePointerMove);
+      renderer.domElement.removeEventListener("pointerleave", handlePointerLeave);
       renderer.domElement.removeEventListener("pointerup", handlePointerUp);
       controls.dispose();
       earthGeo.dispose();
@@ -873,5 +939,12 @@ export function OrbitalGlobe({
     };
   }, [sats, simTimeRef]);
 
-  return <div ref={containerRef} className="globe-canvas" aria-label="3D Orbital Globe" />;
+  return (
+    <div
+      ref={containerRef}
+      className="globe-canvas"
+      role="application"
+      aria-label="Interactive 3D orbital globe (drag to rotate, scroll to zoom, click markers to inspect)"
+    />
+  );
 }

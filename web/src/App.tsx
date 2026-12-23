@@ -12,6 +12,7 @@ import {
   Sidebar,
   type CatalogFilter,
   type ConjFilter,
+  type ConjSort,
   type SidebarTab,
 } from "./components/Sidebar";
 import { OrbitalGlobe } from "./scene/OrbitalGlobe";
@@ -19,6 +20,7 @@ import type {
   CatalogObject,
   ConjunctionCandidate,
   ConjunctionReportBundle,
+  HoveredSatInfo,
   LiveTelemetry,
   WebBundleMeta,
   WebCatalogBundle,
@@ -40,10 +42,17 @@ function formatSyncShort(iso: string): string {
   return `${month} ${day}, ${hh}:${mm} UTC`;
 }
 
+function formatLatLon(lat: number, lon: number): string {
+  const ns = lat >= 0 ? "N" : "S";
+  const ew = lon >= 0 ? "E" : "W";
+  return `${Math.abs(lat).toFixed(2)}° ${ns}, ${Math.abs(lon).toFixed(2)}° ${ew}`;
+}
+
 export function App() {
   const [catalog, setCatalog] = useState<WebCatalogBundle | null>(null);
   const [conjReport, setConjReport] = useState<ConjunctionReportBundle | null>(null);
   const [meta, setMeta] = useState<WebBundleMeta | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(() =>
@@ -51,23 +60,34 @@ export function App() {
   );
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("conjunctions");
   const [conjFilter, setConjFilter] = useState<ConjFilter>("all");
+  const [conjSort, setConjSort] = useState<ConjSort>("miss");
   const [hideDocked, setHideDocked] = useState(true);
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [statusInfoOpen, setStatusInfoOpen] = useState(false);
+  const [legendOpen, setLegendOpen] = useState(true);
 
   const [selectedSat, setSelectedSat] = useState<CatalogObject | null>(null);
   const [selectedConj, setSelectedConj] = useState<ConjunctionCandidate | null>(null);
+  const [hoveredSat, setHoveredSat] = useState<HoveredSatInfo | null>(null);
   const [telemetry, setTelemetry] = useState<LiveTelemetry | null>(null);
   const [flyNonce, setFlyNonce] = useState(0);
   const [resetViewNonce, setResetViewNonce] = useState(0);
 
-  const [isPlaying, setIsPlaying] = useState(true);
+  const [isPlaying, setIsPlaying] = useState(() => {
+    if (typeof window === "undefined") return true;
+    return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  });
   const [warp, setWarp] = useState<number>(60);
   const [displayTime, setDisplayTime] = useState<Date>(() => new Date());
 
   const simTimeRef = useRef<Date>(new Date());
   const isPlayingRef = useRef(isPlaying);
   const warpRef = useRef(warp);
+  const lastTriggerRef = useRef<HTMLElement | null>(null);
+  const satInspectorRef = useRef<HTMLElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
   isPlayingRef.current = isPlaying;
   warpRef.current = warp;
 
@@ -104,6 +124,10 @@ export function App() {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : "Failed to load OrbitGuard data bundle.");
         }
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       }
     }
     void loadBundle();
@@ -133,6 +157,64 @@ export function App() {
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
+  useEffect(() => {
+    if (selectedSat) {
+      satInspectorRef.current?.focus();
+    }
+  }, [selectedSat]);
+
+  const closeInspector = () => {
+    setSelectedConj(null);
+    setSelectedSat(null);
+    const trigger = lastTriggerRef.current;
+    lastTriggerRef.current = null;
+    if (trigger && document.contains(trigger)) {
+      window.requestAnimationFrame(() => trigger.focus());
+    }
+  };
+
+  // Global keyboard shortcuts (Escape, Space, /)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape") {
+        if (statusInfoOpen) {
+          setStatusInfoOpen(false);
+          return;
+        }
+        if (selectedConj || selectedSat) {
+          closeInspector();
+          return;
+        }
+        if (typeof window !== "undefined" && window.innerWidth <= 960 && sidebarOpen) {
+          setSidebarOpen(false);
+        }
+        return;
+      }
+
+      if (isEditable) return;
+
+      if (e.key === " ") {
+        e.preventDefault();
+        setIsPlaying((prev) => !prev);
+      } else if (e.key === "/") {
+        e.preventDefault();
+        setSidebarOpen(true);
+        setSidebarTab("catalog");
+        window.requestAnimationFrame(() => searchInputRef.current?.focus());
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedConj, selectedSat, sidebarOpen, statusInfoOpen]);
+
   const objectsById = useMemo(() => {
     const map = new Map<string, CatalogObject>();
     for (const obj of catalog?.objects ?? []) {
@@ -143,14 +225,19 @@ export function App() {
 
   const filteredConjunctions = useMemo(() => {
     const list = conjReport?.CANDIDATES ?? [];
-    return list.filter((c) => {
+    const filtered = list.filter((c) => {
       if (hideDocked && c.RELATIVE_SPEED_KMS < 0.05) return false;
       if (conjFilter === "close") return c.MISS_DISTANCE_KM < 1.0;
       if (conjFilter === "fast") return c.RELATIVE_SPEED_KMS > 12.0;
       if (conjFilter === "stale") return c.OBJECT1.STALE_WARNING || c.OBJECT2.STALE_WARNING;
       return true;
     });
-  }, [conjReport, conjFilter, hideDocked]);
+    return [...filtered].sort((a, b) => {
+      if (conjSort === "tca") return Date.parse(a.TCA) - Date.parse(b.TCA);
+      if (conjSort === "speed") return b.RELATIVE_SPEED_KMS - a.RELATIVE_SPEED_KMS;
+      return a.MISS_DISTANCE_KM - b.MISS_DISTANCE_KM;
+    });
+  }, [conjReport, conjFilter, conjSort, hideDocked]);
 
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -187,21 +274,32 @@ export function App() {
     setDisplayTime(targetDate);
   };
 
-  const handleSelectConjunction = (c: ConjunctionCandidate) => {
+  const handleSelectConjunction = (c: ConjunctionCandidate, triggerEl?: HTMLElement | null) => {
+    if (triggerEl) lastTriggerRef.current = triggerEl;
     setSelectedConj(c);
     setSelectedSat(null);
+    if (typeof window !== "undefined" && window.innerWidth <= 960) {
+      setSidebarOpen(false);
+    }
     jumpClock(new Date(new Date(c.TCA).getTime() - 45_000));
     setWarp(5);
     setIsPlaying(true);
     setFlyNonce((n) => n + 1);
   };
 
-  const handleSelectSatellite = (obj: CatalogObject | null) => {
-    setSelectedSat(obj);
-    if (obj) {
+  const handleSelectSatellite = (obj: CatalogObject | null, triggerEl?: HTMLElement | null) => {
+    if (obj === null) {
+      setSelectedSat(null);
       setSelectedConj(null);
-      setFlyNonce((n) => n + 1);
+      return;
     }
+    if (triggerEl) lastTriggerRef.current = triggerEl;
+    setSelectedSat(obj);
+    setSelectedConj(null);
+    if (typeof window !== "undefined" && window.innerWidth <= 960) {
+      setSidebarOpen(false);
+    }
+    setFlyNonce((n) => n + 1);
   };
 
   const handleJumpNow = () => {
@@ -213,7 +311,14 @@ export function App() {
     jumpClock(target);
   };
 
+  const cycleWarp = () => {
+    const idx = WARP_SPEEDS.indexOf(warp as (typeof WARP_SPEEDS)[number]);
+    const next = WARP_SPEEDS[(idx + 1) % WARP_SPEEDS.length];
+    setWarp(next);
+  };
+
   const hasRightInspector = selectedConj !== null || selectedSat !== null;
+  const hasMobileOverlay = sidebarOpen || hasRightInspector;
 
   return (
     <div className="console-shell">
@@ -222,50 +327,62 @@ export function App() {
           <button
             type="button"
             className="icon-btn"
+            aria-expanded={sidebarOpen}
             onClick={() => setSidebarOpen((o) => !o)}
             aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
             title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
           >
             <IconSidebar />
           </button>
-          <span className="brand-wordmark">OrbitGuard</span>
-          <span
-            className="status-pill"
-            title="Public CelesTrak GP screening without covariance matrices"
-          >
-            <span className="status-dot" aria-hidden="true" />
-            Non-operational
-          </span>
+          <h1 className="brand-wordmark">OrbitGuard</h1>
+          <div className="status-popover-wrap">
+            <button
+              type="button"
+              className="status-pill"
+              aria-expanded={statusInfoOpen}
+              onClick={() => setStatusInfoOpen((v) => !v)}
+            >
+              <span className="status-dot" aria-hidden="true" />
+              <span>SGP4 screening</span>
+            </button>
+            {statusInfoOpen ? (
+              <div className="status-popover" role="dialog" aria-label="Screening disclaimer">
+                <strong>Non-operational SGP4 screening</strong>
+                <p>
+                  Uses public CelesTrak GP orbital elements without covariance matrices. Typical
+                  in-track SGP4 drift is 1–3 km/day. Not for flight-safety or collision-avoidance
+                  decisions.
+                </p>
+              </div>
+            ) : null}
+          </div>
         </div>
 
         <div className="topbar-summary">
-          {error ? (
-            <span className="error-text">{error}</span>
-          ) : (
+          <span className="summary-item">
+            <strong className="mono">{isLoading ? "…" : (catalog?.record_count ?? "—")}</strong>{" "}
+            tracked
+          </span>
+          <span className="summary-divider" aria-hidden="true" />
+          <span className="summary-item">
+            <strong className="mono">{isLoading ? "…" : filteredConjunctions.length}</strong> close
+            passes
+          </span>
+          {meta ? (
             <>
-              <span className="summary-item">
-                <strong className="mono">{catalog?.record_count ?? "—"}</strong> tracked
-              </span>
               <span className="summary-divider" aria-hidden="true" />
-              <span className="summary-item">
-                <strong className="mono">{filteredConjunctions.length}</strong> close passes
+              <span className="summary-item muted">
+                Updated {formatSyncShort(meta.last_updated_utc)}
               </span>
-              {meta ? (
-                <>
-                  <span className="summary-divider" aria-hidden="true" />
-                  <span className="summary-item muted">
-                    Updated {formatSyncShort(meta.last_updated_utc)}
-                  </span>
-                </>
-              ) : null}
             </>
-          )}
+          ) : null}
         </div>
 
         <div className="topbar-right">
           <button
             type="button"
             className="btn-ghost has-icon-left"
+            aria-label="Reset camera view"
             onClick={() => setResetViewNonce((n) => n + 1)}
           >
             <IconResetView />
@@ -283,18 +400,38 @@ export function App() {
         </div>
       </header>
 
+      {error ? (
+        <div className="error-banner" role="alert">
+          {error}
+        </div>
+      ) : null}
+
       <div
         className="workspace"
         data-left={sidebarOpen ? "open" : "closed"}
         data-right={hasRightInspector ? "open" : "closed"}
       >
+        {hasMobileOverlay ? (
+          <div
+            className="mobile-scrim"
+            aria-hidden="true"
+            onClick={() => {
+              setSidebarOpen(false);
+              closeInspector();
+            }}
+          />
+        ) : null}
+
         {sidebarOpen ? (
           <Sidebar
+            isLoading={isLoading}
             tab={sidebarTab}
             onTabChange={setSidebarTab}
             conjunctions={filteredConjunctions}
             conjFilter={conjFilter}
             onConjFilterChange={setConjFilter}
+            conjSort={conjSort}
+            onConjSortChange={setConjSort}
             hideDocked={hideDocked}
             onToggleHideDocked={() => setHideDocked((v) => !v)}
             selectedConjunction={selectedConj}
@@ -302,6 +439,7 @@ export function App() {
             catalogObjects={filteredCatalog}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
+            searchInputRef={searchInputRef}
             catalogFilter={catalogFilter}
             onCatalogFilterChange={setCatalogFilter}
             selectedSatId={selectedSat?.NORAD_CAT_ID_STR ?? null}
@@ -318,9 +456,81 @@ export function App() {
             selectedConjunction={selectedConj}
             flyNonce={flyNonce}
             resetViewNonce={resetViewNonce}
-            onSelectObject={handleSelectSatellite}
+            onSelectObject={(obj) => handleSelectSatellite(obj)}
+            onHoverObject={setHoveredSat}
             onTelemetryUpdate={setTelemetry}
           />
+
+          {/* 3D Hover Tooltip */}
+          {hoveredSat ? (
+            <div
+              className="globe-tooltip"
+              style={{
+                left: `${hoveredSat.screenX + 14}px`,
+                top: `${hoveredSat.screenY - 12}px`,
+              }}
+              aria-hidden="true"
+            >
+              <div className="tooltip-name">{hoveredSat.obj.OBJECT_NAME}</div>
+              <div className="tooltip-meta mono">
+                #{hoveredSat.obj.NORAD_CAT_ID_STR} &middot; {hoveredSat.altitudeKm.toFixed(0)} km
+                &middot; {hoveredSat.obj.REGIME}
+              </div>
+            </div>
+          ) : null}
+
+          {/* Compact 3D Symbol Legend */}
+          <div className="legend-wrap">
+            {legendOpen ? (
+              <div className="legend-pill" aria-label="Orbital marker legend">
+                <span className="legend-item">
+                  <svg width="11" height="11" viewBox="0 0 16 16" aria-hidden="true">
+                    <path
+                      d="M8 2L14 8L8 14L2 8Z"
+                      fill="none"
+                      stroke="#7dd3fc"
+                      strokeWidth="1.8"
+                    />
+                    <circle cx="8" cy="8" r="1.8" fill="#7dd3fc" />
+                  </svg>
+                  Payload
+                </span>
+                <span className="legend-item">
+                  <svg width="11" height="11" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M4 4L12 12M12 4L4 12" stroke="#d6a56e" strokeWidth="1.8" />
+                  </svg>
+                  Debris / R/B
+                </span>
+                <span className="legend-item">
+                  <svg width="11" height="11" viewBox="0 0 16 16" aria-hidden="true">
+                    <circle cx="8" cy="8" r="4.5" fill="none" stroke="#f8fafc" strokeWidth="1.5" />
+                    <circle cx="8" cy="8" r="1.5" fill="#f8fafc" />
+                  </svg>
+                  Station
+                </span>
+                <span className="legend-item">
+                  <span className="legend-stale-dot" aria-hidden="true" />
+                  Stale GP
+                </span>
+                <button
+                  type="button"
+                  className="legend-toggle"
+                  onClick={() => setLegendOpen(false)}
+                  aria-label="Hide legend"
+                >
+                  <IconClose size={11} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="legend-collapsed-btn"
+                onClick={() => setLegendOpen(true)}
+              >
+                Legend
+              </button>
+            )}
+          </div>
 
           <div className="time-dock-wrap">
             <div className="time-dock" role="region" aria-label="Simulation time controls">
@@ -329,7 +539,7 @@ export function App() {
                 className="dock-play-btn"
                 onClick={() => setIsPlaying((prev) => !prev)}
                 aria-label={isPlaying ? "Pause simulation" : "Play simulation"}
-                title={isPlaying ? "Pause simulation" : "Play simulation"}
+                title={isPlaying ? "Pause simulation (Space)" : "Play simulation (Space)"}
               >
                 {isPlaying ? <IconPause /> : <IconPlay />}
               </button>
@@ -338,13 +548,14 @@ export function App() {
                 {formatUtcClock(displayTime)}
               </span>
 
-              <span className="dock-sep" aria-hidden="true" />
+              <span className="dock-sep desktop-only-sep" aria-hidden="true" />
 
               <div className="warp-strip" role="group" aria-label="Time warp speed">
                 {WARP_SPEEDS.map((speed) => (
                   <button
                     key={speed}
                     type="button"
+                    aria-pressed={warp === speed}
                     className={warp === speed ? "warp-item active" : "warp-item"}
                     onClick={() => setWarp(speed)}
                   >
@@ -352,6 +563,15 @@ export function App() {
                   </button>
                 ))}
               </div>
+
+              <button
+                type="button"
+                className="mobile-warp-btn mono"
+                onClick={cycleWarp}
+                aria-label={`Simulation speed ${warp}x. Tap to change`}
+              >
+                {warp}&times;
+              </button>
 
               <span className="dock-sep" aria-hidden="true" />
 
@@ -382,19 +602,24 @@ export function App() {
               jumpClock(new Date(new Date(selectedConj.TCA).getTime() + dtSeconds * 1000));
               setIsPlaying(false);
             }}
-            onClose={() => setSelectedConj(null)}
+            onClose={closeInspector}
           />
         ) : selectedSat ? (
-          <aside className="dock-right" aria-label="Selected satellite details">
+          <aside
+            ref={satInspectorRef}
+            tabIndex={-1}
+            className="dock-right"
+            aria-label="Selected satellite details"
+          >
             <div className="insp-section insp-head">
               <div className="insp-head-top">
                 <span className="regime-badge mono">{selectedSat.REGIME}</span>
                 <button
                   type="button"
                   className="icon-btn"
-                  onClick={() => setSelectedSat(null)}
+                  onClick={closeInspector}
                   aria-label="Close inspector"
-                  title="Close inspector"
+                  title="Close inspector (Esc)"
                 >
                   <IconClose />
                 </button>
@@ -408,7 +633,7 @@ export function App() {
             <div className="insp-section">
               <div className="kpi-two-col">
                 <div>
-                  <div className="field-label">Altitude</div>
+                  <div className="field-label">Geodetic altitude</div>
                   <div className="kpi-num mono">
                     {telemetry
                       ? `${telemetry.altitudeKm.toFixed(1)} km`
@@ -416,12 +641,20 @@ export function App() {
                   </div>
                 </div>
                 <div>
-                  <div className="field-label">Orbital speed</div>
+                  <div className="field-label">Inertial speed (TEME)</div>
                   <div className="kpi-num mono">
                     {telemetry ? `${telemetry.speedKms.toFixed(2)} km/s` : "—"}
                   </div>
                 </div>
               </div>
+              {telemetry ? (
+                <div className="tca-strip">
+                  <span className="field-label">Sub-satellite position (WGS-84)</span>
+                  <span className="mono tca-time">
+                    {formatLatLon(telemetry.latitudeDeg, telemetry.longitudeDeg)}
+                  </span>
+                </div>
+              ) : null}
             </div>
 
             <div className="insp-section">

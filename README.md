@@ -163,18 +163,23 @@ The static `web/` app (Vite + React + TypeScript + Three.js + `satellite.js`) re
 
 ## Roadmap
 
-Work is tracked across Milestones `M0`–`M8` ([Issues](https://github.com/ackerman23/OrbitGuard/issues)):
+Work is tracked across Milestones `M0`–`M10` ([Issues](https://github.com/ackerman23/OrbitGuard/issues)):
 
 - **v1.0 Core Python Engine (`M0`–`M5`, shipped):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES validation → [`v1.0.0` release](https://github.com/ackerman23/OrbitGuard/releases/tag/v1.0.0).
-- **v1.1 Live 3D Orbital Globe UI (`M6`, shipped):** Static `web/` frontend (Three.js + `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` math panel, catalog search) deployed to GitHub Pages with a 6-hourly GitHub Actions refresh.
+- **v1.1 Live 3D Orbital Observatory (`M6`, `#49`–`#50`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages with a 6-hourly GitHub Actions refresh.
 - **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`):** GP freshness grading, maneuver-jump detection, and a plug-in `EphemerisPropagator` for public CCSDS OEM/OCM Special Perturbations ephemerides (SpaceX, ISS, NOAA TraCSS).
 - **v2.0 Collision Probability (`M8`, `#44`–`#45`):** Pure-Python 2D collision probability ($P_c$ + Alfano $P_{c,\max}$) validated against NASA CARA test cases.
+- **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`):** NASA Black Marble night city lights, ground tracks & coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, and 10k+ tiered catalog scaling.
+- **PyPI Distribution (`M10`, `#57`):** Automated OIDC Trusted Publishing for `pip install orbitguard`.
+
+See [docs/roadmap.md](docs/roadmap.md) for the full roadmap, future 3D observatory features, 10k+ scalability plans, and PyPI distribution notes.
 
 ---
 
 ## Documentation
 
 - [Validation & Benchmark Report](docs/validation_report.md) — Measured Tier-1, Tier-2, Tier-3, and laptop benchmark numbers
+- [Roadmap & Future Plans](docs/roadmap.md) — Open `v1.5`/`v2.0` milestones, future 3D observatory upgrades, 10k+ scale plans, and PyPI packaging
 - [Project Specification](description.md) — Scope, prior art, requirements, output schema, and Definition of Done
 - [System & Architecture Diagrams](orbitguard_diagrams.md) — Data pipeline, module DAG, 3-stage screening flow, and validation tiers
 - [Documentation Index](docs/README.md) — Math notes, stack choices, references, and the milestone plan (`docs/plan/`)

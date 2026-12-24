@@ -3,12 +3,14 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import * as satellite from "satellite.js";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
+import type { ParsedCdm } from "../lib/cdmParser";
 import { initSatrec } from "../lib/orbitMath";
 
 interface RicEncounterViewProps {
   candidate: ConjunctionCandidate;
   objectsById: Map<string, CatalogObject>;
   simTimeRef: React.MutableRefObject<Date>;
+  cdmOverride?: ParsedCdm | null;
   onBackToGlobe: () => void;
 }
 
@@ -147,18 +149,26 @@ export function RicEncounterView({
   candidate,
   objectsById,
   simTimeRef,
+  cdmOverride = null,
   onBackToGlobe,
 }: RicEncounterViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Initialize default 1-sigma values from empirical SGP4 drift band if present
+  // Initialize default 1-sigma values from CDM 6x6 covariance or empirical SGP4 drift band
   const defaultSigmas = useMemo(() => {
+    if (cdmOverride) {
+      return {
+        r: Number(Math.max(0.01, cdmOverride.combinedSigmaRtnM[0] / 1000).toFixed(3)),
+        i: Number(Math.max(0.01, cdmOverride.combinedSigmaRtnM[1] / 1000).toFixed(3)),
+        c: Number(Math.max(0.01, cdmOverride.combinedSigmaRtnM[2] / 1000).toFixed(3)),
+      };
+    }
     const driftHi = candidate.COMBINED_INTRACK_DRIFT_KM?.[1] ?? 3.6;
     const sI = Math.min(4.0, Math.max(0.25, Number((driftHi / 3).toFixed(2))));
     const sR = Number(Math.max(0.08, sI * 0.16).toFixed(2));
     const sC = Number(Math.max(0.12, sI * 0.28).toFixed(2));
     return { r: sR, i: sI, c: sC };
-  }, [candidate]);
+  }, [candidate, cdmOverride]);
 
   const [sigmaR, setSigmaR] = useState(defaultSigmas.r);
   const [sigmaI, setSigmaI] = useState(defaultSigmas.i);
@@ -185,9 +195,15 @@ export function RicEncounterView({
     const tcaMs = new Date(candidate.TCA).getTime();
     const missRic = candidate.RELATIVE_POSITION_RIC_KM;
 
-    // Estimate relative velocity in RIC at TCA via central finite difference (±0.5 s)
+    // Estimate relative velocity in RIC at TCA via CDM or central finite difference (±0.5 s)
     let vRelRic: [number, number, number] = [0, candidate.RELATIVE_SPEED_KMS, 0];
-    if (satA && satB) {
+    if (cdmOverride) {
+      vRelRic = [
+        cdmOverride.relVelRtnMs[0] / 1000,
+        cdmOverride.relVelRtnMs[1] / 1000,
+        cdmOverride.relVelRtnMs[2] / 1000,
+      ];
+    } else if (satA && satB) {
       const pMinus = computeRicAtDate(satA, satB, new Date(tcaMs - 500));
       const pPlus = computeRicAtDate(satA, satB, new Date(tcaMs + 500));
       if (pMinus && pPlus) {

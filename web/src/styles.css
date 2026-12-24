@@ -2001,7 +2001,6 @@ button:focus-visible,
   height: 6px;
   border-radius: 999px;
   background: #34d399;
-  box-shadow: 0 0 6px rgba(52, 211, 153, 0.7);
 }
 
 .tools-menu {
@@ -2084,7 +2083,7 @@ button:focus-visible,
 }
 
 .sky-card {
-  padding: 11px;
+  padding: 12px;
   border-radius: 10px;
   background: var(--bg-surface-2);
   border: 1px solid var(--border-subtle);
@@ -2170,12 +2169,12 @@ button:focus-visible,
 .hist-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #38bdf8, #818cf8);
+  background: #38bdf8;
   transition: width 220ms ease;
 }
 
 .hist-row.active .hist-bar-fill {
-  background: linear-gradient(90deg, #34d399, #38bdf8);
+  background: #34d399;
 }
 
 .hist-hint {
@@ -2222,4 +2221,87 @@ button:focus-visible,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* CCSDS CDM Inspector */
+.cdm-dropzone {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-control);
+  background: var(--bg-surface-2);
+}
+
+.cdm-dropzone.dragging {
+  border-color: var(--accent-sky);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.cdm-drop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cdm-results {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.cdm-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.cdm-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+
+.cdm-sliders,
+.cdm-charts-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.cdm-chart-card {
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cdm-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.cdm-axis-txt {
+  fill: var(--ink-muted);
+  font-size: 9px;
+  font-family: var(--font-mono);
+}
+
+@media (max-width: 720px) {
+  .cdm-summary-grid,
+  .cdm-sliders,
+  .cdm-charts-grid {
+    grid-template-columns: 1fr;
+  }
 }

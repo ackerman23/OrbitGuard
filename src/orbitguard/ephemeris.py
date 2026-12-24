@@ -1,0 +1,531 @@
+"""CCSDS OEM (502.0-B-3) and OCM (502.0-B-3) KVN ephemeris parsers with unit normalization."""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from orbitguard.models import CovarianceMatrix, EphemerisSegment, EphemerisState
+
+logger = logging.getLogger(__name__)
+
+
+class EphemerisParseError(ValueError):
+    """Raised when a CCSDS OEM or OCM file cannot be parsed or fails validation."""
+
+
+def _parse_ccsds_timestamp(raw: str) -> datetime:
+    """Parse a CCSDS ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SS[.fff][Z])."""
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        msg = f"Invalid CCSDS timestamp {raw!r}: {exc}"
+        raise EphemerisParseError(msg) from exc
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _parse_epoch_or_offset(raw: str, epoch_tzero: datetime | None) -> datetime:
+    """Parse either an absolute CCSDS ISO timestamp or a relative offset in seconds."""
+    cleaned = raw.strip()
+    if "T" in cleaned or "-" in cleaned[1:]:
+        return _parse_ccsds_timestamp(cleaned)
+    if epoch_tzero is None:
+        msg = f"Relative epoch offset {raw!r} requires EPOCH_TZERO in OCM metadata"
+        raise EphemerisParseError(msg)
+    try:
+        offset_s = float(cleaned)
+    except ValueError as exc:
+        msg = f"Invalid relative epoch offset {raw!r}: {exc}"
+        raise EphemerisParseError(msg) from exc
+    return epoch_tzero + timedelta(seconds=offset_s)
+
+
+def _parse_kv(line: str) -> tuple[str, str] | None:
+    """Parse a CCSDS KVN 'KEY = VALUE [unit]' line, returning (KEY, VALUE) or None."""
+    if "=" not in line:
+        return None
+    key, value = line.split("=", 1)
+    return key.strip().upper(), value.strip()
+
+
+def _strip_unit_token(value: str) -> tuple[str, str | None]:
+    """Split optional trailing '[unit]' from a KVN value string."""
+    cleaned = value.strip()
+    if cleaned.endswith("]") and "[" in cleaned:
+        idx = cleaned.rfind("[")
+        unit = cleaned[idx + 1 : -1].strip()
+        return cleaned[:idx].strip(), unit
+    return cleaned, None
+
+
+def _parse_unit_list(raw: str) -> list[str]:
+    """Parse CCSDS OCM unit bracket list like '[km, km, km, km/s, km/s, km/s]'."""
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    return [part.strip().lower() for part in cleaned.split(",") if part.strip()]
+
+
+def _position_velocity_scales(units: list[str] | None) -> tuple[float, float]:
+    """Return (pos_scale_to_km, vel_scale_to_kms) from OCM TRAJ_UNITS."""
+    if not units:
+        return 1.0, 1.0
+    if len(units) < 6:
+        msg = f"TRAJ_UNITS must specify at least 6 entries (pos, vel), got {units}"
+        raise EphemerisParseError(msg)
+    pos_units = set(units[:3])
+    vel_units = set(units[3:6])
+
+    if pos_units == {"km"}:
+        pos_scale = 1.0
+    elif pos_units == {"m"}:
+        pos_scale = 1e-3
+    else:
+        msg = f"Unsupported TRAJ_UNITS position units: {units[:3]}"
+        raise EphemerisParseError(msg)
+
+    if vel_units == {"km/s"}:
+        vel_scale = 1.0
+    elif vel_units == {"m/s"}:
+        vel_scale = 1e-3
+    else:
+        msg = f"Unsupported TRAJ_UNITS velocity units: {units[3:6]}"
+        raise EphemerisParseError(msg)
+
+    return pos_scale, vel_scale
+
+
+def _lower_tri_to_6x6(
+    values: list[float],
+    *,
+    pos_scale: float = 1.0,
+    vel_scale: float = 1.0,
+) -> tuple[
+    tuple[float, float, float, float, float, float],
+    tuple[float, float, float, float, float, float],
+    tuple[float, float, float, float, float, float],
+    tuple[float, float, float, float, float, float],
+    tuple[float, float, float, float, float, float],
+    tuple[float, float, float, float, float, float],
+]:
+    """Convert 21 lower-triangular covariance entries into a symmetric 6x6 tuple matrix."""
+    if len(values) != 21:
+        msg = f"Expected 21 lower-triangular covariance entries, got {len(values)}"
+        raise EphemerisParseError(msg)
+    scales = (pos_scale, pos_scale, pos_scale, vel_scale, vel_scale, vel_scale)
+    mat: list[list[float]] = [[0.0] * 6 for _ in range(6)]
+    idx = 0
+    for row in range(6):
+        for col in range(row + 1):
+            val = values[idx] * scales[row] * scales[col]
+            mat[row][col] = val
+            mat[col][row] = val
+            idx += 1
+    return (
+        (mat[0][0], mat[0][1], mat[0][2], mat[0][3], mat[0][4], mat[0][5]),
+        (mat[1][0], mat[1][1], mat[1][2], mat[1][3], mat[1][4], mat[1][5]),
+        (mat[2][0], mat[2][1], mat[2][2], mat[2][3], mat[2][4], mat[2][5]),
+        (mat[3][0], mat[3][1], mat[3][2], mat[3][3], mat[3][4], mat[3][5]),
+        (mat[4][0], mat[4][1], mat[4][2], mat[4][3], mat[4][4], mat[4][5]),
+        (mat[5][0], mat[5][1], mat[5][2], mat[5][3], mat[5][4], mat[5][5]),
+    )
+
+
+def _build_segment(
+    *,
+    fmt: str,
+    meta: dict[str, str],
+    states: list[EphemerisState],
+    covariances: list[CovarianceMatrix],
+) -> EphemerisSegment:
+    """Validate and construct an EphemerisSegment from parsed metadata and state rows."""
+    if len(states) < 2:
+        msg = f"CCSDS {fmt} segment requires at least 2 state vectors, got {len(states)}"
+        raise EphemerisParseError(msg)
+
+    start_raw = meta.get("START_TIME")
+    stop_raw = meta.get("STOP_TIME")
+    start_time = _parse_ccsds_timestamp(start_raw) if start_raw else states[0].EPOCH
+    stop_time = _parse_ccsds_timestamp(stop_raw) if stop_raw else states[-1].EPOCH
+
+    use_start_raw = meta.get("USEABLE_START_TIME")
+    use_stop_raw = meta.get("USEABLE_STOP_TIME")
+    use_start = _parse_ccsds_timestamp(use_start_raw) if use_start_raw else None
+    use_stop = _parse_ccsds_timestamp(use_stop_raw) if use_stop_raw else None
+
+    degree_raw = meta.get("INTERPOLATION_DEGREE")
+    if degree_raw is not None:
+        try:
+            degree = int(degree_raw)
+        except ValueError as exc:
+            msg = f"Invalid INTERPOLATION_DEGREE {degree_raw!r}"
+            raise EphemerisParseError(msg) from exc
+    else:
+        degree = 7
+
+    try:
+        return EphemerisSegment(
+            FORMAT="OEM" if fmt == "OEM" else "OCM",
+            OBJECT_NAME=meta.get("OBJECT_NAME", "UNKNOWN"),
+            OBJECT_ID=meta.get("OBJECT_ID", ""),
+            CENTER_NAME=meta.get("CENTER_NAME", "EARTH").upper(),
+            REF_FRAME=meta.get("REF_FRAME", "TEME"),
+            TIME_SYSTEM=meta.get("TIME_SYSTEM", "UTC"),
+            START_TIME=start_time,
+            STOP_TIME=stop_time,
+            USEABLE_START_TIME=use_start,
+            USEABLE_STOP_TIME=use_stop,
+            INTERPOLATION=meta.get("INTERPOLATION", "HERMITE"),
+            INTERPOLATION_DEGREE=degree,
+            STATES=states,
+            COVARIANCES=covariances,
+        )
+    except ValidationError as exc:
+        msg = f"Invalid CCSDS {fmt} segment: {exc}"
+        raise EphemerisParseError(msg) from exc
+
+
+def parse_oem_text(text: str) -> list[EphemerisSegment]:
+    """Parse a CCSDS OEM KVN text payload into validated EphemerisSegment objects."""
+    lines = text.splitlines()
+    segments: list[EphemerisSegment] = []
+
+    mode = "HEADER"
+    meta: dict[str, str] = {}
+    states: list[EphemerisState] = []
+    covariances: list[CovarianceMatrix] = []
+
+    cov_epoch: datetime | None = None
+    cov_frame: str | None = None
+    cov_values: list[float] = []
+
+    def _flush_cov() -> None:
+        nonlocal cov_epoch, cov_frame, cov_values
+        if cov_epoch is not None or cov_values:
+            if cov_epoch is None:
+                msg = "OEM COVARIANCE block missing EPOCH"
+                raise EphemerisParseError(msg)
+            covariances.append(
+                CovarianceMatrix(
+                    EPOCH=cov_epoch,
+                    COV_REF_FRAME=cov_frame,
+                    MATRIX_6X6=_lower_tri_to_6x6(cov_values),
+                )
+            )
+            cov_epoch = None
+            cov_frame = None
+            cov_values = []
+
+    def _flush_segment() -> None:
+        nonlocal meta, states, covariances
+        _flush_cov()
+        if meta or states:
+            segments.append(
+                _build_segment(
+                    fmt="OEM",
+                    meta=meta,
+                    states=states,
+                    covariances=covariances,
+                )
+            )
+            meta = {}
+            states = []
+            covariances = []
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line or line.upper().startswith("COMMENT"):
+            continue
+        upper = line.upper()
+
+        if upper == "META_START":
+            if states or meta:
+                _flush_segment()
+            mode = "META"
+            continue
+        if upper == "META_STOP":
+            if mode != "META":
+                msg = f"Unexpected META_STOP at line {line_no}"
+                raise EphemerisParseError(msg)
+            mode = "DATA"
+            continue
+        if upper == "COVARIANCE_START":
+            mode = "COVARIANCE"
+            continue
+        if upper == "COVARIANCE_STOP":
+            _flush_cov()
+            mode = "DATA"
+            continue
+
+        if mode == "HEADER":
+            continue
+
+        if mode == "META":
+            kv = _parse_kv(line)
+            if kv is None:
+                msg = f"Malformed OEM metadata line {line_no}: {raw_line!r}"
+                raise EphemerisParseError(msg)
+            key, val = kv
+            val_clean, _ = _strip_unit_token(val)
+            meta[key] = val_clean
+            continue
+
+        if mode == "COVARIANCE":
+            kv = _parse_kv(line)
+            if kv is not None:
+                key, val = kv
+                if key == "EPOCH":
+                    if cov_values:
+                        _flush_cov()
+                    cov_epoch = _parse_ccsds_timestamp(val)
+                elif key == "COV_REF_FRAME":
+                    cov_frame = val.strip().upper()
+                continue
+            try:
+                nums = [float(tok) for tok in line.split()]
+            except ValueError as exc:
+                msg = f"Invalid OEM covariance row at line {line_no}: {raw_line!r}"
+                raise EphemerisParseError(msg) from exc
+            cov_values.extend(nums)
+            continue
+
+        if mode == "DATA":
+            tokens = line.split()
+            if len(tokens) < 7:
+                msg = (
+                    f"Expected at least 7 columns in OEM state row at line {line_no}: {raw_line!r}"
+                )
+                raise EphemerisParseError(msg)
+            epoch = _parse_ccsds_timestamp(tokens[0])
+            try:
+                vals = [float(tok) for tok in tokens[1:7]]
+            except ValueError as exc:
+                msg = f"Invalid numeric values in OEM state row at line {line_no}: {raw_line!r}"
+                raise EphemerisParseError(msg) from exc
+            states.append(
+                EphemerisState(
+                    EPOCH=epoch,
+                    POSITION_KM=(vals[0], vals[1], vals[2]),
+                    VELOCITY_KMS=(vals[3], vals[4], vals[5]),
+                )
+            )
+
+    _flush_segment()
+    if not segments:
+        msg = "No ephemeris segments found in CCSDS OEM payload"
+        raise EphemerisParseError(msg)
+    return segments
+
+
+def parse_ocm_text(text: str) -> list[EphemerisSegment]:
+    """Parse a CCSDS OCM KVN text payload (TRAJ and optional COV blocks) into EphemerisSegments."""
+    lines = text.splitlines()
+
+    mode = "HEADER"
+    global_meta: dict[str, str] = {}
+    epoch_tzero: datetime | None = None
+
+    traj_meta: dict[str, str] = {}
+    traj_states: list[EphemerisState] = []
+    traj_pos_scale = 1.0
+    traj_vel_scale = 1.0
+
+    cov_meta: dict[str, str] = {}
+    cov_list: list[CovarianceMatrix] = []
+    cov_pos_scale = 1.0
+    cov_vel_scale = 1.0
+
+    raw_segments: list[tuple[dict[str, str], list[EphemerisState]]] = []
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line or line.upper().startswith("COMMENT"):
+            continue
+        upper = line.upper()
+
+        if upper == "META_START":
+            mode = "META"
+            continue
+        if upper == "META_STOP":
+            if "EPOCH_TZERO" in global_meta:
+                epoch_tzero = _parse_ccsds_timestamp(global_meta["EPOCH_TZERO"])
+            mode = "BODY"
+            continue
+        if upper == "TRAJ_START":
+            mode = "TRAJ"
+            traj_meta = {}
+            traj_states = []
+            traj_pos_scale = 1.0
+            traj_vel_scale = 1.0
+            continue
+        if upper == "TRAJ_STOP":
+            merged_meta = {
+                "OBJECT_NAME": global_meta.get("OBJECT_NAME", "UNKNOWN"),
+                "OBJECT_ID": global_meta.get(
+                    "INTERNATIONAL_DESIGNATOR",
+                    global_meta.get("OBJECT_DESIGNATOR", ""),
+                ),
+                "TIME_SYSTEM": global_meta.get("TIME_SYSTEM", "UTC"),
+                "CENTER_NAME": traj_meta.get("CENTER_NAME", "EARTH"),
+                "REF_FRAME": traj_meta.get("TRAJ_REF_FRAME", "TEME"),
+                "INTERPOLATION": traj_meta.get("INTERPOLATION", "HERMITE"),
+            }
+            if "INTERPOLATION_DEGREE" in traj_meta:
+                merged_meta["INTERPOLATION_DEGREE"] = traj_meta["INTERPOLATION_DEGREE"]
+            if "USEABLE_START_TIME" in traj_meta:
+                merged_meta["USEABLE_START_TIME"] = _parse_epoch_or_offset(
+                    traj_meta["USEABLE_START_TIME"], epoch_tzero
+                ).isoformat()
+            if "USEABLE_STOP_TIME" in traj_meta:
+                merged_meta["USEABLE_STOP_TIME"] = _parse_epoch_or_offset(
+                    traj_meta["USEABLE_STOP_TIME"], epoch_tzero
+                ).isoformat()
+            raw_segments.append((merged_meta, traj_states))
+            mode = "BODY"
+            continue
+        if upper == "COV_START":
+            mode = "COV"
+            cov_meta = {}
+            cov_pos_scale = 1.0
+            cov_vel_scale = 1.0
+            continue
+        if upper == "COV_STOP":
+            mode = "BODY"
+            continue
+
+        if mode == "META":
+            kv = _parse_kv(line)
+            if kv is not None:
+                key, val = kv
+                val_clean, _ = _strip_unit_token(val)
+                global_meta[key] = val_clean
+            continue
+
+        if mode == "TRAJ":
+            kv = _parse_kv(line)
+            if kv is not None:
+                key, val = kv
+                if key == "TRAJ_UNITS":
+                    traj_pos_scale, traj_vel_scale = _position_velocity_scales(
+                        _parse_unit_list(val)
+                    )
+                else:
+                    val_clean, _ = _strip_unit_token(val)
+                    traj_meta[key] = val_clean
+                continue
+
+            traj_type = traj_meta.get("TRAJ_TYPE", "CARTPV").upper()
+            if traj_type not in {"CARTPV", "CARTPVA"}:
+                msg = f"Unsupported OCM TRAJ_TYPE {traj_type!r}; expected CARTPV or CARTPVA"
+                raise EphemerisParseError(msg)
+
+            tokens = line.split()
+            if len(tokens) < 7:
+                msg = f"Expected at least 7 columns in OCM TRAJ row at line {line_no}: {raw_line!r}"
+                raise EphemerisParseError(msg)
+            epoch = _parse_epoch_or_offset(tokens[0], epoch_tzero)
+            try:
+                vals = [float(tok) for tok in tokens[1:7]]
+            except ValueError as exc:
+                msg = f"Invalid numeric values in OCM TRAJ row at line {line_no}: {raw_line!r}"
+                raise EphemerisParseError(msg) from exc
+            traj_states.append(
+                EphemerisState(
+                    EPOCH=epoch,
+                    POSITION_KM=(
+                        vals[0] * traj_pos_scale,
+                        vals[1] * traj_pos_scale,
+                        vals[2] * traj_pos_scale,
+                    ),
+                    VELOCITY_KMS=(
+                        vals[3] * traj_vel_scale,
+                        vals[4] * traj_vel_scale,
+                        vals[5] * traj_vel_scale,
+                    ),
+                )
+            )
+            continue
+
+        if mode == "COV":
+            kv = _parse_kv(line)
+            if kv is not None:
+                key, val = kv
+                if key == "COV_UNITS":
+                    cov_pos_scale, cov_vel_scale = _position_velocity_scales(_parse_unit_list(val))
+                else:
+                    val_clean, _ = _strip_unit_token(val)
+                    cov_meta[key] = val_clean
+                continue
+
+            tokens = line.split()
+            if len(tokens) < 22:
+                msg = (
+                    f"Expected epoch + 21 lower-triangular values in OCM COV row at line {line_no}"
+                )
+                raise EphemerisParseError(msg)
+            epoch = _parse_epoch_or_offset(tokens[0], epoch_tzero)
+            try:
+                cov_vals = [float(tok) for tok in tokens[1:22]]
+            except ValueError as exc:
+                msg = f"Invalid numeric values in OCM COV row at line {line_no}: {raw_line!r}"
+                raise EphemerisParseError(msg) from exc
+            cov_list.append(
+                CovarianceMatrix(
+                    EPOCH=epoch,
+                    COV_REF_FRAME=cov_meta.get("COV_REF_FRAME"),
+                    MATRIX_6X6=_lower_tri_to_6x6(
+                        cov_vals,
+                        pos_scale=cov_pos_scale,
+                        vel_scale=cov_vel_scale,
+                    ),
+                )
+            )
+
+    if not raw_segments:
+        msg = "No TRAJ blocks found in CCSDS OCM payload"
+        raise EphemerisParseError(msg)
+
+    segments: list[EphemerisSegment] = []
+    for idx, (seg_meta, seg_states) in enumerate(raw_segments):
+        attached_covs = cov_list if idx == 0 else []
+        segments.append(
+            _build_segment(
+                fmt="OCM",
+                meta=seg_meta,
+                states=seg_states,
+                covariances=attached_covs,
+            )
+        )
+    return segments
+
+
+def parse_ephemeris_text(text: str) -> list[EphemerisSegment]:
+    """Auto-detect CCSDS OEM vs OCM KVN format and parse into EphemerisSegment objects."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip().upper()
+        if not line or line.startswith("COMMENT"):
+            continue
+        if line.startswith("CCSDS_OEM_VERS"):
+            return parse_oem_text(text)
+        if line.startswith("CCSDS_OCM_VERS"):
+            return parse_ocm_text(text)
+        break
+    msg = "Unrecognized ephemeris header; expected CCSDS_OEM_VERS or CCSDS_OCM_VERS"
+    raise EphemerisParseError(msg)
+
+
+def load_ephemeris_file(path: Path | str) -> list[EphemerisSegment]:
+    """Read and parse a local CCSDS OEM or OCM KVN file."""
+    target = Path(path)
+    if not target.is_file():
+        msg = f"Ephemeris file does not exist: {target}"
+        raise EphemerisParseError(msg)
+    return parse_ephemeris_text(target.read_text(encoding="utf-8-sig"))

@@ -334,3 +334,192 @@ class SnapshotManifest(BaseModel):
     @classmethod
     def _ensure_fetched_utc(cls, value: datetime) -> datetime:
         return _normalize_utc(value)
+
+
+SUPPORTED_EPHEMERIS_FRAMES: frozenset[str] = frozenset({"TEME", "EME2000", "GCRF", "ICRF"})
+_FRAME_ALIASES: dict[str, str] = {
+    "J2000": "EME2000",
+    "EME2000": "EME2000",
+    "GCRF": "GCRF",
+    "ICRF": "ICRF",
+    "TEME": "TEME",
+}
+
+
+def normalize_ephemeris_frame(raw: str) -> str:
+    """Normalize a CCSDS reference frame name (e.g. J2000 -> EME2000) and validate support."""
+    cleaned = raw.strip().upper()
+    canonical = _FRAME_ALIASES.get(cleaned)
+    if canonical is None:
+        supported = ", ".join(sorted(SUPPORTED_EPHEMERIS_FRAMES))
+        msg = f"Unsupported ephemeris reference frame {raw!r}; supported: {supported}"
+        raise ValueError(msg)
+    return canonical
+
+
+class EphemerisState(BaseModel):
+    """Single Cartesian state vector (km, km/s) at a UTC epoch from a CCSDS OEM/OCM table."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    EPOCH: datetime
+    POSITION_KM: tuple[float, float, float]
+    VELOCITY_KMS: tuple[float, float, float]
+
+    @field_validator("EPOCH", mode="after")
+    @classmethod
+    def _ensure_epoch_utc(cls, value: datetime) -> datetime:
+        return _normalize_utc(value)
+
+
+class CovarianceMatrix(BaseModel):
+    """6x6 symmetric Cartesian state covariance matrix (km^2, km^2/s, km^2/s^2) at an epoch."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    EPOCH: datetime
+    COV_REF_FRAME: str | None = None
+    MATRIX_6X6: tuple[
+        tuple[float, float, float, float, float, float],
+        tuple[float, float, float, float, float, float],
+        tuple[float, float, float, float, float, float],
+        tuple[float, float, float, float, float, float],
+        tuple[float, float, float, float, float, float],
+        tuple[float, float, float, float, float, float],
+    ]
+
+    @field_validator("EPOCH", mode="after")
+    @classmethod
+    def _ensure_epoch_utc(cls, value: datetime) -> datetime:
+        return _normalize_utc(value)
+
+    @model_validator(mode="after")
+    def _check_symmetry(self) -> CovarianceMatrix:
+        for i in range(6):
+            for j in range(i + 1, 6):
+                if not math.isclose(
+                    self.MATRIX_6X6[i][j], self.MATRIX_6X6[j][i], rel_tol=1e-9, abs_tol=1e-12
+                ):
+                    msg = (
+                        f"Covariance matrix is not symmetric at ({i},{j}): "
+                        f"{self.MATRIX_6X6[i][j]} vs {self.MATRIX_6X6[j][i]}"
+                    )
+                    raise ValueError(msg)
+        return self
+
+
+class EphemerisSegment(BaseModel):
+    """Validated CCSDS OEM or OCM ephemeris segment with optional covariance blocks."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    FORMAT: Literal["OEM", "OCM"]
+    OBJECT_NAME: str = Field(min_length=1)
+    OBJECT_ID: str = ""
+    CENTER_NAME: str = "EARTH"
+    REF_FRAME: str = "TEME"
+    TIME_SYSTEM: str = "UTC"
+    START_TIME: datetime
+    STOP_TIME: datetime
+    USEABLE_START_TIME: datetime | None = None
+    USEABLE_STOP_TIME: datetime | None = None
+    INTERPOLATION: str = "HERMITE"
+    INTERPOLATION_DEGREE: int = Field(default=7, ge=1, le=15)
+    STATES: list[EphemerisState] = Field(min_length=2)
+    COVARIANCES: list[CovarianceMatrix] = Field(default_factory=list)
+
+    @field_validator("REF_FRAME", mode="before")
+    @classmethod
+    def _validate_frame(cls, value: object) -> str:
+        if not isinstance(value, str):
+            msg = "REF_FRAME must be a string"
+            raise ValueError(msg)
+        return normalize_ephemeris_frame(value)
+
+    @field_validator("TIME_SYSTEM", mode="before")
+    @classmethod
+    def _validate_time_system(cls, value: object) -> str:
+        if not isinstance(value, str):
+            msg = "TIME_SYSTEM must be a string"
+            raise ValueError(msg)
+        cleaned = value.strip().upper()
+        if cleaned != "UTC":
+            msg = f"Unsupported TIME_SYSTEM {value!r}; only 'UTC' is currently supported"
+            raise ValueError(msg)
+        return cleaned
+
+    @field_validator("INTERPOLATION", mode="before")
+    @classmethod
+    def _normalize_interpolation(cls, value: object) -> str:
+        if not isinstance(value, str):
+            msg = "INTERPOLATION must be a string"
+            raise ValueError(msg)
+        cleaned = value.strip().upper()
+        if cleaned not in {"HERMITE", "LAGRANGE"}:
+            msg = f"Unsupported INTERPOLATION {value!r}; expected 'HERMITE' or 'LAGRANGE'"
+            raise ValueError(msg)
+        return cleaned
+
+    @field_validator(
+        "START_TIME", "STOP_TIME", "USEABLE_START_TIME", "USEABLE_STOP_TIME", mode="after"
+    )
+    @classmethod
+    def _ensure_times_utc(cls, value: datetime | None) -> datetime | None:
+        return _normalize_utc(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def _validate_state_order_and_bounds(self) -> EphemerisSegment:
+        for idx in range(1, len(self.STATES)):
+            if self.STATES[idx].EPOCH <= self.STATES[idx - 1].EPOCH:
+                msg = (
+                    f"Ephemeris states must have strictly increasing epochs "
+                    f"(violation at index {idx}: {self.STATES[idx].EPOCH.isoformat()} <= "
+                    f"{self.STATES[idx - 1].EPOCH.isoformat()})"
+                )
+                raise ValueError(msg)
+        if self.STOP_TIME <= self.START_TIME:
+            msg = "STOP_TIME must be strictly after START_TIME"
+            raise ValueError(msg)
+        eff_start = self.effective_start_time
+        eff_stop = self.effective_stop_time
+        if eff_stop <= eff_start:
+            msg = "Effective useable stop time must be strictly after useable start time"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def effective_start_time(self) -> datetime:
+        """Start of the valid interpolation span (clamped to first state epoch)."""
+        bound = self.USEABLE_START_TIME if self.USEABLE_START_TIME is not None else self.START_TIME
+        return max(bound, self.STATES[0].EPOCH)
+
+    @property
+    def effective_stop_time(self) -> datetime:
+        """End of the valid interpolation span (clamped to last state epoch)."""
+        bound = self.USEABLE_STOP_TIME if self.USEABLE_STOP_TIME is not None else self.STOP_TIME
+        return min(bound, self.STATES[-1].EPOCH)
+
+    def to_proxy_omm(self, norad_cat_id: str | int) -> OMMRecord:
+        """Build an equivalent OMMRecord whose Hoots apsis shell matches this ephemeris span."""
+        radii = [
+            math.sqrt(s.POSITION_KM[0] ** 2 + s.POSITION_KM[1] ** 2 + s.POSITION_KM[2] ** 2)
+            for s in self.STATES
+        ]
+        r_min = min(radii)
+        r_max = max(radii)
+        a_km = 0.5 * (r_min + r_max)
+        ecc = min(0.999999, max(0.0, (r_max - r_min) / (r_max + r_min)))
+        n_rad_s = math.sqrt(MU_WGS72_KM3_S2 / (a_km**3))
+        mean_motion = n_rad_s * 86400.0 / (2.0 * math.pi)
+        return OMMRecord(
+            OBJECT_NAME=self.OBJECT_NAME,
+            OBJECT_ID=self.OBJECT_ID,
+            NORAD_CAT_ID=str(norad_cat_id),
+            EPOCH=self.STATES[0].EPOCH,
+            MEAN_MOTION=mean_motion,
+            ECCENTRICITY=ecc,
+            INCLINATION=0.0,
+            RA_OF_ASC_NODE=0.0,
+            ARG_OF_PERICENTER=0.0,
+            MEAN_ANOMALY=0.0,
+        )

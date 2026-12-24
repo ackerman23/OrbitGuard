@@ -185,7 +185,7 @@ A few choices I kept strict throughout:
 
 ## Live 3D Web UI (GitHub Pages)
 
-The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog at 60 FPS and loads `conjunctions.json` directly. Click any pass to fly the camera in, replay `TCA ± 45 s` in slow motion, inspect RIC offsets, or scrub the miss-distance curve.
+The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog at 60 FPS with NASA Black Marble night city lights blended across the live UTC solar terminator and loads `conjunctions.json` directly. Click any satellite to inspect its 1-orbit ECEF ground track and live horizon visibility footprint ($\arccos(R_E / (R_E + h))$), or click any conjunction pass to fly the camera in, replay `TCA ± 45 s` in slow motion, inspect RIC offsets, or scrub the miss-distance curve.
 
 - **Zero backend server & zero visitor hits on CelesTrak:** GitHub Actions refreshes `stations` + `visual` + `last-30-days` every 6 hours and deploys static files to GitHub Pages.
 - **Pure Python PyPI builds:** `web/` is excluded from both the wheel and `sdist` in `pyproject.toml`, so `pip install orbitguard` stays 100% pure Python.

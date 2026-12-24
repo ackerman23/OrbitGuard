@@ -29,6 +29,7 @@ import {
 } from "./components/Sidebar";
 import { TimeDock } from "./components/TimeDock";
 import { SimClockStore } from "./lib/clockStore";
+import { computeHorizonHalfAngleRad, EARTH_RADIUS_KM } from "./lib/orbitMath";
 import type {
   CatalogObject,
   ConjunctionCandidate,
@@ -778,6 +779,17 @@ export function App() {
                   <dt>Inclination</dt>
                   <dd className="mono">{selectedSat.INCLINATION.toFixed(2)}&deg;</dd>
                 </div>
+                {telemetry ? (
+                  <div>
+                    <dt>Horizon radius</dt>
+                    <dd className="mono">
+                      {Math.round(
+                        EARTH_RADIUS_KM * computeHorizonHalfAngleRad(telemetry.altitudeKm),
+                      ).toLocaleString()}{" "}
+                      km
+                    </dd>
+                  </div>
+                ) : null}
                 <div>
                   <dt>Element age</dt>
                   <dd className={selectedSat.STALE_WARNING ? "mono warn-inline" : "mono"}>

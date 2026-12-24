@@ -108,3 +108,43 @@ export function sampleOrbitTrack(
   }
   return new Float32Array(points);
 }
+
+/**
+ * Geometric Earth-central half-angle (radians) of the 0-degree elevation horizon footprint:
+ *   lambda = arccos(R_E / (R_E + h))
+ */
+export function computeHorizonHalfAngleRad(altitudeKm: number): number {
+  const h = Math.max(altitudeKm, 0);
+  const ratio = Math.min(1, EARTH_RADIUS_KM / (EARTH_RADIUS_KM + h));
+  return Math.acos(ratio);
+}
+
+/**
+ * Sample one full orbital period projected onto Earth's surface (r = 1.003) in ECEF coordinates.
+ */
+export function sampleGroundTrack(
+  satrec: satellite.SatRec,
+  meanMotionRevPerDay: number,
+  centerDate: Date,
+  segments = 180,
+  surfaceRadius = 1.003,
+): Float32Array {
+  const periodMs = (86_400 / Math.max(meanMotionRevPerDay, 0.2)) * 1000;
+  const clampedPeriodMs = Math.min(periodMs, 24 * 3600 * 1000);
+  const halfMs = clampedPeriodMs / 2;
+  const points: number[] = [];
+
+  for (let i = 0; i <= segments; i++) {
+    const frac = i / segments;
+    const t = new Date(centerDate.getTime() - halfMs + frac * clampedPeriodMs);
+    const state = propagateScenePosition(satrec, t, undefined, "ecef");
+    if (state) {
+      const len = Math.hypot(state.x, state.y, state.z);
+      if (len > 1e-6) {
+        const s = surfaceRadius / len;
+        points.push(state.x * s, state.y * s, state.z * s);
+      }
+    }
+  }
+  return new Float32Array(points);
+}

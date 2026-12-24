@@ -2305,3 +2305,28 @@ button:focus-visible,
     grid-template-columns: 1fr;
   }
 }
+
+/* Maneuver Delta-v Trade Study */
+.trade-box {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trade-kpis {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.trade-kpis > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

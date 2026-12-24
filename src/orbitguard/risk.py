@@ -348,3 +348,78 @@ def compute_alfano_pc_max(
         hbr_km=hbr_km,
         miss_distance_km=miss_distance_km,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ManeuverTradeResult:
+    """Result of an academic Clohessy-Wiltshire impulsive avoidance trade study."""
+
+    status: str
+    delta_v_ric_ms: tuple[float, float, float]
+    lead_time_s: float
+    primary_shift_ric_km: tuple[float, float, float]
+    new_rel_pos_ric_km: tuple[float, float, float]
+    original_miss_km: float
+    new_miss_km: float
+    pc_after: float | None
+
+
+def compute_cw_maneuver_shift_ric_km(
+    delta_v_ric_ms: tuple[float, float, float],
+    lead_time_s: float,
+    mean_motion_rad_s: float,
+) -> tuple[float, float, float]:
+    """Compute primary-object RIC position shift (km) at TCA from an impulsive burn.
+
+    Uses the linearized Clohessy-Wiltshire (Hill) velocity-to-position state transition
+    matrix Phi_rv(dt) for a near-circular reference orbit (Vallado Ch. 6).
+    """
+    if lead_time_s < 0.0 or not math.isfinite(lead_time_s):
+        msg = f"lead_time_s must be finite and >= 0, got {lead_time_s}"
+        raise ValueError(msg)
+    if mean_motion_rad_s <= 0.0 or not math.isfinite(mean_motion_rad_s):
+        msg = f"mean_motion_rad_s must be finite and > 0, got {mean_motion_rad_s}"
+        raise ValueError(msg)
+
+    dvr, dvi, dvc = (v / 1000.0 for v in delta_v_ric_ms)  # m/s -> km/s
+    theta = mean_motion_rad_s * lead_time_s
+    sin_t = math.sin(theta)
+    cos_t = math.cos(theta)
+    inv_n = 1.0 / mean_motion_rad_s
+
+    dr_r = (sin_t * dvr + 2.0 * (1.0 - cos_t) * dvi) * inv_n
+    dr_i = (2.0 * (cos_t - 1.0) * dvr + (4.0 * sin_t - 3.0 * theta) * dvi) * inv_n
+    dr_c = (sin_t * dvc) * inv_n
+    return (dr_r, dr_i, dr_c)
+
+
+def evaluate_maneuver_trade_study(
+    rel_pos_ric_km: ArrayLike,
+    rel_vel_ric_kms: ArrayLike,
+    delta_v_ric_ms: tuple[float, float, float],
+    lead_time_s: float,
+    mean_motion_rad_s: float,
+    *,
+    combined_cov_ric_km2: ArrayLike | None = None,
+    hbr_km: float = 0.02,
+) -> ManeuverTradeResult:
+    """Evaluate shifted miss distance and optional 2D B-plane Pc for an impulsive burn."""
+    r0 = _as_vec3(rel_pos_ric_km, "rel_pos_ric_km")
+    v0 = _as_vec3(rel_vel_ric_kms, "rel_vel_ric_kms")
+    shift = compute_cw_maneuver_shift_ric_km(delta_v_ric_ms, lead_time_s, mean_motion_rad_s)
+    r_new = r0 - np.array(shift, dtype=np.float64)
+
+    pc_after: float | None = None
+    if combined_cov_ric_km2 is not None:
+        pc_after = compute_pc_2d(r_new, v0, combined_cov_ric_km2, hbr_km).pc
+
+    return ManeuverTradeResult(
+        status="ACADEMIC_TRADE_STUDY_NON_OPERATIONAL",
+        delta_v_ric_ms=delta_v_ric_ms,
+        lead_time_s=lead_time_s,
+        primary_shift_ric_km=shift,
+        new_rel_pos_ric_km=(float(r_new[0]), float(r_new[1]), float(r_new[2])),
+        original_miss_km=float(np.linalg.norm(r0)),
+        new_miss_km=float(np.linalg.norm(r_new)),
+        pc_after=pc_after,
+    )

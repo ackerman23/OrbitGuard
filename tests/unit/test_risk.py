@@ -9,8 +9,10 @@ import pytest
 
 from orbitguard.risk import (
     compute_alfano_pc_max,
+    compute_cw_maneuver_shift_ric_km,
     compute_pc_2d,
     compute_pc_2d_principal,
+    evaluate_maneuver_trade_study,
     project_to_bplane,
 )
 
@@ -151,3 +153,38 @@ def test_risk_input_validation_errors() -> None:
         compute_pc_2d_principal(0.0, 0.0, 1.0, 1.0, 0.0)
     with pytest.raises(ValueError, match="aspect_ratio"):
         compute_alfano_pc_max(1.0, 0.01, aspect_ratio=0.5)
+
+
+def test_cw_maneuver_shift_and_trade_study() -> None:
+    # Exact 1-orbit CW identity: theta = 2*pi -> dr_R = 0, dr_C = 0, dr_I = -(6*pi/n)*dv_I
+    period_s = 5580.0
+    n_rad_s = 2.0 * math.pi / period_s
+    shift = compute_cw_maneuver_shift_ric_km((0.0, 0.5, 0.0), period_s, n_rad_s)
+    expected_i_km = -(6.0 * math.pi / n_rad_s) * 0.0005
+    assert shift[0] == pytest.approx(0.0, abs=1e-12)
+    assert shift[1] == pytest.approx(expected_i_km, rel=1e-12)
+    assert shift[2] == pytest.approx(0.0, abs=1e-12)
+
+    cov = np.diag([0.04, 0.25, 0.09])
+    base = evaluate_maneuver_trade_study(
+        rel_pos_ric_km=(0.05, 0.05, 0.05),
+        rel_vel_ric_kms=(0.0, -10.0, 10.0),
+        delta_v_ric_ms=(0.0, 0.0, 0.0),
+        lead_time_s=period_s,
+        mean_motion_rad_s=n_rad_s,
+        combined_cov_ric_km2=cov,
+        hbr_km=0.02,
+    )
+    burned = evaluate_maneuver_trade_study(
+        rel_pos_ric_km=(0.05, 0.05, 0.05),
+        rel_vel_ric_kms=(0.0, -10.0, 10.0),
+        delta_v_ric_ms=(0.0, 0.2, 0.0),
+        lead_time_s=period_s,
+        mean_motion_rad_s=n_rad_s,
+        combined_cov_ric_km2=cov,
+        hbr_km=0.02,
+    )
+    assert burned.status == "ACADEMIC_TRADE_STUDY_NON_OPERATIONAL"
+    assert burned.new_miss_km > base.original_miss_km
+    assert base.pc_after is not None and burned.pc_after is not None
+    assert burned.pc_after < base.pc_after

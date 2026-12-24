@@ -58,7 +58,7 @@ jobs:
         run: |
           mkdir -p web/public/data/shards
           BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data"
-          for f in catalog.json conjunctions.json meta.json shards/leo.json shards/meo.json shards/geo.json shards/heo.json; do
+          for f in catalog.json conjunctions.json meta.json satcat_meta.json shards/leo.json shards/meo.json shards/geo.json shards/heo.json; do
             curl -fsSL --max-time 15 "$BASE_URL/$f" -o "web/public/data/$f.live" && mv "web/public/data/$f.live" "web/public/data/$f" || rm -f "web/public/data/$f.live"
           done
 
@@ -75,6 +75,7 @@ jobs:
             --background-group "$INPUT_BG_GROUPS" \
             --hours "$INPUT_HOURS" \
             --threshold "$INPUT_THRESHOLD" \
+            --fetch-satcat \
             --keep-existing-on-error
 
       - name: Set up Node.js

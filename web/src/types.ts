@@ -95,6 +95,22 @@ export interface WebBundleMeta {
   catalog_sha256: string;
   config_sha256: string;
   shards?: ShardManifestEntry[];
+  satcat_meta?: {
+    path: string;
+    count: number;
+    bytes: number;
+    sha256: string;
+  };
+}
+
+export interface SatcatRecord {
+  t?: string;
+  st?: string;
+  ow?: string;
+  ld?: string;
+  ls?: string;
+  dd?: string;
+  rcs?: number;
 }
 
 export interface ConjunctionObjectSummary {

@@ -186,3 +186,39 @@ def test_export_web_bundle_cli_dry_run_offline(tmp_path: Path) -> None:
     )
     assert exit_code == 0
     assert has_valid_bundle(out_dir)
+
+
+def test_export_web_bundle_with_satcat_sidecar(tmp_path: Path) -> None:
+    out_dir = tmp_path / "satcat_bundle"
+    satcat_csv = tmp_path / "satcat.csv"
+    satcat_csv.write_text(
+        "OBJECT_NAME,OBJECT_ID,NORAD_CAT_ID,OBJECT_TYPE,OPS_STATUS_CODE,OWNER,"
+        "LAUNCH_DATE,LAUNCH_SITE,DECAY_DATE,PERIOD,INCLINATION,APOGEE,PERIGEE,RCS\n"
+        "LEO550-CROSS-A,2026-001A,90101,PAY,+,MA,2024-05-12,FRGUI,,95.6,97.6,550,550,2.45\n"
+        "UNRELATED-SAT,1999-001A,999999,PAY,+,US,1999-01-01,AFETR,,96.0,51.6,400,400,1.0\n",
+        encoding="utf-8",
+    )
+
+    result = export_web_bundle(
+        out_dir=out_dir,
+        snapshot=FIXTURE_30SAT,
+        t_start=START_UTC,
+        hours=6.0,
+        satcat_csv=satcat_csv,
+    )
+    assert result.object_count == 30
+    satcat_path = out_dir / "satcat_meta.json"
+    assert satcat_path.is_file()
+
+    satcat = json.loads(satcat_path.read_text(encoding="utf-8"))
+    assert satcat["schema_version"] == "orbitguard-satcat-meta-v1"
+    assert satcat["count"] == 1
+    assert "90101" in satcat["records"]
+    assert "999999" not in satcat["records"]
+    assert satcat["records"]["90101"]["ow"] == "MA"
+    assert satcat["records"]["90101"]["ld"] == "2024-05-12"
+    assert satcat["records"]["90101"]["rcs"] == 2.45
+
+    meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["satcat_meta"]["path"] == "satcat_meta.json"
+    assert meta["satcat_meta"]["count"] == 1

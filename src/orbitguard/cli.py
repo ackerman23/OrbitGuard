@@ -231,6 +231,41 @@ def _ephemeris_proxy_records(segments: list[EphemerisSegment]) -> list[OMMRecord
     return proxies
 
 
+def _parse_watchlist_ids(primary_ids: str | None, watchlist: Path | None) -> set[str] | None:
+    """Parse NORAD IDs from --primary-ids and/or a txt/yaml --watchlist file."""
+    if primary_ids is None and watchlist is None:
+        return None
+    ids: set[str] = set()
+    if primary_ids:
+        for tok in primary_ids.replace(";", ",").split(","):
+            cleaned = tok.strip().lstrip("0") or ("0" if tok.strip() else "")
+            if cleaned:
+                if not cleaned.isdigit():
+                    msg = f"Invalid NORAD ID in --primary-ids: {tok!r}"
+                    raise ValueError(msg)
+                ids.add(cleaned)
+    if watchlist is not None:
+        if not watchlist.is_file():
+            msg = f"Watchlist file not found: {watchlist}"
+            raise ValueError(msg)
+        for raw_line in watchlist.read_text(encoding="utf-8").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or line.endswith(":"):
+                continue
+            line = line.lstrip("-").strip().strip("\"'")
+            for tok in line.replace(";", ",").split(","):
+                t = tok.strip().strip("[]\"'")
+                if not t:
+                    continue
+                norm = t.lstrip("0") or "0"
+                if norm.isdigit():
+                    ids.add(norm)
+    if not ids:
+        msg = "Watchlist resolved to 0 valid numeric NORAD IDs."
+        raise ValueError(msg)
+    return ids
+
+
 @app.command()
 def screen(
     snapshot: Annotated[
@@ -294,6 +329,20 @@ def screen(
         float,
         typer.Option("--max-age-days", help="Element age threshold in days for STALE_WARNING."),
     ] = 7.0,
+    primary_ids: Annotated[
+        str | None,
+        typer.Option(
+            "--primary-ids",
+            help="Comma-separated NORAD IDs for 1-to-many fleet screening against the catalog.",
+        ),
+    ] = None,
+    watchlist: Annotated[
+        Path | None,
+        typer.Option(
+            "--watchlist",
+            help="Path to a .txt or .yaml file of NORAD IDs for 1-to-many fleet screening.",
+        ),
+    ] = None,
     previous_snapshot: Annotated[
         Path | None,
         typer.Option(
@@ -497,10 +546,30 @@ def screen(
         catalog_sha256 = loaded.raw_sha256
         propagator_name = "SGP4_WGS72"
 
+    primary_indices: list[int] | None = None
+    try:
+        watch_ids = _parse_watchlist_ids(primary_ids, watchlist)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    if watch_ids is not None:
+        primary_indices = [
+            idx
+            for idx, rec in enumerate(all_records)
+            if (rec.NORAD_CAT_ID.lstrip("0") or "0") in watch_ids
+        ]
+        if not primary_indices:
+            typer.echo(
+                f"Error: none of the watchlist NORAD IDs ({sorted(watch_ids)}) exist in catalog.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
     screening_result = screen_catalog(
         propagator,
         config,
         records=all_records,
+        primary_indices=primary_indices,
         chunk_hours=chunk_hours,
     )
     creation_utc = datetime.now(UTC)

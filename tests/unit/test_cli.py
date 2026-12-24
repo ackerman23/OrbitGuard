@@ -277,3 +277,66 @@ def test_screen_with_group_flag_uses_fetch_snapshot(
     )
     assert res.exit_code == 0, res.output
     assert "2 objects" in res.output
+
+
+def test_screen_primary_ids_and_watchlist_file(tmp_path: Path) -> None:
+    fixture_30 = Path(__file__).resolve().parents[1] / "fixtures" / "omm_30sat_snapshot"
+    out_json = tmp_path / "fleet.json"
+
+    res = runner.invoke(
+        cli_module.app,
+        [
+            "screen",
+            "--snapshot",
+            str(fixture_30),
+            "--start",
+            "2026-12-10T12:00:00Z",
+            "--hours",
+            "6.0",
+            "--step",
+            "30",
+            "--threshold",
+            "5.0",
+            "--primary-ids",
+            "90101",
+            "--out-json",
+            str(out_json),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    report = load_json_report(out_json)
+    assert len(report.CANDIDATES) > 0
+    for c in report.CANDIDATES:
+        assert "90101" in (c.OBJECT1.OBJECT_DESIGNATOR, c.OBJECT2.OBJECT_DESIGNATOR)
+
+    wl_file = tmp_path / "fleet.yaml"
+    wl_file.write_text("# My fleet\nnorad_ids:\n  - 90101\n  - 90102\n", encoding="utf-8")
+    out_wl = tmp_path / "fleet_yaml.json"
+    res_wl = runner.invoke(
+        cli_module.app,
+        [
+            "screen",
+            "--snapshot",
+            str(fixture_30),
+            "--start",
+            "2026-12-10T12:00:00Z",
+            "--hours",
+            "6.0",
+            "--step",
+            "30",
+            "--threshold",
+            "5.0",
+            "--watchlist",
+            str(wl_file),
+            "--out-json",
+            str(out_wl),
+        ],
+    )
+    assert res_wl.exit_code == 0, res_wl.output
+    wl_report = load_json_report(out_wl)
+    assert len(wl_report.CANDIDATES) > 0
+    for c in wl_report.CANDIDATES:
+        assert c.OBJECT1.OBJECT_DESIGNATOR in {"90101", "90102"} or c.OBJECT2.OBJECT_DESIGNATOR in {
+            "90101",
+            "90102",
+        }

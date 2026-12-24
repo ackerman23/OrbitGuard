@@ -10,6 +10,7 @@ export type ConjSort = "miss" | "tca" | "speed";
 export type CatalogFilter =
   | "all"
   | "priority"
+  | "fleet"
   | "stations"
   | "recent"
   | "reentry"
@@ -48,6 +49,7 @@ interface SidebarProps {
   activeAltitudeBand: AltitudeBandId | null;
   onSelectAltitudeBand: (band: AltitudeBandId | null) => void;
   onShowRecentLaunches: () => void;
+  watchlistCount: number;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
@@ -96,6 +98,7 @@ export function Sidebar({
   activeAltitudeBand,
   onSelectAltitudeBand,
   onShowRecentLaunches,
+  watchlistCount,
   searchQuery,
   onSearchChange,
   searchInputRef,
@@ -363,6 +366,7 @@ export function Sidebar({
                 [
                   ["all", "All"],
                   ["priority", "Priority"],
+                  ...(watchlistCount > 0 ? ([["fleet", `My Fleet (${watchlistCount})`]] as const) : []),
                   ["stations", "Stations"],
                   ["leo", "LEO"],
                   ["meo", "MEO / GNSS"],

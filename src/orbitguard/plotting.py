@@ -568,6 +568,38 @@ def render_encounter_html(
         <div class="kpi-label">RIC Breakdown (R, I, C)</div>
         <div class="kpi-value mono">{ric_r:+.3f}, {ric_i:+.3f}, {ric_c:+.3f} km</div>
       </div>
+      {
+        (
+            f'<div class="card">'
+            f'<div class="kpi-label">Collision Probability (Pc)</div>'
+            f'<div class="kpi-value mono">{candidate.COLLISION_PROBABILITY:.3e}</div>'
+            f"</div>"
+            if candidate.COLLISION_PROBABILITY is not None
+            else (
+                f'<div class="card">'
+                f'<div class="kpi-label">Alfano Upper Bound (Pc,max)</div>'
+                f'<div class="kpi-value mono">&le; {candidate.PC_MAX:.3e}</div>'
+                f"</div>"
+                if candidate.PC_MAX is not None
+                else ""
+            )
+        )
+    }
+      {(
+          f'<div class="card">'
+          f'<div class="kpi-label">Collision Probability (Pc)</div>'
+          f'<div class="kpi-value mono">{candidate.COLLISION_PROBABILITY:.3e}</div>'
+          f'</div>'
+          if candidate.COLLISION_PROBABILITY is not None
+          else (
+              f'<div class="card">'
+              f'<div class="kpi-label">Alfano Upper Bound (Pc,max)</div>'
+              f'<div class="kpi-value mono">&le; {candidate.PC_MAX:.3e}</div>'
+              f'</div>'
+              if candidate.PC_MAX is not None
+              else ''
+          )
+      )}
     </div>
 
     <div class="plots-grid">
@@ -632,6 +664,32 @@ def render_encounter_html(
             <th>CREATION_DATE</th>
             <td class="mono">{html.escape(candidate.CREATION_DATE.isoformat())}</td>
           </tr>
+          {
+        (
+            f'<tr><th>HBR_KM</th><td class="mono">{candidate.HBR_KM:.4f} km</td></tr>'
+            if candidate.HBR_KM is not None
+            else ""
+        )
+    }
+          {
+        (
+            f"<tr><th>COVARIANCE_SOURCE</th>"
+            f'<td class="mono">{html.escape(candidate.COVARIANCE_SOURCE)}</td></tr>'
+            if candidate.COVARIANCE_SOURCE is not None
+            else ""
+        )
+    }
+          {(
+              f'<tr><th>HBR_KM</th><td class="mono">{candidate.HBR_KM:.4f} km</td></tr>'
+              if candidate.HBR_KM is not None
+              else ''
+          )}
+          {(
+              f'<tr><th>COVARIANCE_SOURCE</th>'
+              f'<td class="mono">{html.escape(candidate.COVARIANCE_SOURCE)}</td></tr>'
+              if candidate.COVARIANCE_SOURCE is not None
+              else ''
+          )}
         </tbody>
       </table>
     </div>

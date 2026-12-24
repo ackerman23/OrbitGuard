@@ -142,7 +142,14 @@ orbitguard screen \
   --out-json out/mixed_report.json
 ```
 
-For GP (SGP4) catalogs, every candidate also includes a freshness tier (`FRESH` / `MODERATE` / `AGING` / `STALE`), an empirical `1–3 km/day` in-track drift band, and optional snapshot-to-snapshot maneuver-jump detection via `--previous-snapshot <prior-snapshot>`.
+For GP (SGP4) catalogs, every candidate also includes a freshness tier (`FRESH` / `MODERATE` / `AGING` / `STALE`), an empirical `1–3 km/day` in-track drift band, an Alfano upper-bound collision probability (`PC_MAX` for a default `20 m` hard-body radius), and optional snapshot-to-snapshot maneuver-jump detection via `--previous-snapshot <prior-snapshot>`.
+
+### 4. Collision Probability ($P_c$ & Alfano $P_{c,\max}$)
+
+Miss distance on its own doesn't tell the whole story—a 500 m pass with 2 km uncertainty is very different from a 500 m pass with 10 m uncertainty. I added an isolated pure-Python risk module (`orbitguard.risk`) that projects encounters onto the 2D conjunction plane (B-plane) and computes:
+
+- **2D Foster/Alfano $P_c$ (`compute_pc_2d`):** Integrates the bivariate Gaussian over the combined hard-body radius whenever 3×3 position covariance is available (tested offline against NASA CARA / Alfano benchmark regimes up to 200:1 aspect ratio).
+- **Alfano $P_{c,\max}$ (`compute_alfano_pc_max`):** Computes the worst-case upper bound when covariance is missing—so even covariance-free GP/SGP4 candidates show a transparent `PC_MAX` alongside `HBR_KM` and `COVARIANCE_SOURCE` in JSON/CSV exports, Plotly HTML reports, and the 3D web inspector.
 
 ---
 
@@ -193,7 +200,7 @@ Work is tracked across Milestones `M0`–`M10` ([Issues](https://github.com/acke
 - **v1.0 Core Python Engine (`M0`–`M5`, shipped):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES validation → [`v1.0.0` release](https://github.com/ackerman23/OrbitGuard/releases/tag/v1.0.0).
 - **v1.1 Live 3D Orbital Observatory (`M6`, `#49`–`#50`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages with a 6-hourly GitHub Actions refresh.
 - **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`, shipped):** GP freshness grading, empirical drift bands, snapshot maneuver-jump detection (`--previous-snapshot`), CCSDS OEM/OCM parser, `EphemerisPropagator`, `CompositePropagator`, and CLI `--ephemeris` mode.
-- **v2.0 Collision Probability (`M8`, `#44`–`#45`):** Pure-Python 2D collision probability ($P_c$ + Alfano $P_{c,\max}$) validated against NASA CARA test cases.
+- **v2.0 Collision Probability (`M8`, `#44`–`#45`, shipped):** Pure-Python 2D B-plane collision probability ($P_c$ + Alfano $P_{c,\max}$) in `risk.py`, validated offline against NASA CARA / Alfano benchmark regimes and surfaced across JSON/CSV, Plotly HTML, and the 3D web inspector.
 - **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`):** NASA Black Marble night city lights, ground tracks & coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, and 10k+ tiered catalog scaling.
 - **PyPI Distribution (`M10`, `#57`):** Automated OIDC Trusted Publishing for `pip install orbitguard`.
 

@@ -294,6 +294,10 @@ class ConjunctionCandidate(BaseModel):
     RELATIVE_POSITION_RIC_KM: tuple[float, float, float]
     COMBINED_INTRACK_DRIFT_KM: tuple[float, float] | None = None
     MANEUVER_WARNING: bool = False
+    HBR_KM: float | None = Field(default=None, gt=0.0)
+    COLLISION_PROBABILITY: float | None = Field(default=None, ge=0.0, le=1.0)
+    PC_MAX: float | None = Field(default=None, ge=0.0, le=1.0)
+    COVARIANCE_SOURCE: str | None = None
 
     OBJECT1: ObjectSummary
     OBJECT2: ObjectSummary

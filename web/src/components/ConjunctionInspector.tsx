@@ -189,6 +189,23 @@ export function ConjunctionInspector({
           <span className="field-label">Time of closest approach</span>
           <span className="mono tca-time">{candidate.TCA.replace("T", " ").slice(0, 23)} UTC</span>
         </div>
+        {candidate.COLLISION_PROBABILITY != null || candidate.PC_MAX != null ? (
+          <div className="tca-strip">
+            <span className="field-label">
+              {candidate.COLLISION_PROBABILITY != null
+                ? "Collision probability (Pc)"
+                : "Alfano upper bound (Pc,max)"}
+            </span>
+            <span className="mono tca-time">
+              {candidate.COLLISION_PROBABILITY != null
+                ? candidate.COLLISION_PROBABILITY.toExponential(2)
+                : `≤ ${candidate.PC_MAX!.toExponential(2)}`}
+              {candidate.HBR_KM != null
+                ? ` · HBR ${(candidate.HBR_KM * 1000).toFixed(0)} m`
+                : ""}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       <div className="insp-section">

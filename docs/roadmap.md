@@ -15,6 +15,7 @@ What's shipped and what I'm building next.
 - **`v2.2` Ground Visibility, Satellite Dossier & Sky Analytics (`M11`, `#66`–`#68`):** City & ground-station pass predictor (AOS/MAX/LOS, azimuth, naked-eye visibility, Doppler shift, CSV/iCal export), on-demand Satellite Dossier (CelesTrak SATCAT + mission metadata + CelesTrak/N2YO/Wikipedia links), altitude congestion histogram, recent launches, and re-entry watchlist.
 - **`v2.3` Professional Conjunction Ops & Fleet Tools (`M12`, `#69`–`#71`):** Client-side CCSDS CDM (`508.0-B-1`) inspector with B-plane $P_c$ sensitivity curves, impulsive Clohessy-Wiltshire $\Delta v$ trade study, and 1-to-many custom fleet screening (CLI `--primary-ids`/`--watchlist` + browser `My Fleet`).
 - **`v1.1.0` Tier-0 Physics, Parity & Trust Hardening:** Unbounded closed-form Alfano $P_{c,\max}$, corrected per-epoch `EME2000 -> TEME` (`+EqE`) rotation, wired OEM/OCM covariance $P_c$ in `screening.py`, Newton divided-difference Hermite & barycentric Lagrange interpolation, multi-segment OCM `COV` attachment, `MEAN_ELEMENT_THEORY == "SGP4"` validation, strict watchlist validation, shared principal-axis `erfc` + Gauss-Legendre browser $P_c$, zero-teardown WebGL shard merging, and root `LICENSE`/`SECURITY.md`/`CONTRIBUTING.md`/`CHANGELOG.md`.
+- **`#86` (`OG-46`) CI/Security Hardening, Schema Sync & Expanded Provenance (`M13` Step 01/16):** Committed `schemas/orbitguard_report_v1.schema.json` with drift and Python-to-TS contract tests, expanded `config_sha256()` and `RunSummary` runtime provenance, added file-size/row safety caps across Python and browser parsers, added `npm --prefix web test` (CARA Python-to-TS $P_c$ parity), pinned all GitHub Actions to commit SHAs, and expanded CI to Python 3.11–3.13 + web tests/audit.
 
 ---
 
@@ -23,7 +24,7 @@ What's shipped and what I'm building next.
 All earlier milestones (`M0`–`M12`, issues `#1`–`#79`) are shipped and closed. Open work is sequenced across `M13`–`M15` (`#80`–`#95`) in exact execution order:
 
 ### `M13` — Phase 1: Surpass All Open-Source Peers (`v3.0`)
-1. **[`#86` (`OG-46`)](https://github.com/ackerman23/OrbitGuard/issues/86)** — CI/security hardening, Python↔TS schema codegen & expanded provenance manifest *(foundation: protects every PR below)*
+1. ~~**[`#86` (`OG-46`)](https://github.com/ackerman23/OrbitGuard/issues/86)** — CI/security hardening, Python↔TS schema codegen & expanded provenance manifest~~ *(shipped)*
 2. **[`#80` (`OG-40`)](https://github.com/ackerman23/OrbitGuard/issues/80)** — Full 2D $P_c$ suite (Chan/Elrod/Hall/Serra), covariance frame rotation & Casali cross-correlation
 3. **[`#81` (`OG-41`)](https://github.com/ackerman23/OrbitGuard/issues/81)** — IAU-2000A/2006 CIO frame & time stack (`pyerfa` + cached IERS EOP)
 4. **[`#82` (`OG-42`)](https://github.com/ackerman23/OrbitGuard/issues/82)** — Full CCSDS CDM (`508.0-B-1`) & ODM (`502.0-B-3`) KVN+XML read/write + SANA XSD validation *(after `#81`)*

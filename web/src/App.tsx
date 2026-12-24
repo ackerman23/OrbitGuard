@@ -11,6 +11,7 @@ import { ConjunctionInspector } from "./components/ConjunctionInspector";
 import {
   IconClose,
   IconCopy,
+  IconCrosshair,
   IconExternal,
   IconFocus,
   IconResetView,
@@ -272,6 +273,12 @@ export function App() {
       if (isEditable) return;
 
       if (e.key === " ") {
+        const isInteractive = Boolean(
+          target?.closest(
+            "button, a, [role='button'], [role='checkbox'], [role='tab'], [role='slider']",
+          ),
+        );
+        if (isInteractive) return;
         e.preventDefault();
         setIsPlaying((prev) => !prev);
       } else if (e.key === "/") {
@@ -452,10 +459,13 @@ export function App() {
         <div className="topbar-right">
           <button
             type="button"
-            className="btn-ghost"
+            className="btn-ghost has-icon-left"
+            aria-label="Screen custom TLE"
+            title="Screen a custom TLE"
             onClick={() => setScreenTleOpen(true)}
             disabled={isLoading || !catalog}
           >
+            <IconCrosshair />
             <span>Screen TLE</span>
           </button>
           <button

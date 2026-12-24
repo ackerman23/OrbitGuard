@@ -175,6 +175,13 @@ function screenCustomTle(
 
         const vRel = Math.hypot(dv[0], dv[1], dv[2]);
         const ric = computeRic(s1.r, s1.v, dr);
+        const tleEpochMs = (customSatrec.jdsatepoch - 2440587.5) * 86_400_000;
+        const tleEpochIso = Number.isFinite(tleEpochMs)
+          ? new Date(tleEpochMs).toISOString()
+          : nowIso;
+        const tleAgeDays = Number.isFinite(tleEpochMs)
+          ? Math.abs((tcaMs - tleEpochMs) / 86_400_000)
+          : 0;
 
         candidates.push({
           SCHEMA_VERSION: "1.0-client-worker",
@@ -190,14 +197,16 @@ function screenCustomTle(
             OBJECT_DESIGNATOR: noradStr,
             OBJECT_NAME: name.trim() || `CUSTOM #${noradStr}`,
             INTERNATIONAL_DESIGNATOR: "CUSTOM-TLE",
-            ELEMENT_EPOCH: nowIso,
-            ELEMENT_AGE_DAYS: 0,
-            STALE_WARNING: false,
+            EPOCH: tleEpochIso,
+            ELEMENT_EPOCH: tleEpochIso,
+            ELEMENT_AGE_DAYS: tleAgeDays,
+            STALE_WARNING: tleAgeDays > 7,
           },
           OBJECT2: {
             OBJECT_DESIGNATOR: target.obj.NORAD_CAT_ID_STR,
             OBJECT_NAME: target.obj.OBJECT_NAME,
             INTERNATIONAL_DESIGNATOR: target.obj.OBJECT_ID,
+            EPOCH: target.obj.EPOCH,
             ELEMENT_EPOCH: target.obj.EPOCH,
             ELEMENT_AGE_DAYS: target.obj.ELEMENT_AGE_DAYS,
             STALE_WARNING: target.obj.STALE_WARNING,

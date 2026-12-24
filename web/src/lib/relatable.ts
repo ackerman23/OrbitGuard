@@ -9,19 +9,8 @@ export interface FreshnessInfo {
 }
 
 export function formatMissContext(missKm: number): string {
-  const meters = missKm * 1000;
-  if (meters < 120) {
-    return `~${Math.round(meters)} m (about one football field)`;
-  }
-  if (meters < 1000) {
-    const blocks = Math.max(1, Math.round(meters / 100));
-    return `~${Math.round(meters)} m (~${blocks} city blocks)`;
-  }
-  if (missKm < 3.5) {
-    const bridges = Math.max(1, Math.round((missKm / 2.7) * 10) / 10);
-    return `~${bridges} Golden Gate Bridge spans`;
-  }
-  return `~${(missKm / 1.609).toFixed(1)} miles across`;
+  const meters = Math.round(missKm * 1000);
+  return `${meters.toLocaleString("en-US")} m separation`;
 }
 
 export function formatSpeedContext(vRelKms: number): { kmh: string; spherePassSec: string } {

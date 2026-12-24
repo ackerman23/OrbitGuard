@@ -72,7 +72,7 @@ def test_fetch_invalid_args_and_http_429_abort(
 
     bad_ttl = runner.invoke(cli_module.app, ["fetch", "--ttl-hours", "-1"])
     assert bad_ttl.exit_code == 2
-    assert "strictly positive" in bad_ttl.output
+    assert "> 0" in bad_ttl.output
 
     def fake_429(**_kwargs: object) -> tuple[Path, SnapshotManifest]:
         msg = "CelesTrak returned HTTP 429 for test URL. Use a cached --snapshot instead."
@@ -234,7 +234,7 @@ def test_screen_error_handling_and_exit_codes(tmp_path: Path) -> None:
         ["screen", "--snapshot", str(FIXTURE_2SAT), "--hours", "0"],
     )
     assert res_bad_hours.exit_code == 2
-    assert "--hours must be strictly positive" in res_bad_hours.output
+    assert "--hours must be > 0" in res_bad_hours.output
 
     # Empty catalog JSON
     empty_file = tmp_path / "empty.json"

@@ -58,9 +58,13 @@ export interface ConjunctionObjectSummary {
   OBJECT_DESIGNATOR: string;
   OBJECT_NAME: string;
   INTERNATIONAL_DESIGNATOR: string;
-  ELEMENT_EPOCH: string;
+  EPOCH?: string;
+  ELEMENT_EPOCH?: string;
   ELEMENT_AGE_DAYS: number;
   STALE_WARNING: boolean;
+  FRESHNESS_TIER?: "FRESH" | "MODERATE" | "AGING" | "STALE" | null;
+  ESTIMATED_INTRACK_DRIFT_KM?: [number, number] | null;
+  MANEUVER_FLAG?: boolean;
 }
 
 export interface ConjunctionCandidate {
@@ -73,6 +77,8 @@ export interface ConjunctionCandidate {
   RELATIVE_POSITION_TEME_KM: [number, number, number];
   RELATIVE_VELOCITY_TEME_KMS: [number, number, number];
   RELATIVE_POSITION_RIC_KM: [number, number, number];
+  COMBINED_INTRACK_DRIFT_KM?: [number, number] | null;
+  MANEUVER_WARNING?: boolean;
   OBJECT1: ConjunctionObjectSummary;
   OBJECT2: ConjunctionObjectSummary;
   PROPAGATOR: string;

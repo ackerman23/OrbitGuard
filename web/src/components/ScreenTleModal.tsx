@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import { IconClose } from "./Icons";
 
@@ -19,6 +19,14 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<ConjunctionCandidate[] | null>(null);
   const [screenedCount, setScreenedCount] = useState<number>(0);
+  const workerRef = useRef<Worker | null>(null);
+
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    };
+  }, []);
 
   const handleRun = () => {
     setError(null);
@@ -45,9 +53,11 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
     setRunning(true);
     setResults(null);
 
+    workerRef.current?.terminate();
     const worker = new Worker(new URL("../workers/sgp4Worker.ts", import.meta.url), {
       type: "module",
     });
+    workerRef.current = worker;
 
     worker.onmessage = (e: MessageEvent) => {
       const data = e.data;
@@ -66,17 +76,20 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
         setScreenedCount(data.screenedCount as number);
         setRunning(false);
         worker.terminate();
+        workerRef.current = null;
       } else if (data.type === "screen_tle_error") {
         setError(String(data.error));
         setRunning(false);
         worker.terminate();
+        workerRef.current = null;
       }
     };
 
     worker.onerror = () => {
-      setError("Web Worker screening failed.");
+      setError("Screening failed in the browser. Check the TLE format and try again.");
       setRunning(false);
       worker.terminate();
+      workerRef.current = null;
     };
 
     worker.postMessage({ type: "init", objects });
@@ -94,11 +107,11 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
         <div className="modal-head">
           <div>
             <h2 id="screen-tle-title" className="modal-title">
-              Screen My Orbit (Browser SGP4)
+              Screen a TLE
             </h2>
             <p className="modal-sub">
-              Runs a 24-hour SGP4 screening pass inside a Web Worker against the {objects.length}{" "}
-              loaded objects with zero backend upload.
+              Checks your TLE against the {objects.length} loaded objects over the next 24 hours.
+              Runs locally in your browser.
             </p>
           </div>
           <button
@@ -155,7 +168,7 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
               disabled={running}
               onClick={handleRun}
             >
-              {running ? "Screening 24h in Worker…" : "Screen against catalog"}
+              {running ? "Screening 24h…" : "Screen against catalog"}
             </button>
           </div>
 
@@ -168,8 +181,8 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
           {results !== null ? (
             <div className="modal-results">
               <div className="section-title">
-                Found {results.length} close {results.length === 1 ? "pass" : "passes"} (screened{" "}
-                {screenedCount} altitude-overlapping objects)
+                {results.length} close {results.length === 1 ? "pass" : "passes"} ({screenedCount}{" "}
+                objects in overlapping altitude shells)
               </div>
               {results.length === 0 ? (
                 <p className="field-sub">
@@ -178,16 +191,23 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
                 </p>
               ) : (
                 <div className="modal-result-list">
-                  {results.slice(0, 20).map((c, i) => (
-                    <button
-                      key={`${c.OBJECT2.OBJECT_DESIGNATOR}-${c.TCA}-${i}`}
-                      type="button"
-                      className="pass-row sev-low"
-                      onClick={() => {
-                        onSelectResult(c);
-                        onClose();
-                      }}
-                    >
+                  {results.slice(0, 20).map((c, i) => {
+                    const sevClass =
+                      c.MISS_DISTANCE_KM < 1.0
+                        ? "sev-high"
+                        : c.MISS_DISTANCE_KM < 2.5
+                          ? "sev-med"
+                          : "sev-low";
+                    return (
+                      <button
+                        key={`${c.OBJECT2.OBJECT_DESIGNATOR}-${c.TCA}-${i}`}
+                        type="button"
+                        className={`pass-row ${sevClass}`}
+                        onClick={() => {
+                          onSelectResult(c);
+                          onClose();
+                        }}
+                      >
                       <div className="row-top">
                         <span className="row-miss mono">{c.MISS_DISTANCE_KM.toFixed(3)} km</span>
                         <span className="row-speed mono">
@@ -198,8 +218,9 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
                         {c.OBJECT1.OBJECT_NAME} / {c.OBJECT2.OBJECT_NAME}
                       </div>
                       <div className="row-meta mono">{c.TCA.replace("T", " ").slice(0, 19)} UTC</div>
-                    </button>
-                  ))}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>

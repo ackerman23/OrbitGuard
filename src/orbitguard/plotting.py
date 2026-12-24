@@ -250,12 +250,11 @@ def build_distance_figure(
         )
     )
 
+    name1_safe = html.escape(candidate.OBJECT1.OBJECT_NAME, quote=True)
+    name2_safe = html.escape(candidate.OBJECT2.OBJECT_NAME, quote=True)
     fig.update_layout(
         title={
-            "text": (
-                f"Miss-Distance Profile d(t) — {candidate.OBJECT1.OBJECT_NAME} vs "
-                f"{candidate.OBJECT2.OBJECT_NAME}"
-            ),
+            "text": f"Miss-Distance Profile d(t) — {name1_safe} vs {name2_safe}",
             "font": {"size": 15, "color": "#f8fafc"},
         },
         xaxis_title="Time Relative to TCA (seconds)",
@@ -281,6 +280,8 @@ def build_geometry_3d_figure(
     """Build an interactive 3D Plotly encounter geometry plot in RIC or TEME coordinates."""
     fig = go.Figure()
     tca_idx = int(np.argmin(np.abs(trajectory.offsets_s)))
+    name1_safe = html.escape(candidate.OBJECT1.OBJECT_NAME, quote=True)
+    name2_safe = html.escape(candidate.OBJECT2.OBJECT_NAME, quote=True)
 
     if frame == "teme" and trajectory.r1_teme_km is not None and trajectory.r2_teme_km is not None:
         r1 = trajectory.r1_teme_km
@@ -291,7 +292,7 @@ def build_geometry_3d_figure(
                 y=r1[:, 1],
                 z=r1[:, 2],
                 mode="lines",
-                name=f"Primary: {candidate.OBJECT1.OBJECT_NAME}",
+                name=f"Primary: {name1_safe}",
                 line={"color": "#38bdf8", "width": 4},
                 customdata=trajectory.offsets_s,
                 hovertemplate="<b>Primary TEME</b><br>Δt: %{customdata:+.1f} s<br>"
@@ -304,7 +305,7 @@ def build_geometry_3d_figure(
                 y=r2[:, 1],
                 z=r2[:, 2],
                 mode="lines",
-                name=f"Secondary: {candidate.OBJECT2.OBJECT_NAME}",
+                name=f"Secondary: {name2_safe}",
                 line={"color": "#a855f7", "width": 4},
                 customdata=trajectory.offsets_s,
                 hovertemplate="<b>Secondary TEME</b><br>Δt: %{customdata:+.1f} s<br>"
@@ -352,7 +353,7 @@ def build_geometry_3d_figure(
                 y=[0.0],
                 z=[0.0],
                 mode="markers",
-                name=f"Primary ({candidate.OBJECT1.OBJECT_NAME})",
+                name=f"Primary ({name1_safe})",
                 marker={"size": 7, "color": "#38bdf8", "symbol": "circle"},
             )
         )
@@ -362,7 +363,7 @@ def build_geometry_3d_figure(
                 y=rel_pts[:, 1],
                 z=rel_pts[:, 2],
                 mode="lines",
-                name=f"Secondary Relative Path ({candidate.OBJECT2.OBJECT_NAME})",
+                name=f"Secondary Relative Path ({name2_safe})",
                 line={
                     "color": trajectory.offsets_s,
                     "colorscale": "Viridis",
@@ -408,10 +409,20 @@ def build_geometry_3d_figure(
     return fig
 
 
-def _stale_badge(is_stale: bool) -> str:
-    if is_stale:
+def _freshness_badge(tier: str | None, is_stale: bool) -> str:
+    if is_stale or tier == "STALE":
         return '<span class="badge badge-warn">STALE ELEMENT</span>'
-    return '<span class="badge badge-ok">FRESH</span>'
+    if tier == "AGING":
+        return '<span class="badge badge-warn">AGING (3-7d)</span>'
+    if tier == "MODERATE":
+        return '<span class="badge badge-ok">MODERATE (12h-3d)</span>'
+    return '<span class="badge badge-ok">FRESH (&lt;12h)</span>'
+
+
+def _format_drift_band(band: tuple[float, float] | None) -> str:
+    if band is None:
+        return "-"
+    return f"{band[0]:.1f}-{band[1]:.1f} km"
 
 
 def render_encounter_html(
@@ -504,7 +515,7 @@ def render_encounter_html(
     .kpi-value {{ font-size: 1.2rem; font-weight: 700; margin-top: 0.2rem; }}
     .plots-grid {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(540px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
       gap: 1rem;
       margin-bottom: 1.25rem;
     }}
@@ -585,22 +596,17 @@ def render_encounter_html(
             )
         )
     }
-      {(
-          f'<div class="card">'
-          f'<div class="kpi-label">Collision Probability (Pc)</div>'
-          f'<div class="kpi-value mono">{candidate.COLLISION_PROBABILITY:.3e}</div>'
-          f'</div>'
-          if candidate.COLLISION_PROBABILITY is not None
-          else (
-              f'<div class="card">'
-              f'<div class="kpi-label">Alfano Upper Bound (Pc,max)</div>'
-              f'<div class="kpi-value mono">&le; {candidate.PC_MAX:.3e}</div>'
-              f'</div>'
-              if candidate.PC_MAX is not None
-              else ''
-          )
-      )}
     </div>
+    {
+        (
+            '<div class="banner" style="margin-bottom: 1rem;">'
+            "MANEUVER WARNING: One or both objects showed an orbital-element jump "
+            "between consecutive snapshots."
+            "</div>"
+            if candidate.MANEUVER_WARNING
+            else ""
+        )
+    }
 
     <div class="plots-grid">
       <div class="card">{dist_div}</div>
@@ -618,6 +624,7 @@ def render_encounter_html(
             <th>Intl Designator</th>
             <th>Element Epoch (UTC)</th>
             <th>Age (days)</th>
+            <th>Est. Drift</th>
             <th>Status</th>
           </tr>
         </thead>
@@ -629,7 +636,8 @@ def render_encounter_html(
             <td class="mono">{html.escape(obj1.INTERNATIONAL_DESIGNATOR)}</td>
             <td class="mono">{html.escape(obj1.EPOCH.isoformat())}</td>
             <td>{obj1.ELEMENT_AGE_DAYS:.2f}</td>
-            <td>{_stale_badge(obj1.STALE_WARNING)}</td>
+            <td class="mono">{_format_drift_band(obj1.ESTIMATED_INTRACK_DRIFT_KM)}</td>
+            <td>{_freshness_badge(obj1.FRESHNESS_TIER, obj1.STALE_WARNING)}</td>
           </tr>
           <tr>
             <td>Secondary (OBJECT2)</td>
@@ -638,7 +646,8 @@ def render_encounter_html(
             <td class="mono">{html.escape(obj2.INTERNATIONAL_DESIGNATOR)}</td>
             <td class="mono">{html.escape(obj2.EPOCH.isoformat())}</td>
             <td>{obj2.ELEMENT_AGE_DAYS:.2f}</td>
-            <td>{_stale_badge(obj2.STALE_WARNING)}</td>
+            <td class="mono">{_format_drift_band(obj2.ESTIMATED_INTRACK_DRIFT_KM)}</td>
+            <td>{_freshness_badge(obj2.FRESHNESS_TIER, obj2.STALE_WARNING)}</td>
           </tr>
         </tbody>
       </table>
@@ -679,17 +688,6 @@ def render_encounter_html(
             else ""
         )
     }
-          {(
-              f'<tr><th>HBR_KM</th><td class="mono">{candidate.HBR_KM:.4f} km</td></tr>'
-              if candidate.HBR_KM is not None
-              else ''
-          )}
-          {(
-              f'<tr><th>COVARIANCE_SOURCE</th>'
-              f'<td class="mono">{html.escape(candidate.COVARIANCE_SOURCE)}</td></tr>'
-              if candidate.COVARIANCE_SOURCE is not None
-              else ''
-          )}
         </tbody>
       </table>
     </div>

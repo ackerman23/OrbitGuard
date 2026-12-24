@@ -473,11 +473,33 @@ def _peak_rss_mb() -> float:
     return ru_maxrss / 1024.0
 
 
+def count_hoots_surviving_pairs(
+    r_p: FloatArray,
+    r_a: FloatArray,
+    margin_km: float,
+) -> int:
+    """Count unordered pairs (i < j) surviving Stage 0 Hoots filter in O(N log N) time & O(N) RAM.
+
+    Two shells [r_p[i], r_a[i]] and [r_p[j], r_a[j]] are disjoint (pruned) iff
+    r_a[i] + margin_km < r_p[j] or r_a[j] + margin_km < r_p[i].
+    """
+    n = len(r_p)
+    if n < 2:
+        return 0
+    total_pairs = n * (n - 1) // 2
+    rp_sorted = np.sort(r_p)
+    # For each object i, count objects j with r_p[j] > r_a[i] + margin_km (strictly above shell i).
+    # Since r_p[i] <= r_a[i] <= r_a[i] + margin_km, object i is never counted in its own tail.
+    above_counts = n - np.searchsorted(rp_sorted, r_a + margin_km, side="right")
+    pruned_pairs = int(np.sum(above_counts))
+    return total_pairs - pruned_pairs
+
+
 def _query_epoch_pairs(
     grid: GridState,
     epoch_idx: int,
     r_coarse_km: float,
-    allowed_mask: BoolArray | None,
+    hoots_bounds: tuple[FloatArray, FloatArray, float] | None,
 ) -> IntPArray:
     """Run Stage 1 cKDTree.query_pairs at epoch_idx, skipping errored/NaN states."""
     err_k = grid.errors[:, epoch_idx]
@@ -506,12 +528,17 @@ def _query_epoch_pairs(
         if len(pairs) == 0:
             return np.empty((0, 2), dtype=np.intp)
 
-    # Canonicalize so idx_a < idx_b and apply Stage 0 Hoots mask.
+    # Canonicalize so idx_a < idx_b and apply O(N)-memory Stage 0 Hoots shell check.
     lo = np.minimum(pairs[:, 0], pairs[:, 1])
     hi = np.maximum(pairs[:, 0], pairs[:, 1])
     pairs = np.column_stack((lo, hi))
-    if allowed_mask is not None:
-        pairs = pairs[allowed_mask[pairs[:, 0], pairs[:, 1]]]
+    if hoots_bounds is not None:
+        r_p, r_a, margin_km = hoots_bounds
+        keep = (
+            np.maximum(r_p[pairs[:, 0]], r_p[pairs[:, 1]])
+            - np.minimum(r_a[pairs[:, 0]], r_a[pairs[:, 1]])
+        ) <= margin_km
+        pairs = pairs[keep]
     return pairs
 
 
@@ -558,16 +585,13 @@ def screen_catalog(
     total_pairs = n_obj * (n_obj - 1) // 2
 
     if records is not None and n_obj >= 2:
-        hoots_mask = build_hoots_mask(
-            records,
-            threshold_km=config.threshold_km,
-            shell_margin_km=config.shell_margin_km,
-        )
-        allowed_mask: BoolArray | None = hoots_mask
-        hoots_surviving = int(np.count_nonzero(np.triu(hoots_mask, k=1)))
+        r_p, r_a = compute_apsis_bounds(records)
+        hoots_margin = config.threshold_km + config.shell_margin_km
+        hoots_bounds: tuple[FloatArray, FloatArray, float] | None = (r_p, r_a, hoots_margin)
+        hoots_surviving = count_hoots_surviving_pairs(r_p, r_a, hoots_margin)
         hoots_pruned = total_pairs - hoots_surviving
     else:
-        allowed_mask = None
+        hoots_bounds = None
         hoots_surviving = total_pairs
         hoots_pruned = 0
 
@@ -621,7 +645,7 @@ def screen_catalog(
         pairs_last = np.empty((0, 2), dtype=np.intp)
 
         for k in range(chunk_len):
-            pairs_k = _query_epoch_pairs(grid, k, r_coarse, allowed_mask)
+            pairs_k = _query_epoch_pairs(grid, k, r_coarse, hoots_bounds)
             if chunk_idx == 0 and k == 0:
                 pairs_first = pairs_k
             if chunk_idx == len(chunks) - 1 and k == chunk_len - 1:

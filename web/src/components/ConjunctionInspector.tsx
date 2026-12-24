@@ -71,12 +71,12 @@ export function ConjunctionInspector({
   const missCtx = formatMissContext(candidate.MISS_DISTANCE_KM);
 
   const age1AtTca = computeAgeDaysAt(
-    candidate.OBJECT1.ELEMENT_EPOCH,
+    candidate.OBJECT1.EPOCH ?? candidate.OBJECT1.ELEMENT_EPOCH ?? "",
     candidate.TCA,
     candidate.OBJECT1.ELEMENT_AGE_DAYS,
   );
   const age2AtTca = computeAgeDaysAt(
-    candidate.OBJECT2.ELEMENT_EPOCH,
+    candidate.OBJECT2.EPOCH ?? candidate.OBJECT2.ELEMENT_EPOCH ?? "",
     candidate.TCA,
     candidate.OBJECT2.ELEMENT_AGE_DAYS,
   );
@@ -159,7 +159,7 @@ export function ConjunctionInspector({
           </button>
         </div>
 
-        {copied ? <div className="copied-hint">Shareable link copied to clipboard</div> : null}
+        {copied ? <div className="copied-hint">Link copied</div> : null}
       </div>
 
       <div className="insp-section">
@@ -204,6 +204,9 @@ export function ConjunctionInspector({
                 ? ` · HBR ${(candidate.HBR_KM * 1000).toFixed(0)} m`
                 : ""}
             </span>
+            {candidate.COLLISION_PROBABILITY == null ? (
+              <span className="field-sub">Worst-case bound without covariance</span>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -257,6 +260,22 @@ export function ConjunctionInspector({
           </span>
         </div>
 
+        {candidate.COMBINED_INTRACK_DRIFT_KM ? (
+          <div className="fresh-row">
+            <span className="fresh-name">Est. pair drift (in-track)</span>
+            <span className="mono field-sub">
+              {candidate.COMBINED_INTRACK_DRIFT_KM[0].toFixed(1)}–
+              {candidate.COMBINED_INTRACK_DRIFT_KM[1].toFixed(1)} km
+            </span>
+          </div>
+        ) : null}
+        {candidate.MANEUVER_WARNING ? (
+          <div className="fresh-row">
+            <span className="fresh-name">Maneuver check</span>
+            <span className="fresh-badge tone-stale mono">Orbit jump detected</span>
+          </div>
+        ) : null}
+
         <button
           type="button"
           className="disclosure-btn"
@@ -264,13 +283,13 @@ export function ConjunctionInspector({
           onClick={() => setShowWhyOpen((v) => !v)}
         >
           <IconChevron className={showWhyOpen ? "chevron open" : "chevron"} />
-          <span>Why SGP4 is not an operational warning</span>
+          <span>Why this isn&apos;t a collision alert</span>
         </button>
         {showWhyOpen ? (
           <p className="explainer-copy">
-            Public CelesTrak GP elements carry no covariance matrices and drift roughly 1–3 km/day
-            in-track due to drag and unmodeled maneuvers (pair worst case: {worstFresh.driftNote}).
-            Flight-safety decisions require Special Perturbations ephemerides and covariance CDMs.
+            Public GP elements have no covariance and drift ~1–3 km/day in-track from drag and
+            unmodeled burns (worst case here: {worstFresh.driftNote}). Real conjunction decisions
+            use Special Perturbations ephemerides and covariance CDMs.
           </p>
         ) : null}
       </div>

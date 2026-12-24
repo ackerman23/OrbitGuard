@@ -12,7 +12,10 @@ fetches (--group stations --group visual --group last-30-days) with:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import csv
 import hashlib
+import io
 import json
 import logging
 import os
@@ -46,6 +49,7 @@ logger = logging.getLogger("orbitguard.export_web_bundle")
 EARTH_RADIUS_WGS72_KM = 6378.135
 DEFAULT_GROUPS: tuple[str, ...] = ("stations", "visual", "last-30-days")
 BUNDLE_FILENAMES: tuple[str, ...] = ("catalog.json", "conjunctions.json", "meta.json")
+CELESTRAK_SATCAT_CSV_URL = "https://celestrak.org/pub/satcat.csv"
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +196,81 @@ def _serialize_columnar_shard(
     return (json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
+def _parse_satcat_csv(
+    csv_text: str,
+    target_ids: set[str],
+) -> dict[str, dict[str, object]]:
+    """Parse CelesTrak satcat.csv and keep compact dossier records for target NORAD IDs."""
+    records: dict[str, dict[str, object]] = {}
+    reader = csv.DictReader(io.StringIO(csv_text))
+    for row in reader:
+        raw_id = (row.get("NORAD_CAT_ID") or "").strip().lstrip("0") or "0"
+        if raw_id not in target_ids:
+            continue
+        entry: dict[str, object] = {}
+        obj_type = (row.get("OBJECT_TYPE") or "").strip()
+        if obj_type:
+            entry["t"] = obj_type
+        ops_status = (row.get("OPS_STATUS_CODE") or "").strip()
+        if ops_status:
+            entry["st"] = ops_status
+        owner = (row.get("OWNER") or "").strip()
+        if owner:
+            entry["ow"] = owner
+        launch_date = (row.get("LAUNCH_DATE") or "").strip()
+        if launch_date:
+            entry["ld"] = launch_date
+        launch_site = (row.get("LAUNCH_SITE") or "").strip()
+        if launch_site:
+            entry["ls"] = launch_site
+        decay_date = (row.get("DECAY_DATE") or "").strip()
+        if decay_date:
+            entry["dd"] = decay_date
+        rcs_raw = (row.get("RCS") or "").strip()
+        if rcs_raw:
+            with contextlib.suppress(ValueError):
+                entry["rcs"] = round(float(rcs_raw), 4)
+        if entry:
+            records[raw_id] = entry
+    return records
+
+
+def _load_satcat_records(
+    *,
+    satcat_csv: Path | None,
+    fetch_satcat: bool,
+    target_ids: set[str],
+    cache_path: Path,
+    timeout_s: float,
+) -> dict[str, dict[str, object]]:
+    """Load SATCAT metadata from local CSV or CelesTrak (24h cached, non-fatal on error)."""
+    if satcat_csv is not None:
+        return _parse_satcat_csv(satcat_csv.read_text(encoding="utf-8"), target_ids)
+    if not fetch_satcat:
+        return {}
+    try:
+        import requests_cache
+
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        session = requests_cache.CachedSession(
+            str(cache_path),
+            expire_after=timedelta(hours=24),
+        )
+        ua = f"OrbitGuard/{__version__} (+https://github.com/ackerman23/OrbitGuard)"
+        resp = session.get(
+            CELESTRAK_SATCAT_CSV_URL,
+            timeout=timeout_s,
+            headers={"User-Agent": ua},
+        )
+        if resp.status_code != 200:
+            logger.warning("SATCAT fetch returned HTTP %s; skipping sidecar.", resp.status_code)
+            return {}
+        return _parse_satcat_csv(resp.text, target_ids)
+    except Exception as exc:
+        logger.warning("SATCAT fetch failed (%s); continuing without satcat_meta.json.", exc)
+        return {}
+
+
 def _write_bundle_atomically(out_dir: Path, raw_files: dict[str, bytes]) -> None:
     """Write all pre-serialized bundle JSON files to a temp dir and atomically replace targets."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -230,6 +309,8 @@ def export_web_bundle(
     timeout_s: float = 30.0,
     verify_checksum: bool = True,
     keep_existing_on_error: bool = False,
+    satcat_csv: Path | None = None,
+    fetch_satcat: bool = False,
 ) -> ExportResult:
     """Fetch or load OMM catalog, run OrbitGuard screening, and atomically export web JSON."""
     start_utc = t_start.astimezone(UTC) if t_start is not None else datetime.now(UTC)
@@ -417,6 +498,38 @@ def export_web_bundle(
                 }
             )
 
+        satcat_meta_info: dict[str, object] | None = None
+        target_id_set = {rec.NORAD_CAT_ID for rec in records}
+        satcat_records = _load_satcat_records(
+            satcat_csv=satcat_csv,
+            fetch_satcat=fetch_satcat,
+            target_ids=target_id_set,
+            cache_path=cache_path,
+            timeout_s=timeout_s,
+        )
+        if satcat_records:
+            satcat_payload: dict[str, object] = {
+                "schema_version": "orbitguard-satcat-meta-v1",
+                "generated_utc": generated_iso,
+                "count": len(satcat_records),
+                "records": satcat_records,
+            }
+            satcat_bytes = (
+                json.dumps(satcat_payload, separators=(",", ":"), allow_nan=False) + "\n"
+            ).encode("utf-8")
+            satcat_sha = hashlib.sha256(satcat_bytes).hexdigest()
+            raw_files["satcat_meta.json"] = satcat_bytes
+            bundle_files_meta["satcat_meta.json"] = {
+                "bytes": len(satcat_bytes),
+                "sha256": satcat_sha,
+            }
+            satcat_meta_info = {
+                "path": "satcat_meta.json",
+                "count": len(satcat_records),
+                "bytes": len(satcat_bytes),
+                "sha256": satcat_sha,
+            }
+
         meta_payload: dict[str, object] = {
             "schema_version": "orbitguard-web-meta-v2",
             "orbitguard_version": __version__,
@@ -436,6 +549,8 @@ def export_web_bundle(
             "shards": shards_meta,
             "bundle_files": bundle_files_meta,
         }
+        if satcat_meta_info is not None:
+            meta_payload["satcat_meta"] = satcat_meta_info
         meta_bytes = (
             json.dumps(meta_payload, separators=(",", ":"), allow_nan=False) + "\n"
         ).encode("utf-8")
@@ -550,6 +665,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip SHA-256 verification when loading local snapshot.",
     )
+    parser.add_argument(
+        "--satcat-csv",
+        type=Path,
+        default=None,
+        help="Optional local CelesTrak satcat.csv file to emit satcat_meta.json sidecar.",
+    )
+    parser.add_argument(
+        "--fetch-satcat",
+        action="store_true",
+        help="Fetch CelesTrak satcat.csv (24h cached) to emit on-demand satcat_meta.json.",
+    )
     return parser
 
 
@@ -587,6 +713,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_path=args.cache_path,
             verify_checksum=not args.no_verify_checksum,
             keep_existing_on_error=args.keep_existing_on_error,
+            satcat_csv=args.satcat_csv,
+            fetch_satcat=args.fetch_satcat,
         )
     except (CatalogFetchError, SnapshotLoadError, ValueError, OSError) as exc:
         logger.error("Web bundle export failed: %s", exc)

@@ -21,6 +21,7 @@ import {
 import { OemOverlayModal } from "./components/OemOverlayModal";
 import { PassPredictorModal } from "./components/PassPredictorModal";
 import { ReplayHud } from "./components/ReplayHud";
+import { SatelliteDossier } from "./components/SatelliteDossier";
 import { SceneErrorBoundary } from "./components/SceneErrorBoundary";
 import { ScreenTleModal } from "./components/ScreenTleModal";
 import {
@@ -1079,6 +1080,8 @@ export function App() {
                 <span>Predict passes over city</span>
               </button>
             </div>
+
+            <SatelliteDossier sat={selectedSat} satcatSha={meta?.satcat_meta?.sha256} />
           </aside>
         ) : null}
       </div>

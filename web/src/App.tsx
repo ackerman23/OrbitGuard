@@ -14,10 +14,12 @@ import {
   IconCrosshair,
   IconExternal,
   IconFocus,
+  IconPin,
   IconResetView,
   IconSidebar,
 } from "./components/Icons";
 import { OemOverlayModal } from "./components/OemOverlayModal";
+import { PassPredictorModal } from "./components/PassPredictorModal";
 import { ReplayHud } from "./components/ReplayHud";
 import { SceneErrorBoundary } from "./components/SceneErrorBoundary";
 import { ScreenTleModal } from "./components/ScreenTleModal";
@@ -32,16 +34,19 @@ import { TimeDock } from "./components/TimeDock";
 import { SimClockStore } from "./lib/clockStore";
 import { computeHorizonHalfAngleRad, EARTH_RADIUS_KM } from "./lib/orbitMath";
 import { unpackColumnarShard } from "./lib/shardLoader";
+import { CITY_PRESETS } from "./lib/passUtils";
 import type {
   CatalogObject,
   ColumnarShardPayload,
   ConjunctionCandidate,
   ConjunctionReportBundle,
+  GroundStation,
   HoveredSatInfo,
   LiveTelemetry,
   OemDivergenceTelemetry,
   OemOverlayState,
   OrbitFrame,
+  PassPrediction,
   WebBundleMeta,
   WebCatalogBundle,
 } from "./types";
@@ -97,6 +102,9 @@ export function App() {
   const [oemModalOpen, setOemModalOpen] = useState(false);
   const [oemOverlay, setOemOverlay] = useState<OemOverlayState | null>(null);
   const [oemDivergence, setOemDivergence] = useState<OemDivergenceTelemetry | null>(null);
+  const [passModalOpen, setPassModalOpen] = useState(false);
+  const [groundStation, setGroundStation] = useState<GroundStation | null>(null);
+  const [pickingGroundStation, setPickingGroundStation] = useState(false);
   const [ricViewOpen, setRicViewOpen] = useState(false);
   const [satCopied, setSatCopied] = useState(false);
 
@@ -321,6 +329,15 @@ export function App() {
           target.isContentEditable);
 
       if (e.key === "Escape") {
+        if (pickingGroundStation) {
+          setPickingGroundStation(false);
+          setPassModalOpen(true);
+          return;
+        }
+        if (passModalOpen) {
+          setPassModalOpen(false);
+          return;
+        }
         if (screenTleOpen) {
           setScreenTleOpen(false);
           return;
@@ -359,7 +376,15 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedConj, selectedSat, sidebarOpen, statusInfoOpen, screenTleOpen]);
+  }, [
+    selectedConj,
+    selectedSat,
+    sidebarOpen,
+    statusInfoOpen,
+    screenTleOpen,
+    passModalOpen,
+    pickingGroundStation,
+  ]);
 
   const objectsById = useMemo(() => {
     const map = new Map<string, CatalogObject>();
@@ -568,6 +593,22 @@ export function App() {
         <div className="topbar-right">
           <button
             type="button"
+            className={
+              groundStation ? "btn-ghost has-icon-left active-toggle" : "btn-ghost has-icon-left"
+            }
+            aria-label="City and ground-station pass predictor"
+            title="Predict satellite passes over any city or ground station"
+            onClick={() => {
+              if (!groundStation) setGroundStation(CITY_PRESETS[0]);
+              setPassModalOpen(true);
+            }}
+            disabled={isLoading || !catalog}
+          >
+            <IconPin />
+            <span>Passes</span>
+          </button>
+          <button
+            type="button"
             className={oemOverlay ? "btn-ghost has-icon-left active-toggle" : "btn-ghost has-icon-left"}
             aria-label="GP vs OEM ephemeris overlay"
             title="Compare CelesTrak GP against an operator CCSDS OEM ephemeris"
@@ -693,16 +734,46 @@ export function App() {
                   selectedId={selectedSat?.NORAD_CAT_ID_STR ?? null}
                   selectedConjunction={selectedConj}
                   oemOverlay={oemOverlay}
+                  groundStation={groundStation}
+                  pickingGroundStation={pickingGroundStation}
                   flyNonce={flyNonce}
                   resetViewNonce={resetViewNonce}
                   onSelectObject={(obj) => handleSelectSatellite(obj)}
                   onHoverObject={setHoveredSat}
+                  onPickGroundStation={(latDeg, lonDeg) => {
+                    setPickingGroundStation(false);
+                    setGroundStation({
+                      id: "globe-pin",
+                      name: `${Math.abs(latDeg).toFixed(2)}°${latDeg >= 0 ? "N" : "S"}, ${Math.abs(lonDeg).toFixed(2)}°${lonDeg >= 0 ? "E" : "W"}`,
+                      latDeg: Number(latDeg.toFixed(4)),
+                      lonDeg: Number(lonDeg.toFixed(4)),
+                      altM: 0,
+                    });
+                    setPassModalOpen(true);
+                  }}
                   onTelemetryUpdate={setTelemetry}
                   onOemDivergenceUpdate={setOemDivergence}
                 />
               )}
             </Suspense>
           </SceneErrorBoundary>
+
+          {pickingGroundStation ? (
+            <div className="pick-banner" role="status">
+              <IconPin />
+              <span>Click anywhere on Earth to drop your ground-station pin</span>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setPickingGroundStation(false);
+                  setPassModalOpen(true);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
 
           {!ricViewOpen && oemOverlay ? (
             <div className="oem-hud" role="status" aria-label="GP vs OEM divergence">
@@ -995,6 +1066,18 @@ export function App() {
                   <dd className="mono">{selectedSat.GROUPS.join(", ")}</dd>
                 </div>
               </dl>
+              <button
+                type="button"
+                className="btn-ghost has-icon-left"
+                style={{ width: "100%", marginTop: 12, justifyContent: "center" }}
+                onClick={() => {
+                  if (!groundStation) setGroundStation(CITY_PRESETS[0]);
+                  setPassModalOpen(true);
+                }}
+              >
+                <IconPin />
+                <span>Predict passes over city</span>
+              </button>
             </div>
           </aside>
         ) : null}
@@ -1029,6 +1112,37 @@ export function App() {
             setOemDivergence(null);
           }}
           onClose={() => setOemModalOpen(false)}
+        />
+      ) : null}
+
+      {passModalOpen && catalog ? (
+        <PassPredictorModal
+          objects={catalog.objects}
+          selectedSat={selectedSat}
+          station={groundStation ?? CITY_PRESETS[0]}
+          simTime={simTimeRef.current}
+          onStationChange={(st) => setGroundStation(st)}
+          onClearStation={() => setGroundStation(null)}
+          onRequestPickOnGlobe={() => {
+            setPassModalOpen(false);
+            setRicViewOpen(false);
+            setPickingGroundStation(true);
+          }}
+          onJumpToPass={(pass: PassPrediction, st: GroundStation) => {
+            setGroundStation(st);
+            setPassModalOpen(false);
+            setRicViewOpen(false);
+            const matched = objectsById.get(pass.satId) ?? null;
+            if (matched) {
+              setSelectedConj(null);
+              setSelectedSat(matched);
+            }
+            jumpClock(new Date(pass.maxElMs));
+            setWarp(5);
+            setIsPlaying(true);
+            setFlyNonce((n) => n + 1);
+          }}
+          onClose={() => setPassModalOpen(false)}
         />
       ) : null}
     </div>

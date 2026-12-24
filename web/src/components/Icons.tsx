@@ -164,3 +164,23 @@ export function IconFocus({ size = 14, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconPin({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <path d="M8 14s4.5-3.8 4.5-7.4a4.5 4.5 0 1 0-9 0C3.5 10.2 8 14 8 14Z" />
+      <circle cx="8" cy="6.6" r="1.6" />
+    </svg>
+  );
+}
+
+export function IconCalendar({ size = 14, className }: IconProps) {
+  return (
+    <svg {...baseProps(size, className)}>
+      <rect x="2.2" y="3.2" width="11.6" height="10.6" rx="1.6" />
+      <line x1="2.2" y1="6.4" x2="13.8" y2="6.4" />
+      <line x1="5.2" y1="1.8" x2="5.2" y2="4.2" />
+      <line x1="10.8" y1="1.8" x2="10.8" y2="4.2" />
+    </svg>
+  );
+}

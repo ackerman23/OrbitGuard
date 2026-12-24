@@ -5,12 +5,14 @@ import type * as satellite from "satellite.js";
 import type {
   CatalogObject,
   ConjunctionCandidate,
+  GroundStation,
   HoveredSatInfo,
   LiveTelemetry,
   OemDivergenceTelemetry,
   OemOverlayState,
   OrbitFrame,
 } from "../types";
+import { latLonToSceneEcef, sceneEcefToLatLon } from "../lib/passUtils";
 import {
   computeGmst,
   computeHorizonHalfAngleRad,
@@ -41,10 +43,13 @@ interface OrbitalGlobeProps {
   selectedId: string | null;
   selectedConjunction: ConjunctionCandidate | null;
   oemOverlay?: OemOverlayState | null;
+  groundStation?: GroundStation | null;
+  pickingGroundStation?: boolean;
   flyNonce: number;
   resetViewNonce: number;
   onSelectObject: (obj: CatalogObject | null) => void;
   onHoverObject?: (info: HoveredSatInfo | null) => void;
+  onPickGroundStation?: (latDeg: number, lonDeg: number) => void;
   onTelemetryUpdate: (telemetry: LiveTelemetry | null) => void;
   onOemDivergenceUpdate?: (telemetry: OemDivergenceTelemetry | null) => void;
 }
@@ -212,10 +217,13 @@ export function OrbitalGlobe({
   selectedId,
   selectedConjunction,
   oemOverlay = null,
+  groundStation = null,
+  pickingGroundStation = false,
   flyNonce,
   resetViewNonce,
   onSelectObject,
   onHoverObject,
+  onPickGroundStation,
   onTelemetryUpdate,
   onOemDivergenceUpdate,
 }: OrbitalGlobeProps) {
@@ -223,6 +231,8 @@ export function OrbitalGlobe({
   const selectedIdRef = useRef<string | null>(selectedId);
   const selectedConjRef = useRef<ConjunctionCandidate | null>(selectedConjunction);
   const oemOverlayRef = useRef<OemOverlayState | null>(oemOverlay);
+  const groundStationRef = useRef<GroundStation | null>(groundStation);
+  const pickingGroundRef = useRef<boolean>(pickingGroundStation);
   const visibleIdsRef = useRef<Set<string> | null>(visibleIds);
   const frameRef = useRef<OrbitFrame>(frame);
   const followRef = useRef<boolean>(followFocus);
@@ -230,6 +240,7 @@ export function OrbitalGlobe({
   const resetNonceRef = useRef<number>(resetViewNonce);
   const onSelectRef = useRef(onSelectObject);
   const onHoverRef = useRef(onHoverObject);
+  const onPickGroundRef = useRef(onPickGroundStation);
   const onTelemetryRef = useRef(onTelemetryUpdate);
   const onOemDivRef = useRef(onOemDivergenceUpdate);
   const colorDirtyRef = useRef(true);
@@ -245,6 +256,8 @@ export function OrbitalGlobe({
   selectedIdRef.current = selectedId;
   selectedConjRef.current = selectedConjunction;
   oemOverlayRef.current = oemOverlay;
+  groundStationRef.current = groundStation;
+  pickingGroundRef.current = pickingGroundStation;
   visibleIdsRef.current = visibleIds;
   frameRef.current = frame;
   followRef.current = followFocus;
@@ -252,6 +265,7 @@ export function OrbitalGlobe({
   resetNonceRef.current = resetViewNonce;
   onSelectRef.current = onSelectObject;
   onHoverRef.current = onHoverObject;
+  onPickGroundRef.current = onPickGroundStation;
   onTelemetryRef.current = onTelemetryUpdate;
   onOemDivRef.current = onOemDivergenceUpdate;
 
@@ -492,7 +506,8 @@ export function OrbitalGlobe({
       roughness: 0.94,
       metalness: 0.0,
     });
-    earthGroup.add(new THREE.Mesh(earthGeo, earthMat));
+    const earthMesh = new THREE.Mesh(earthGeo, earthMat);
+    earthGroup.add(earthMesh);
 
     // NASA Black Marble city lights blended smoothly across the solar terminator
     const nightGeo = new THREE.SphereGeometry(1.0012, 72, 54);
@@ -776,6 +791,38 @@ export function OrbitalGlobe({
     groundTrackLine.visible = false;
     surfaceOverlayGroup.add(groundTrackLine);
 
+    // Ground station pin & surface ring (locked to Earth continents in ECEF and ECI)
+    const stationPinGeo = new THREE.SphereGeometry(0.013, 14, 14);
+    const stationPinMat = new THREE.MeshBasicMaterial({ color: "#34d399" });
+    const stationPinMesh = new THREE.Mesh(stationPinGeo, stationPinMat);
+    stationPinMesh.visible = false;
+    surfaceOverlayGroup.add(stationPinMesh);
+
+    const stationRingGeo = new THREE.RingGeometry(0.02, 0.028, 32);
+    const stationRingMat = new THREE.MeshBasicMaterial({
+      color: "#34d399",
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const stationRingMesh = new THREE.Mesh(stationRingGeo, stationRingMat);
+    stationRingMesh.visible = false;
+    surfaceOverlayGroup.add(stationRingMesh);
+
+    // Live ground-station-to-spacecraft line-of-sight beam
+    const losGeo = new THREE.BufferGeometry();
+    losGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+    const losMat = new THREE.LineBasicMaterial({
+      color: "#34d399",
+      transparent: true,
+      opacity: 0.9,
+    });
+    const losLine = new THREE.Line(losGeo, losMat);
+    losLine.visible = false;
+    losLine.frustumCulled = false;
+    scene.add(losLine);
+
     // Live horizon visibility footprint ring, translucent surface cap, and subtle coverage cone
     const footprintRingGeo = new THREE.BufferGeometry();
     footprintRingGeo.setAttribute(
@@ -941,7 +988,27 @@ export function OrbitalGlobe({
 
     const handlePointerUp = (e: PointerEvent) => {
       const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-      if (moved > 5 || sats.length === 0) return;
+      if (moved > 5) return;
+
+      if (pickingGroundRef.current && onPickGroundRef.current) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, camera);
+        const hits = raycaster.intersectObject(earthMesh, false);
+        if (hits.length > 0) {
+          const hitPt = hits[0].point.clone();
+          if (frameRef.current === "eci") {
+            const g = computeGmst(simTimeRef.current);
+            hitPt.applyAxisAngle(_worldUp, -g);
+          }
+          const { latDeg, lonDeg } = sceneEcefToLatLon(hitPt.x, hitPt.y, hitPt.z);
+          onPickGroundRef.current(latDeg, lonDeg);
+          return;
+        }
+      }
+
+      if (sats.length === 0) return;
 
       const hit = pickFleetAtClient(e.clientX, e.clientY);
       if (hit) {
@@ -980,6 +1047,10 @@ export function OrbitalGlobe({
     const nextVecB = new THREE.Vector3();
     const nadirSurface = new THREE.Vector3();
     const desiredTarget = new THREE.Vector3();
+    const stationWorldPos = new THREE.Vector3();
+    const stationNormal = new THREE.Vector3();
+    const losDelta = new THREE.Vector3();
+    let lastStationKey = "";
 
     const animate = (nowMs: number) => {
       rafId = window.requestAnimationFrame(animate);
@@ -1337,6 +1408,52 @@ export function OrbitalGlobe({
         coverageConeMesh.visible = false;
       }
 
+      // Ground station pin & live line-of-sight beam
+      const curStation = groundStationRef.current;
+      if (curStation) {
+        const stKey = `${curStation.latDeg.toFixed(4)}:${curStation.lonDeg.toFixed(4)}`;
+        const [sx, sy, sz] = latLonToSceneEcef(curStation.latDeg, curStation.lonDeg, 1.005);
+        if (stKey !== lastStationKey) {
+          lastStationKey = stKey;
+          stationPinMesh.position.set(sx, sy, sz);
+          stationRingMesh.position.set(sx * 1.001, sy * 1.001, sz * 1.001);
+          stationRingMesh.lookAt(sx * 2, sy * 2, sz * 2);
+        }
+        stationPinMesh.visible = true;
+        stationRingMesh.visible = true;
+        const ringPulse = prefersReducedMotion ? 1.0 : 1.0 + 0.16 * Math.sin(nowMs * 0.004);
+        stationRingMesh.scale.setScalar(ringPulse);
+
+        if (focusStateA) {
+          stationWorldPos.set(sx, sy, sz);
+          if (curFrame === "eci") {
+            stationWorldPos.applyAxisAngle(_worldUp, gmst);
+          }
+          stationNormal.copy(stationWorldPos).normalize();
+          losDelta.set(
+            focusStateA.x - stationWorldPos.x,
+            focusStateA.y - stationWorldPos.y,
+            focusStateA.z - stationWorldPos.z,
+          );
+          if (losDelta.dot(stationNormal) > 0) {
+            const losAttr = losGeo.attributes.position as THREE.BufferAttribute;
+            losAttr.setXYZ(0, stationWorldPos.x, stationWorldPos.y, stationWorldPos.z);
+            losAttr.setXYZ(1, focusStateA.x, focusStateA.y, focusStateA.z);
+            losAttr.needsUpdate = true;
+            losLine.visible = true;
+          } else {
+            losLine.visible = false;
+          }
+        } else {
+          losLine.visible = false;
+        }
+      } else {
+        stationPinMesh.visible = false;
+        stationRingMesh.visible = false;
+        losLine.visible = false;
+        lastStationKey = "";
+      }
+
       const orbitBucket = Math.floor(simDate.getTime() / 30_000);
       if (primarySat && primarySr) {
         const keyA = `${primarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}:${curFrame}`;
@@ -1602,6 +1719,12 @@ export function OrbitalGlobe({
       subSatMat.dispose();
       groundTrackGeo.dispose();
       groundTrackMat.dispose();
+      stationPinGeo.dispose();
+      stationPinMat.dispose();
+      stationRingGeo.dispose();
+      stationRingMat.dispose();
+      losGeo.dispose();
+      losMat.dispose();
       footprintRingGeo.dispose();
       footprintRingMat.dispose();
       footprintCapGeo.dispose();
@@ -1627,6 +1750,7 @@ export function OrbitalGlobe({
     <div
       ref={containerRef}
       className="globe-canvas"
+      data-picking={pickingGroundStation ? "true" : undefined}
       role="application"
       aria-label="Interactive 3D orbital globe (drag to rotate, scroll to zoom, click markers to inspect)"
     />

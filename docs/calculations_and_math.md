@@ -213,7 +213,28 @@ In the browser (`web/src/lib/orbitMath.ts` and `web/src/scene/OrbitalGlobe.tsx`)
 
 ---
 
-## 11. Memory & Runtime Scaling
+## 11. Ground-Station Pass Prediction, Doppler Shift & Visibility (`v2.2`)
+
+The browser pass predictor (`web/src/workers/analysisWorker.ts`) runs in a dedicated off-main-thread Web Worker so heavy multi-day pass searches never stall the 60 FPS globe:
+
+1. **Topocentric look angles (SEZ frame):** For a ground station at geodetic $(\phi, \lambda, h_{\text{obs}})$, each propagated ECI state is rotated into ECEF via GMST (`eciToEcf`) and transformed to topocentric azimuth $\text{Az}$, elevation $\text{El}$, and slant range $\rho$ (`ecfToLookAngles`).
+2. **AOS / MAX EL / LOS refinement:** After a coarse scan (30 s for 24–72 h, 45 s for 7-day multi-satellite schedules), each crossing of the elevation mask $\text{El}_{\min}$ (default $10^\circ$) is refined with 10-step bisection (~0.03 s precision) for AOS and LOS, and peak elevation inside $[t_{\text{AOS}}, t_{\text{LOS}}]$ is refined with 14-step golden-section search.
+3. **Range-rate & RF Doppler shift:** Slant range rate is estimated by central finite differences around AOS and LOS:
+
+   $$\dot{\rho}(t) \approx \frac{\rho(t + 1\text{ s}) - \rho(t - 1\text{ s})}{2}, \qquad \frac{\Delta f}{f_0} = -\frac{\dot{\rho}}{c}$$
+
+   where $c = 299{,}792.458\text{ km/s}$. At 437 MHz (UHF CubeSat band), a typical LEO pass produces roughly $\pm 9\text{–}11\text{ kHz}$ of peak Doppler shift.
+4. **Naked-eye twilight visibility:** At $t_{\text{MAX}}$, I compute the low-precision Meeus Solar ECI unit vector $\hat{\mathbf{s}}$ (accurate to $< 0.01^\circ$). A pass is flagged as naked-eye visible when:
+   - The observer is in civil twilight or darkness: $\text{El}_\odot = \arcsin(\hat{\mathbf{u}}_{\text{obs,ECI}} \cdot \hat{\mathbf{s}}) < -6^\circ$, **and**
+   - The satellite is sunlit outside Earth's cylindrical shadow cone: either $\mathbf{r}_{\text{sat}} \cdot \hat{\mathbf{s}} > 0$ (dayside) or the perpendicular distance to the shadow axis satisfies $\sqrt{\|\mathbf{r}_{\text{sat}}\|^2 - (\mathbf{r}_{\text{sat}} \cdot \hat{\mathbf{s}})^2} > R_E$.
+
+*References:*
+- Vallado, D. A. (2013), *Fundamentals of Astrodynamics and Applications*, 4th ed., Ch. 4 (Topocentric Horizon Coordinates) & Ch. 5 (Eclipse / Cylindrical Shadow).
+- Meeus, J. (1998), *Astronomical Algorithms*, 2nd ed., Ch. 25 (Low-Precision Solar Coordinates).
+
+---
+
+## 12. Memory & Runtime Scaling
 
 Storing propagated `float64` (`8 B`) state arrays `R, V` of shape `(N, T, 3)` takes:
 

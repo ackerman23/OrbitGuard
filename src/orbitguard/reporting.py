@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import csv
+import importlib.metadata
 import json
 import logging
+import platform
 import statistics
+import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,6 +80,24 @@ def _normalize_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _runtime_python_version() -> str:
+    return f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+
+
+def _runtime_platform() -> str:
+    return f"{platform.system()}-{platform.machine()}"
+
+
+def _runtime_library_versions() -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for pkg in ("numpy", "scipy", "sgp4", "pydantic"):
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return versions
+
+
 class RunSummary(BaseModel):
     """Reproducible diagnostics and provenance summary for a screening run."""
 
@@ -116,6 +137,11 @@ class RunSummary(BaseModel):
     TOTAL_PROPAGATIONS: int = Field(ge=0)
     WALL_TIME_S: float = Field(ge=0.0)
     PEAK_RSS_MB: float = Field(ge=0.0)
+    PYTHON_VERSION: str = Field(default_factory=_runtime_python_version)
+    LIBRARY_VERSIONS: dict[str, str] = Field(default_factory=_runtime_library_versions)
+    PLATFORM: str = Field(default_factory=_runtime_platform)
+    CHUNK_HOURS: float | None = Field(default=None, gt=0.0)
+    CHECKSUM_VERIFIED: bool | None = None
 
     @field_validator("CREATION_DATE", "WINDOW_START_UTC", "WINDOW_END_UTC", mode="after")
     @classmethod
@@ -160,6 +186,8 @@ def build_run_summary(
     creation_date: datetime | None = None,
     propagator_name: str = "SGP4_WGS72",
     maneuver_flagged_objects: int = 0,
+    chunk_hours: float | None = None,
+    checksum_verified: bool | None = None,
 ) -> RunSummary:
     """Build a validated RunSummary from ScreeningStats, ScreeningConfig, and candidates."""
     created_utc = _normalize_utc(creation_date) if creation_date is not None else datetime.now(UTC)
@@ -193,6 +221,8 @@ def build_run_summary(
         TOTAL_PROPAGATIONS=stats.total_propagations,
         WALL_TIME_S=stats.wall_time_s,
         PEAK_RSS_MB=stats.peak_rss_mb,
+        CHUNK_HOURS=chunk_hours,
+        CHECKSUM_VERIFIED=checksum_verified,
     )
 
 
@@ -205,6 +235,8 @@ def build_screening_report(
     creation_date: datetime | None = None,
     propagator_name: str = "SGP4_WGS72",
     maneuver_flagged_objects: int = 0,
+    chunk_hours: float | None = None,
+    checksum_verified: bool | None = None,
 ) -> ScreeningReport:
     """Assemble a deterministically ordered ScreeningReport ready for JSON export."""
     ordered = sort_candidates(candidates)
@@ -216,6 +248,8 @@ def build_screening_report(
         creation_date=creation_date,
         propagator_name=propagator_name,
         maneuver_flagged_objects=maneuver_flagged_objects,
+        chunk_hours=chunk_hours,
+        checksum_verified=checksum_verified,
     )
     return ScreeningReport(SUMMARY=summary, CANDIDATES=ordered)
 

@@ -405,6 +405,8 @@ def export_web_bundle(
             config,
             catalog_sha256=catalog_sha256,
             creation_date=creation_utc,
+            chunk_hours=chunk_hours,
+            checksum_verified=verify_checksum,
         )
 
         rp_all, ra_all = compute_apsis_bounds(records)

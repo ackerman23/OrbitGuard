@@ -28,6 +28,8 @@ DEFAULT_CACHE_TTL_HOURS = 2.0
 DEFAULT_USER_AGENT = f"OrbitGuard/{__version__} (+https://github.com/ackerman23/OrbitGuard)"
 DEFAULT_MANEUVER_DELTA_A_KM = 0.5
 DEFAULT_MANEUVER_DELTA_N_REV_DAY = 0.001
+DEFAULT_MAX_CATALOG_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap
+DEFAULT_MAX_CATALOG_RECORDS = 250_000
 
 CatalogFormat = Literal["json", "csv"]
 
@@ -116,8 +118,14 @@ def parse_omm_bytes(
     *,
     ref_time: datetime | None = None,
     max_element_age_days: float = 7.0,
+    max_bytes: int = DEFAULT_MAX_CATALOG_BYTES,
+    max_records: int = DEFAULT_MAX_CATALOG_RECORDS,
 ) -> CatalogLoadResult:
     """Parse raw OMM JSON or CSV bytes into validated OMMRecord objects (sgp4-free)."""
+    if len(raw_bytes) > max_bytes:
+        msg = f"Catalog payload size {len(raw_bytes)} bytes exceeds limit of {max_bytes} bytes"
+        raise SnapshotLoadError(msg)
+
     digest = sha256_bytes(raw_bytes)
     text = raw_bytes.decode("utf-8-sig")
 
@@ -131,13 +139,21 @@ def parse_omm_bytes(
         if not isinstance(decoded, list):
             msg = "Expected OMM JSON payload to be a JSON array of records"
             raise SnapshotLoadError(msg)
+        if len(decoded) > max_records:
+            msg = f"Catalog record count {len(decoded)} exceeds limit of {max_records}"
+            raise SnapshotLoadError(msg)
         raw_rows = decoded
     elif fmt == "csv":
         reader = csv.DictReader(io.StringIO(text))
         if reader.fieldnames is None:
             msg = "Empty or headerless OMM CSV payload"
             raise SnapshotLoadError(msg)
-        raw_rows = [dict(row) for row in reader]
+        raw_rows = []
+        for csv_row in reader:
+            if len(raw_rows) >= max_records:
+                msg = f"Catalog CSV row count exceeds limit of {max_records}"
+                raise SnapshotLoadError(msg)
+            raw_rows.append(dict(csv_row))
     else:
         msg = f"Unsupported OMM format: {fmt!r}"
         raise ValueError(msg)
@@ -270,6 +286,8 @@ def load_snapshot(
     ref_time: datetime | None = None,
     max_element_age_days: float = 7.0,
     verify_checksum: bool = True,
+    max_bytes: int = DEFAULT_MAX_CATALOG_BYTES,
+    max_records: int = DEFAULT_MAX_CATALOG_RECORDS,
 ) -> CatalogLoadResult:
     """Load an immutable snapshot directory (raw.* + manifest.json) or direct OMM JSON/CSV file."""
     target = Path(path)
@@ -295,6 +313,14 @@ def load_snapshot(
             msg = f"Snapshot directory missing {raw_path.name}: {target}"
             raise SnapshotLoadError(msg)
 
+        file_size = raw_path.stat().st_size
+        if file_size > max_bytes:
+            msg = (
+                f"Snapshot file {raw_path} size {file_size} bytes "
+                f"exceeds limit of {max_bytes} bytes"
+            )
+            raise SnapshotLoadError(msg)
+
         raw_bytes = raw_path.read_bytes()
         actual_sha = sha256_bytes(raw_bytes)
         if verify_checksum and actual_sha != manifest.sha256:
@@ -306,6 +332,8 @@ def load_snapshot(
             fmt=manifest.format,
             ref_time=ref_time,
             max_element_age_days=max_element_age_days,
+            max_bytes=max_bytes,
+            max_records=max_records,
         )
         return CatalogLoadResult(
             records=parsed.records,
@@ -320,12 +348,18 @@ def load_snapshot(
     if suffix not in ("json", "csv"):
         msg = f"Unsupported direct catalog file extension '.{suffix}'; expected .json or .csv"
         raise SnapshotLoadError(msg)
+    file_size = target.stat().st_size
+    if file_size > max_bytes:
+        msg = f"Catalog file {target} size {file_size} bytes exceeds limit of {max_bytes} bytes"
+        raise SnapshotLoadError(msg)
     fmt: CatalogFormat = "json" if suffix == "json" else "csv"
     return parse_omm_bytes(
         target.read_bytes(),
         fmt=fmt,
         ref_time=ref_time,
         max_element_age_days=max_element_age_days,
+        max_bytes=max_bytes,
+        max_records=max_records,
     )
 
 

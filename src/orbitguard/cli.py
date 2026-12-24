@@ -571,6 +571,9 @@ def screen(
             v_rel_max_kms=v_rel_max,
             shell_margin_km=shell_margin,
             max_element_age_days=max_age_days,
+            hbr_km=hbr_km,
+            maneuver_delta_a_km=maneuver_delta_a_km,
+            maneuver_delta_n_rev_day=maneuver_delta_n,
         )
     except ValidationError as exc:
         first = exc.errors()[0]
@@ -669,6 +672,7 @@ def screen(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
     if watch_ids is not None:
+        config = config.model_copy(update={"primary_ids": tuple(sorted(watch_ids))})
         primary_indices = [
             idx
             for idx, rec in enumerate(all_records)
@@ -708,6 +712,8 @@ def screen(
         creation_date=creation_utc,
         propagator_name=propagator_name,
         maneuver_flagged_objects=len(maneuver_jumps),
+        chunk_hours=chunk_hours,
+        checksum_verified=not no_verify_checksum,
     )
 
     if out_json is not None:

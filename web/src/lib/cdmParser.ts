@@ -1,5 +1,8 @@
 import { computePc2d3x3 } from "./bplanePc";
 
+export const MAX_CDM_BYTES = 5 * 1024 * 1024; // 5 MiB safety cap
+export const MAX_CDM_LINES = 50_000;
+
 export interface CdmObjectData {
   name: string;
   designator: string;
@@ -254,9 +257,20 @@ function parseCdmKvn(text: string): ParsedCdm {
 /**
  * Parse a CCSDS 508.0-B-1 CDM in either KVN or XML format (100% client-side).
  */
-export function parseCdm(rawText: string): ParsedCdm {
+export function parseCdm(
+  rawText: string,
+  limits: { maxBytes?: number; maxLines?: number } = {},
+): ParsedCdm {
+  const maxBytes = limits.maxBytes ?? MAX_CDM_BYTES;
+  const maxLines = limits.maxLines ?? MAX_CDM_LINES;
+  if (rawText.length > maxBytes) {
+    throw new Error(`CDM input exceeds size limit of ${maxBytes} characters.`);
+  }
   const trimmed = rawText.trim();
   if (!trimmed) throw new Error("CDM input is empty.");
+  if (trimmed.split(/\r?\n/).length > maxLines) {
+    throw new Error(`CDM input exceeds line limit of ${maxLines} lines.`);
+  }
   if (trimmed.startsWith("<")) {
     return parseCdmXml(trimmed);
   }

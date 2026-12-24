@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { computeAlfanoPcMaxUnbounded, computePc2dPrincipal } from "../src/lib/bplanePc";
+import { computeCdmPc, parseCdm, SAMPLE_CCSDS_CDM_KVN } from "../src/lib/cdmParser";
+import { interpolateOemEci, parseCcsdsOem } from "../src/lib/oemParser";
+
+interface CaraCase {
+  name: string;
+  xM: number;
+  yM: number;
+  sigmaX: number;
+  sigmaY: number;
+  hbr: number;
+  pyPc: number;
+  pyPcMax: number;
+}
+
+// Reference values computed by src/orbitguard/risk.py (CARA benchmark suite cara_01..cara_08)
+const CARA_CASES: CaraCase[] = [
+  {
+    name: "cara_01_nominal_leo_moderate_ar",
+    xM: 0.1,
+    yM: 0.05,
+    sigmaX: 0.25,
+    sigmaY: 0.05,
+    hbr: 0.02,
+    pyPc: 8.950032334769e-3,
+    pyPcMax: 8.65710794774e-2,
+  },
+  {
+    name: "cara_02_high_ar_50to1_intrack",
+    xM: 0.5,
+    yM: 0.02,
+    sigmaX: 1.0,
+    sigmaY: 0.02,
+    hbr: 0.015,
+    pyPc: 3.001737292043e-3,
+    pyPcMax: 1.450664292553e-2,
+  },
+  {
+    name: "cara_03_extreme_ar_200to1_leo",
+    xM: 1.2,
+    yM: 0.005,
+    sigmaX: 2.0,
+    sigmaY: 0.01,
+    hbr: 0.01,
+    pyPc: 1.684136812302e-3,
+    pyPcMax: 4.032810401986e-3,
+  },
+  {
+    name: "cara_04_headon_zero_miss_anisotropic",
+    xM: 0.0,
+    yM: 0.0,
+    sigmaX: 0.4,
+    sigmaY: 0.04,
+    hbr: 0.025,
+    pyPc: 1.861307717791e-2,
+    pyPcMax: 1.0,
+  },
+  {
+    name: "cara_05_grazing_hbr_boundary",
+    xM: 0.02,
+    yM: 0.0,
+    sigmaX: 0.05,
+    sigmaY: 0.01,
+    hbr: 0.02,
+    pyPc: 2.441192382077e-1,
+    pyPcMax: 1.0,
+  },
+  {
+    name: "cara_06_large_hbr_iss_station",
+    xM: 0.08,
+    yM: 0.015,
+    sigmaX: 0.3,
+    sigmaY: 0.03,
+    hbr: 0.06,
+    pyPc: 1.232551054057e-1,
+    pyPcMax: 3.584037321272e-1,
+  },
+  {
+    name: "cara_07_low_prob_deep_tail",
+    xM: 1.5,
+    yM: 0.1,
+    sigmaX: 0.35,
+    sigmaY: 0.025,
+    hbr: 0.01,
+    pyPc: 2.607207711616e-10,
+    pyPcMax: 3.219130634217e-3,
+  },
+  {
+    name: "cara_08_geo_large_cov_dilution",
+    xM: 2.0,
+    yM: 0.5,
+    sigmaX: 10.0,
+    sigmaY: 2.0,
+    hbr: 0.025,
+    pyPc: 1.484410972784e-5,
+    pyPcMax: 5.868652092585e-3,
+  },
+];
+
+test("bplanePc.ts matches Python risk.py across CARA cara_01..cara_08", () => {
+  for (const c of CARA_CASES) {
+    const tsPc = computePc2dPrincipal(c.xM, c.yM, c.sigmaX, c.sigmaY, c.hbr);
+    const relErrPc = Math.abs(tsPc - c.pyPc) / Math.max(c.pyPc, 1e-15);
+    assert.ok(
+      relErrPc < 1e-4,
+      `${c.name}: TS Pc=${tsPc} vs Python Pc=${c.pyPc} (relErr=${relErrPc})`,
+    );
+
+    const miss = Math.hypot(c.xM, c.yM);
+    const tsPcMax = computeAlfanoPcMaxUnbounded(miss, c.hbr);
+    const relErrMax = Math.abs(tsPcMax - c.pyPcMax) / Math.max(c.pyPcMax, 1e-15);
+    assert.ok(
+      relErrMax < 1e-5,
+      `${c.name}: TS Pc_max=${tsPcMax} vs Python Pc_max=${c.pyPcMax} (relErr=${relErrMax})`,
+    );
+    assert.ok(tsPcMax + 1e-12 >= tsPc, `${c.name}: Pc_max (${tsPcMax}) < Pc (${tsPc})`);
+  }
+});
+
+test("cdmParser parses sample KVN, computes finite Pc, and enforces size/line caps", () => {
+  const cdm = parseCdm(SAMPLE_CCSDS_CDM_KVN);
+  assert.equal(cdm.object1.designator, "25544");
+  assert.equal(cdm.object2.designator, "49863");
+  const pc = computeCdmPc(cdm, 20);
+  assert.ok(Number.isFinite(pc) && pc > 0 && pc < 1, `Unexpected CDM Pc=${pc}`);
+
+  assert.throws(() => parseCdm(SAMPLE_CCSDS_CDM_KVN, { maxBytes: 50 }), /size limit/);
+  assert.throws(() => parseCdm(SAMPLE_CCSDS_CDM_KVN, { maxLines: 5 }), /line limit/);
+});
+
+test("oemParser parses KVN states, interpolates midpoint, and enforces size/state caps", () => {
+  const oemText = [
+    "CCSDS_OEM_VERS = 2.0",
+    "META_START",
+    "OBJECT_NAME = TESTSAT",
+    "OBJECT_ID = 2026-001A",
+    "REF_FRAME = EME2000",
+    "META_STOP",
+    "2026-03-01T00:00:00.000 7000.0 0.0 0.0 0.0 7.5 0.0",
+    "2026-03-01T00:01:00.000 6990.0 450.0 0.0 -0.3 7.49 0.0",
+    "2026-03-01T00:02:00.000 6960.0 899.0 0.0 -0.6 7.47 0.0",
+  ].join("\n");
+
+  const parsed = parseCcsdsOem(oemText);
+  assert.equal(parsed.objectName, "TESTSAT");
+  assert.equal(parsed.states.length, 3);
+  const mid = interpolateOemEci(parsed, new Date("2026-03-01T00:00:30.000Z"));
+  assert.ok(mid !== null && Math.abs(mid.y - 225) < 5);
+
+  assert.throws(() => parseCcsdsOem(oemText, { maxBytes: 64 }), /size limit/);
+  assert.throws(() => parseCcsdsOem(oemText, { maxStates: 2 }), /state vector limit/);
+});

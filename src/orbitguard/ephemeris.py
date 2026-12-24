@@ -15,6 +15,8 @@ from orbitguard.models import CovarianceMatrix, EphemerisSegment, EphemerisState
 logger = logging.getLogger(__name__)
 
 SUPPORTED_EPHEMERIS_SUFFIXES: frozenset[str] = frozenset({".oem", ".ocm", ".txt", ".e"})
+DEFAULT_MAX_EPHEMERIS_BYTES: int = 50 * 1024 * 1024  # 50 MiB safety cap
+DEFAULT_MAX_EPHEMERIS_ROWS: int = 500_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,9 +208,20 @@ def _build_segment(
         raise EphemerisParseError(msg) from exc
 
 
-def parse_oem_text(text: str) -> list[EphemerisSegment]:
+def parse_oem_text(
+    text: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_EPHEMERIS_BYTES,
+    max_rows: int = DEFAULT_MAX_EPHEMERIS_ROWS,
+) -> list[EphemerisSegment]:
     """Parse a CCSDS OEM KVN text payload into validated EphemerisSegment objects."""
+    if len(text.encode("utf-8")) > max_bytes:
+        msg = f"OEM payload exceeds size limit of {max_bytes} bytes"
+        raise EphemerisParseError(msg)
     lines = text.splitlines()
+    if len(lines) > max_rows:
+        msg = f"OEM payload line count {len(lines)} exceeds limit of {max_rows}"
+        raise EphemerisParseError(msg)
     segments: list[EphemerisSegment] = []
 
     mode = "HEADER"
@@ -338,9 +351,20 @@ def parse_oem_text(text: str) -> list[EphemerisSegment]:
     return segments
 
 
-def parse_ocm_text(text: str) -> list[EphemerisSegment]:
+def parse_ocm_text(
+    text: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_EPHEMERIS_BYTES,
+    max_rows: int = DEFAULT_MAX_EPHEMERIS_ROWS,
+) -> list[EphemerisSegment]:
     """Parse a CCSDS OCM KVN text payload (TRAJ and optional COV blocks) into EphemerisSegments."""
+    if len(text.encode("utf-8")) > max_bytes:
+        msg = f"OCM payload exceeds size limit of {max_bytes} bytes"
+        raise EphemerisParseError(msg)
     lines = text.splitlines()
+    if len(lines) > max_rows:
+        msg = f"OCM payload line count {len(lines)} exceeds limit of {max_rows}"
+        raise EphemerisParseError(msg)
 
     mode = "HEADER"
     global_meta: dict[str, str] = {}
@@ -555,31 +579,55 @@ def parse_ocm_text(text: str) -> list[EphemerisSegment]:
     return segments
 
 
-def parse_ephemeris_text(text: str) -> list[EphemerisSegment]:
+def parse_ephemeris_text(
+    text: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_EPHEMERIS_BYTES,
+    max_rows: int = DEFAULT_MAX_EPHEMERIS_ROWS,
+) -> list[EphemerisSegment]:
     """Auto-detect CCSDS OEM vs OCM KVN format and parse into EphemerisSegment objects."""
+    if len(text.encode("utf-8")) > max_bytes:
+        msg = f"Ephemeris payload exceeds size limit of {max_bytes} bytes"
+        raise EphemerisParseError(msg)
     for raw_line in text.splitlines():
         line = raw_line.strip().upper()
         if not line or line.startswith("COMMENT"):
             continue
         if line.startswith("CCSDS_OEM_VERS"):
-            return parse_oem_text(text)
+            return parse_oem_text(text, max_bytes=max_bytes, max_rows=max_rows)
         if line.startswith("CCSDS_OCM_VERS"):
-            return parse_ocm_text(text)
+            return parse_ocm_text(text, max_bytes=max_bytes, max_rows=max_rows)
         break
     msg = "Unrecognized ephemeris header; expected CCSDS_OEM_VERS or CCSDS_OCM_VERS"
     raise EphemerisParseError(msg)
 
 
-def load_ephemeris_file(path: Path | str) -> list[EphemerisSegment]:
+def load_ephemeris_file(
+    path: Path | str,
+    *,
+    max_bytes: int = DEFAULT_MAX_EPHEMERIS_BYTES,
+    max_rows: int = DEFAULT_MAX_EPHEMERIS_ROWS,
+) -> list[EphemerisSegment]:
     """Read and parse a local CCSDS OEM or OCM KVN file."""
     target = Path(path)
     if not target.is_file():
         msg = f"Ephemeris file does not exist: {target}"
         raise EphemerisParseError(msg)
-    return parse_ephemeris_text(target.read_text(encoding="utf-8-sig"))
+    file_size = target.stat().st_size
+    if file_size > max_bytes:
+        msg = f"Ephemeris file {target} size {file_size} bytes exceeds limit of {max_bytes} bytes"
+        raise EphemerisParseError(msg)
+    return parse_ephemeris_text(
+        target.read_text(encoding="utf-8-sig"), max_bytes=max_bytes, max_rows=max_rows
+    )
 
 
-def load_ephemeris_path(path: Path | str) -> EphemerisLoadResult:
+def load_ephemeris_path(
+    path: Path | str,
+    *,
+    max_bytes: int = DEFAULT_MAX_EPHEMERIS_BYTES,
+    max_rows: int = DEFAULT_MAX_EPHEMERIS_ROWS,
+) -> EphemerisLoadResult:
     """Load a single CCSDS OEM/OCM file or a directory of OEM/OCM files with SHA-256 hash."""
     target = Path(path)
     if not target.exists():
@@ -587,8 +635,16 @@ def load_ephemeris_path(path: Path | str) -> EphemerisLoadResult:
         raise EphemerisParseError(msg)
 
     if target.is_file():
+        file_size = target.stat().st_size
+        if file_size > max_bytes:
+            msg = (
+                f"Ephemeris file {target} size {file_size} bytes exceeds limit of {max_bytes} bytes"
+            )
+            raise EphemerisParseError(msg)
         raw_bytes = target.read_bytes()
-        segments = parse_ephemeris_text(raw_bytes.decode("utf-8-sig"))
+        segments = parse_ephemeris_text(
+            raw_bytes.decode("utf-8-sig"), max_bytes=max_bytes, max_rows=max_rows
+        )
         digest = hashlib.sha256(raw_bytes).hexdigest()
         return EphemerisLoadResult(
             segments=segments,
@@ -610,10 +666,21 @@ def load_ephemeris_path(path: Path | str) -> EphemerisLoadResult:
         all_segments: list[EphemerisSegment] = []
         hasher = hashlib.sha256()
         for file_path in files:
+            file_size = file_path.stat().st_size
+            if file_size > max_bytes:
+                msg = (
+                    f"Ephemeris file {file_path} size {file_size} bytes exceeds "
+                    f"limit of {max_bytes} bytes"
+                )
+                raise EphemerisParseError(msg)
             raw_bytes = file_path.read_bytes()
             file_sha = hashlib.sha256(raw_bytes).hexdigest()
             hasher.update(f"{file_path.name}:{file_sha}\n".encode())
-            all_segments.extend(parse_ephemeris_text(raw_bytes.decode("utf-8-sig")))
+            all_segments.extend(
+                parse_ephemeris_text(
+                    raw_bytes.decode("utf-8-sig"), max_bytes=max_bytes, max_rows=max_rows
+                )
+            )
 
         logger.info(
             "Loaded %d ephemeris segment(s) from %d file(s) in %s",

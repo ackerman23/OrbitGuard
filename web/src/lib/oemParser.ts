@@ -2,11 +2,22 @@ import * as satellite from "satellite.js";
 import type { CatalogObject, OemDivergenceTelemetry, OrbitFrame, ParsedOem, OemStateRow } from "../types";
 import { computeGmst, EARTH_RADIUS_KM, initSatrec } from "./orbitMath";
 
+export const MAX_OEM_BYTES = 25 * 1024 * 1024; // 25 MiB safety cap
+export const MAX_OEM_STATES = 200_000;
+
 /**
  * Parse a CCSDS OEM 2.0 KVN text payload into sorted UTC state vectors (km, km/s).
  * Supports standard NASA JSC / SpaceX / NOAA TraCSS OEM files.
  */
-export function parseCcsdsOem(rawText: string): ParsedOem {
+export function parseCcsdsOem(
+  rawText: string,
+  limits: { maxBytes?: number; maxStates?: number } = {},
+): ParsedOem {
+  const maxBytes = limits.maxBytes ?? MAX_OEM_BYTES;
+  const maxStates = limits.maxStates ?? MAX_OEM_STATES;
+  if (rawText.length > maxBytes) {
+    throw new Error(`OEM input exceeds size limit of ${maxBytes} characters.`);
+  }
   const lines = rawText.split(/\r?\n/);
   let objectName = "OEM OBJECT";
   let objectId = "";
@@ -71,6 +82,9 @@ export function parseCcsdsOem(rawText: string): ParsedOem {
       !Number.isFinite(vz)
     ) {
       continue;
+    }
+    if (states.length >= maxStates) {
+      throw new Error(`OEM input exceeds state vector limit of ${maxStates}.`);
     }
     states.push({ tMs, x, y, z, vx, vy, vz });
   }

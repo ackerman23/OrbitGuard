@@ -117,18 +117,20 @@ export interface ConjunctionObjectSummary {
   OBJECT_DESIGNATOR: string;
   OBJECT_NAME: string;
   INTERNATIONAL_DESIGNATOR: string;
-  EPOCH?: string;
-  ELEMENT_EPOCH?: string;
+  EPOCH: string;
   ELEMENT_AGE_DAYS: number;
   STALE_WARNING: boolean;
   FRESHNESS_TIER?: "FRESH" | "MODERATE" | "AGING" | "STALE" | null;
   ESTIMATED_INTRACK_DRIFT_KM?: [number, number] | null;
   MANEUVER_FLAG?: boolean;
+  MANEUVER_DELTA_A_KM?: number | null;
+  MANEUVER_DELTA_N_REV_DAY?: number | null;
 }
 
 export interface ConjunctionCandidate {
   SCHEMA_VERSION: string;
   OPERATIONAL_STATUS: string;
+  ORIGINATOR?: string;
   CREATION_DATE: string;
   TCA: string;
   MISS_DISTANCE_KM: number;
@@ -153,14 +155,45 @@ export interface ConjunctionCandidate {
 }
 
 export interface ScreeningSummary {
-  ORBITGUARD_VERSION: string;
+  SCHEMA_VERSION: string;
   OPERATIONAL_STATUS: string;
-  CANDIDATES_FOUND: number;
-  OBJECTS_SCREENED: number;
+  ORBITGUARD_VERSION: string;
+  CREATION_DATE: string;
+  PROPAGATOR: string;
+  INPUT_CATALOG_SHA256: string;
+  CONFIG_SHA256: string;
+  WINDOW_START_UTC: string;
+  WINDOW_END_UTC: string;
+  COARSE_STEP_S: number;
+  SCREENING_THRESHOLD_KM: number;
+  COARSE_RADIUS_KM: number;
+  SHELL_MARGIN_KM: number;
+  NUM_OBJECTS: number;
+  NUM_EPOCHS: number;
+  TOTAL_PAIRS: number;
+  HOOTS_PAIRS_SURVIVING: number;
+  HOOTS_PAIRS_PRUNED: number;
+  COARSE_CANDIDATE_INTERVALS: number;
+  REFINED_ENCOUNTERS: number;
+  STALE_CANDIDATE_COUNT: number;
+  MANEUVER_FLAGGED_OBJECTS: number;
+  MANEUVER_CANDIDATE_COUNT: number;
+  ERRORED_GRID_STATES: number;
+  GRID_PROPAGATIONS: number;
+  REFINEMENT_PAIR_CALLS: number;
+  TOTAL_PROPAGATIONS: number;
   WALL_TIME_S: number;
+  PEAK_RSS_MB: number;
+  PYTHON_VERSION?: string;
+  LIBRARY_VERSIONS?: Record<string, string>;
+  PLATFORM?: string;
+  CHUNK_HOURS?: number | null;
+  CHECKSUM_VERIFIED?: boolean | null;
 }
 
 export interface ConjunctionReportBundle {
+  SCHEMA_VERSION?: string;
+  OPERATIONAL_STATUS?: string;
   SUMMARY: ScreeningSummary;
   CANDIDATES: ConjunctionCandidate[];
 }

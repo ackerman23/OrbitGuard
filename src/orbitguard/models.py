@@ -209,6 +209,12 @@ class ScreeningConfig(BaseSettings):
     curv_margin_km: float = Field(default=15.0, ge=0.0)
     shell_margin_km: float = Field(default=50.0, ge=0.0)
     max_element_age_days: float = Field(default=7.0, gt=0.0)
+    xtol_s: float = Field(default=1e-4, gt=0.0)
+    dedup_tol_s: float = Field(default=10.0, ge=0.0)
+    hbr_km: float | None = Field(default=None, gt=0.0)
+    primary_ids: tuple[str, ...] | None = None
+    maneuver_delta_a_km: float = Field(default=0.5, gt=0.0)
+    maneuver_delta_n_rev_day: float = Field(default=0.001, gt=0.0)
 
     @field_validator("t_start", "t_end", mode="after")
     @classmethod

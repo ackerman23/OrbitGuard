@@ -1,0 +1,591 @@
+{
+  "$defs": {
+    "ConjunctionCandidate": {
+      "description": "CCSDS 508.0-B-1-inspired non-operational conjunction screening record.",
+      "properties": {
+        "COLLISION_PROBABILITY": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Collision Probability"
+        },
+        "COMBINED_INTRACK_DRIFT_KM": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Combined Intrack Drift Km"
+        },
+        "CONFIG_SHA256": {
+          "minLength": 1,
+          "title": "Config Sha256",
+          "type": "string"
+        },
+        "COVARIANCE_SOURCE": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Covariance Source"
+        },
+        "CREATION_DATE": {
+          "format": "date-time",
+          "title": "Creation Date",
+          "type": "string"
+        },
+        "HBR_KM": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hbr Km"
+        },
+        "INPUT_CATALOG_SHA256": {
+          "minLength": 1,
+          "title": "Input Catalog Sha256",
+          "type": "string"
+        },
+        "MANEUVER_WARNING": {
+          "default": false,
+          "title": "Maneuver Warning",
+          "type": "boolean"
+        },
+        "MISS_DISTANCE_KM": {
+          "minimum": 0.0,
+          "title": "Miss Distance Km",
+          "type": "number"
+        },
+        "OBJECT1": {
+          "$ref": "#/$defs/ObjectSummary"
+        },
+        "OBJECT2": {
+          "$ref": "#/$defs/ObjectSummary"
+        },
+        "OPERATIONAL_STATUS": {
+          "const": "NON_OPERATIONAL_SCREENING_CANDIDATE",
+          "default": "NON_OPERATIONAL_SCREENING_CANDIDATE",
+          "title": "Operational Status",
+          "type": "string"
+        },
+        "ORIGINATOR": {
+          "default": "ORBITGUARD",
+          "title": "Originator",
+          "type": "string"
+        },
+        "PC_MAX": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pc Max"
+        },
+        "PROPAGATOR": {
+          "default": "SGP4_WGS72",
+          "title": "Propagator",
+          "type": "string"
+        },
+        "REF_FRAME": {
+          "const": "TEME",
+          "default": "TEME",
+          "title": "Ref Frame",
+          "type": "string"
+        },
+        "RELATIVE_POSITION_RIC_KM": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Relative Position Ric Km",
+          "type": "array"
+        },
+        "RELATIVE_POSITION_TEME_KM": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Relative Position Teme Km",
+          "type": "array"
+        },
+        "RELATIVE_SPEED_KMS": {
+          "minimum": 0.0,
+          "title": "Relative Speed Kms",
+          "type": "number"
+        },
+        "RELATIVE_VELOCITY_TEME_KMS": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Relative Velocity Teme Kms",
+          "type": "array"
+        },
+        "SCHEMA_VERSION": {
+          "const": "orbitguard-screening-v1",
+          "default": "orbitguard-screening-v1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "SCREENING_THRESHOLD_KM": {
+          "exclusiveMinimum": 0.0,
+          "title": "Screening Threshold Km",
+          "type": "number"
+        },
+        "TCA": {
+          "format": "date-time",
+          "title": "Tca",
+          "type": "string"
+        }
+      },
+      "required": [
+        "CREATION_DATE",
+        "SCREENING_THRESHOLD_KM",
+        "INPUT_CATALOG_SHA256",
+        "CONFIG_SHA256",
+        "TCA",
+        "MISS_DISTANCE_KM",
+        "RELATIVE_SPEED_KMS",
+        "RELATIVE_POSITION_TEME_KM",
+        "RELATIVE_VELOCITY_TEME_KMS",
+        "RELATIVE_POSITION_RIC_KM",
+        "OBJECT1",
+        "OBJECT2"
+      ],
+      "title": "ConjunctionCandidate",
+      "type": "object"
+    },
+    "ObjectSummary": {
+      "description": "Compact satellite metadata embedded in a ConjunctionCandidate.",
+      "properties": {
+        "ELEMENT_AGE_DAYS": {
+          "title": "Element Age Days",
+          "type": "number"
+        },
+        "EPOCH": {
+          "format": "date-time",
+          "title": "Epoch",
+          "type": "string"
+        },
+        "ESTIMATED_INTRACK_DRIFT_KM": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Estimated Intrack Drift Km"
+        },
+        "FRESHNESS_TIER": {
+          "anyOf": [
+            {
+              "enum": [
+                "FRESH",
+                "MODERATE",
+                "AGING",
+                "STALE"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Freshness Tier"
+        },
+        "INTERNATIONAL_DESIGNATOR": {
+          "default": "",
+          "title": "International Designator",
+          "type": "string"
+        },
+        "MANEUVER_DELTA_A_KM": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maneuver Delta A Km"
+        },
+        "MANEUVER_DELTA_N_REV_DAY": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maneuver Delta N Rev Day"
+        },
+        "MANEUVER_FLAG": {
+          "default": false,
+          "title": "Maneuver Flag",
+          "type": "boolean"
+        },
+        "OBJECT_DESIGNATOR": {
+          "minLength": 1,
+          "title": "Object Designator",
+          "type": "string"
+        },
+        "OBJECT_NAME": {
+          "minLength": 1,
+          "title": "Object Name",
+          "type": "string"
+        },
+        "STALE_WARNING": {
+          "title": "Stale Warning",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "OBJECT_DESIGNATOR",
+        "OBJECT_NAME",
+        "EPOCH",
+        "ELEMENT_AGE_DAYS",
+        "STALE_WARNING"
+      ],
+      "title": "ObjectSummary",
+      "type": "object"
+    },
+    "RunSummary": {
+      "description": "Reproducible diagnostics and provenance summary for a screening run.",
+      "properties": {
+        "CHECKSUM_VERIFIED": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checksum Verified"
+        },
+        "CHUNK_HOURS": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chunk Hours"
+        },
+        "COARSE_CANDIDATE_INTERVALS": {
+          "minimum": 0,
+          "title": "Coarse Candidate Intervals",
+          "type": "integer"
+        },
+        "COARSE_RADIUS_KM": {
+          "exclusiveMinimum": 0.0,
+          "title": "Coarse Radius Km",
+          "type": "number"
+        },
+        "COARSE_STEP_S": {
+          "exclusiveMinimum": 0.0,
+          "title": "Coarse Step S",
+          "type": "number"
+        },
+        "CONFIG_SHA256": {
+          "minLength": 1,
+          "title": "Config Sha256",
+          "type": "string"
+        },
+        "CREATION_DATE": {
+          "format": "date-time",
+          "title": "Creation Date",
+          "type": "string"
+        },
+        "ERRORED_GRID_STATES": {
+          "minimum": 0,
+          "title": "Errored Grid States",
+          "type": "integer"
+        },
+        "GRID_PROPAGATIONS": {
+          "minimum": 0,
+          "title": "Grid Propagations",
+          "type": "integer"
+        },
+        "HOOTS_PAIRS_PRUNED": {
+          "minimum": 0,
+          "title": "Hoots Pairs Pruned",
+          "type": "integer"
+        },
+        "HOOTS_PAIRS_SURVIVING": {
+          "minimum": 0,
+          "title": "Hoots Pairs Surviving",
+          "type": "integer"
+        },
+        "INPUT_CATALOG_SHA256": {
+          "minLength": 1,
+          "title": "Input Catalog Sha256",
+          "type": "string"
+        },
+        "LIBRARY_VERSIONS": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Library Versions",
+          "type": "object"
+        },
+        "MANEUVER_CANDIDATE_COUNT": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Maneuver Candidate Count",
+          "type": "integer"
+        },
+        "MANEUVER_FLAGGED_OBJECTS": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Maneuver Flagged Objects",
+          "type": "integer"
+        },
+        "NUM_EPOCHS": {
+          "minimum": 0,
+          "title": "Num Epochs",
+          "type": "integer"
+        },
+        "NUM_OBJECTS": {
+          "minimum": 0,
+          "title": "Num Objects",
+          "type": "integer"
+        },
+        "OPERATIONAL_STATUS": {
+          "const": "NON_OPERATIONAL_SCREENING_CANDIDATE",
+          "default": "NON_OPERATIONAL_SCREENING_CANDIDATE",
+          "title": "Operational Status",
+          "type": "string"
+        },
+        "ORBITGUARD_VERSION": {
+          "default": "1.1.0",
+          "minLength": 1,
+          "title": "Orbitguard Version",
+          "type": "string"
+        },
+        "PEAK_RSS_MB": {
+          "minimum": 0.0,
+          "title": "Peak Rss Mb",
+          "type": "number"
+        },
+        "PLATFORM": {
+          "title": "Platform",
+          "type": "string"
+        },
+        "PROPAGATOR": {
+          "default": "SGP4_WGS72",
+          "title": "Propagator",
+          "type": "string"
+        },
+        "PYTHON_VERSION": {
+          "title": "Python Version",
+          "type": "string"
+        },
+        "REFINED_ENCOUNTERS": {
+          "minimum": 0,
+          "title": "Refined Encounters",
+          "type": "integer"
+        },
+        "REFINEMENT_PAIR_CALLS": {
+          "minimum": 0,
+          "title": "Refinement Pair Calls",
+          "type": "integer"
+        },
+        "SCHEMA_VERSION": {
+          "const": "orbitguard-run-summary-v1",
+          "default": "orbitguard-run-summary-v1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "SCREENING_THRESHOLD_KM": {
+          "exclusiveMinimum": 0.0,
+          "title": "Screening Threshold Km",
+          "type": "number"
+        },
+        "SHELL_MARGIN_KM": {
+          "minimum": 0.0,
+          "title": "Shell Margin Km",
+          "type": "number"
+        },
+        "STALE_CANDIDATE_COUNT": {
+          "minimum": 0,
+          "title": "Stale Candidate Count",
+          "type": "integer"
+        },
+        "TOTAL_PAIRS": {
+          "minimum": 0,
+          "title": "Total Pairs",
+          "type": "integer"
+        },
+        "TOTAL_PROPAGATIONS": {
+          "minimum": 0,
+          "title": "Total Propagations",
+          "type": "integer"
+        },
+        "WALL_TIME_S": {
+          "minimum": 0.0,
+          "title": "Wall Time S",
+          "type": "number"
+        },
+        "WINDOW_END_UTC": {
+          "format": "date-time",
+          "title": "Window End Utc",
+          "type": "string"
+        },
+        "WINDOW_START_UTC": {
+          "format": "date-time",
+          "title": "Window Start Utc",
+          "type": "string"
+        }
+      },
+      "required": [
+        "CREATION_DATE",
+        "INPUT_CATALOG_SHA256",
+        "CONFIG_SHA256",
+        "WINDOW_START_UTC",
+        "WINDOW_END_UTC",
+        "COARSE_STEP_S",
+        "SCREENING_THRESHOLD_KM",
+        "COARSE_RADIUS_KM",
+        "SHELL_MARGIN_KM",
+        "NUM_OBJECTS",
+        "NUM_EPOCHS",
+        "TOTAL_PAIRS",
+        "HOOTS_PAIRS_SURVIVING",
+        "HOOTS_PAIRS_PRUNED",
+        "COARSE_CANDIDATE_INTERVALS",
+        "REFINED_ENCOUNTERS",
+        "STALE_CANDIDATE_COUNT",
+        "ERRORED_GRID_STATES",
+        "GRID_PROPAGATIONS",
+        "REFINEMENT_PAIR_CALLS",
+        "TOTAL_PROPAGATIONS",
+        "WALL_TIME_S",
+        "PEAK_RSS_MB"
+      ],
+      "title": "RunSummary",
+      "type": "object"
+    }
+  },
+  "$id": "https://orbitguard.dev/schemas/orbitguard-report-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Top-level JSON screening report containing run summary and ranked candidates.",
+  "properties": {
+    "CANDIDATES": {
+      "items": {
+        "$ref": "#/$defs/ConjunctionCandidate"
+      },
+      "title": "Candidates",
+      "type": "array"
+    },
+    "OPERATIONAL_STATUS": {
+      "const": "NON_OPERATIONAL_SCREENING_CANDIDATE",
+      "default": "NON_OPERATIONAL_SCREENING_CANDIDATE",
+      "title": "Operational Status",
+      "type": "string"
+    },
+    "SCHEMA_VERSION": {
+      "const": "orbitguard-report-v1",
+      "default": "orbitguard-report-v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "SUMMARY": {
+      "$ref": "#/$defs/RunSummary"
+    }
+  },
+  "required": [
+    "SUMMARY",
+    "CANDIDATES"
+  ],
+  "title": "ScreeningReport",
+  "type": "object"
+}

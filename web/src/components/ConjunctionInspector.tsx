@@ -84,12 +84,12 @@ export function ConjunctionInspector({
   const missCtx = formatMissContext(candidate.MISS_DISTANCE_KM);
 
   const age1AtTca = computeAgeDaysAt(
-    candidate.OBJECT1.EPOCH ?? candidate.OBJECT1.ELEMENT_EPOCH ?? "",
+    candidate.OBJECT1.EPOCH ?? "",
     candidate.TCA,
     candidate.OBJECT1.ELEMENT_AGE_DAYS,
   );
   const age2AtTca = computeAgeDaysAt(
-    candidate.OBJECT2.EPOCH ?? candidate.OBJECT2.ELEMENT_EPOCH ?? "",
+    candidate.OBJECT2.EPOCH ?? "",
     candidate.TCA,
     candidate.OBJECT2.ELEMENT_AGE_DAYS,
   );

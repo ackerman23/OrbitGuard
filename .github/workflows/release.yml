@@ -4,13 +4,20 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish_testpypi:
+        description: "Upload built distributions to TestPyPI via Trusted Publishing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
-    name: Build & Publish GitHub Release
+  build:
+    name: Verify & Build Distributions
     runs-on: ubuntu-latest
 
     steps:
@@ -27,13 +34,114 @@ jobs:
 
       - name: Run verification suite before release
         run: |
-          uv run ruff check src tests
-          uv run ruff format --check src tests
+          uv run ruff check src tests scripts
+          uv run ruff format --check src tests scripts
           uv run mypy src
           uv run pytest --disable-socket
 
       - name: Build sdist and wheel
         run: uv build
+
+      - name: Verify pure-Python artifact contents
+        run: |
+          python3 - <<'EOF'
+          import glob, tarfile, zipfile
+
+          forbidden = ("web/", "docs/assets/", "experiments/", "out/", "data/", ".agents/", ".github/")
+
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if any(f in n for f in forbidden)]
+              assert not bad, f"Forbidden paths in wheel: {bad}"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+              bad = [n for n in names if any(f"/{f}" in n or n.startswith(f) for f in forbidden)]
+              assert not bad, f"Forbidden paths in sdist: {bad}"
+
+          print(f"Verified wheel ({wheels[0]}) and sdist ({sdists[0]}) are pure-Python.")
+          EOF
+
+      - name: Check package metadata with twine
+        run: uvx twine check --strict dist/*
+
+      - name: Smoke-test wheel install in a clean virtualenv
+        run: |
+          uv venv /tmp/og-smoke --python 3.12
+          uv pip install --python /tmp/og-smoke/bin/python dist/*.whl
+          /tmp/og-smoke/bin/orbitguard --help
+          /tmp/og-smoke/bin/orbitguard version
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish-testpypi:
+    name: Publish to TestPyPI (OIDC)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_testpypi == true
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/orbitguard
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish to TestPyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC)
+    needs: publish-testpypi
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/orbitguard
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-pypi
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

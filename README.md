@@ -1,5 +1,9 @@
 # ORBITGUARD
 
+[![PyPI version](https://img.shields.io/pypi/v/orbitguard.svg)](https://pypi.org/project/orbitguard/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://pypi.org/project/orbitguard/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 I built ORBITGUARD as a fast, verifiable Python engine for screening satellite close approaches from public CelesTrak GP (OMM) catalogs and SGP4, with a live 3D globe in the browser.
 
 **Live 3D Globe (auto-refreshed every 2 hours):** https://ackerman23.github.io/OrbitGuard/
@@ -27,6 +31,16 @@ ORBITGUARD fixes that with a straightforward three-stage pipeline in TEME (locke
 ## Quickstart
 
 Requires **Python 3.11+**.
+
+Install the pure-Python engine from PyPI (no web assets or notebooks bundled):
+
+```bash
+pip install orbitguard
+# or
+uv add orbitguard
+```
+
+Or clone the repo for local development and the frozen test fixtures:
 
 ```bash
 git clone https://github.com/ackerman23/OrbitGuard.git

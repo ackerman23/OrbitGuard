@@ -359,11 +359,11 @@ class _CompiledSegment:
             vander[:k, :] = s_nodes[:, None] ** powers[None, :]
             vander[k:, 1:] = powers[1:][None, :] * (s_nodes[:, None] ** (powers[1:] - 1.0)[None, :])
             rhs = np.vstack((r_nodes, v_nodes * half_span))
-            coeffs = np.linalg.solve(vander, rhs)
+            coeffs = np.asarray(np.linalg.solve(vander, rhs), dtype=np.float64)
         else:
             powers = np.arange(k, dtype=np.float64)
             vander = s_nodes[:, None] ** powers[None, :]
-            coeffs = np.linalg.solve(vander, r_nodes)
+            coeffs = np.asarray(np.linalg.solve(vander, r_nodes), dtype=np.float64)
 
         entry = (t_mid, half_span, coeffs)
         self._stencil_cache[start] = entry

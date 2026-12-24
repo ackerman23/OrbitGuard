@@ -10,6 +10,11 @@ import {
   getFreshnessInfo,
   sampleDistanceCurve,
 } from "../lib/relatable";
+import {
+  buildManeuverTradeCurve,
+  evaluateBurnOutcome,
+  type BurnAxis,
+} from "../lib/maneuverTrade";
 import { DistanceChart } from "./DistanceChart";
 import {
   IconChevron,
@@ -51,6 +56,10 @@ export function ConjunctionInspector({
   onClose,
 }: ConjunctionInspectorProps) {
   const [showWhyOpen, setShowWhyOpen] = useState(false);
+  const [tradeOpen, setTradeOpen] = useState(false);
+  const [burnAxis, setBurnAxis] = useState<BurnAxis>("prograde");
+  const [leadOrbits, setLeadOrbits] = useState<number>(1);
+  const [burnDvMs, setBurnDvMs] = useState<number>(0.2);
   const [copied, setCopied] = useState(false);
   const asideRef = useRef<HTMLElement | null>(null);
   const simTime = useSimClock(clockStore);
@@ -90,6 +99,33 @@ export function ConjunctionInspector({
 
   const [rKm, iKm, cKm] = candidate.RELATIVE_POSITION_RIC_KM;
   const maxRic = Math.max(0.001, Math.abs(rKm), Math.abs(iKm), Math.abs(cKm));
+  const primaryMeanMotion =
+    objectsById.get(candidate.OBJECT1.OBJECT_DESIGNATOR)?.MEAN_MOTION ?? 15.0;
+
+  const burnOutcome = useMemo(
+    () =>
+      evaluateBurnOutcome(
+        candidate.RELATIVE_POSITION_RIC_KM,
+        burnAxis,
+        burnDvMs,
+        leadOrbits,
+        primaryMeanMotion,
+      ),
+    [candidate.RELATIVE_POSITION_RIC_KM, burnAxis, burnDvMs, leadOrbits, primaryMeanMotion],
+  );
+
+  const tradeCurve = useMemo(
+    () =>
+      tradeOpen
+        ? buildManeuverTradeCurve(
+            candidate.RELATIVE_POSITION_RIC_KM,
+            burnAxis,
+            leadOrbits,
+            primaryMeanMotion,
+          )
+        : [],
+    [tradeOpen, candidate.RELATIVE_POSITION_RIC_KM, burnAxis, leadOrbits, primaryMeanMotion],
+  );
 
   const handleCopy = () => {
     onCopyLink();
@@ -258,6 +294,150 @@ export function ConjunctionInspector({
           currentDtSeconds={currentDtSeconds}
           onScrubDt={onScrubDt}
         />
+      </div>
+
+      <div className="insp-section">
+        <button
+          type="button"
+          className="disclosure-btn"
+          aria-expanded={tradeOpen}
+          onClick={() => setTradeOpen((v) => !v)}
+        >
+          <IconChevron className={tradeOpen ? "chevron open" : "chevron"} />
+          <span>Maneuver &Delta;v trade study</span>
+        </button>
+
+        {tradeOpen ? (
+          <div className="trade-box">
+            <div className="chip-row" role="group" aria-label="Burn direction">
+              {(
+                [
+                  ["prograde", "Prograde (+I)"],
+                  ["retrograde", "Retro (-I)"],
+                  ["radial", "Radial (+R)"],
+                  ["crosstrack", "Cross (+C)"],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={burnAxis === k ? "chip active" : "chip"}
+                  onClick={() => setBurnAxis(k)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
+            <div className="chip-row" role="group" aria-label="Burn lead time before TCA">
+              {[0.5, 1, 2, 3].map((orb) => (
+                <button
+                  key={orb}
+                  type="button"
+                  className={leadOrbits === orb ? "chip active" : "chip"}
+                  onClick={() => setLeadOrbits(orb)}
+                >
+                  {orb} orb early
+                </button>
+              ))}
+            </div>
+
+            <label className="modal-field" style={{ marginBottom: 0 }}>
+              <span className="field-label mono">
+                Impulsive &Delta;v: {burnDvMs.toFixed(2)} m/s
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={burnDvMs}
+                className="density-slider"
+                onChange={(e) => setBurnDvMs(Number(e.target.value))}
+              />
+            </label>
+
+            <div className="trade-kpis mono">
+              <div>
+                <span className="field-label">Post-burn miss</span>
+                <strong style={{ color: "#34d399" }}>{burnOutcome.missKm.toFixed(3)} km</strong>
+              </div>
+              <div>
+                <span className="field-label">Shifted RIC (km)</span>
+                <span>
+                  {burnOutcome.ricKm
+                    .map((v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)))
+                    .join(" / ")}
+                </span>
+              </div>
+            </div>
+
+            {tradeCurve.length > 0
+              ? (() => {
+                  const maxM = Math.max(1, ...tradeCurve.map((p) => p.missKm));
+                  const w = 240;
+                  const h = 76;
+                  const padL = 32;
+                  const padR = 8;
+                  const padT = 8;
+                  const padB = 18;
+                  const iw = w - padL - padR;
+                  const ih = h - padT - padB;
+                  const d = tradeCurve
+                    .map((p, idx) => {
+                      const x = padL + p.dvMs * iw;
+                      const y = padT + ih - (p.missKm / maxM) * ih;
+                      return `${idx === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+                    })
+                    .join(" ");
+                  const curX = padL + burnDvMs * iw;
+                  const curY = padT + ih - (burnOutcome.missKm / maxM) * ih;
+                  return (
+                    <svg
+                      viewBox={`0 0 ${w} ${h}`}
+                      className="cdm-svg"
+                      role="img"
+                      aria-label="Post-burn miss distance vs delta-v"
+                    >
+                      <line
+                        x1={padL}
+                        y1={padT}
+                        x2={padL}
+                        y2={padT + ih}
+                        stroke="rgba(148,163,184,0.25)"
+                      />
+                      <line
+                        x1={padL}
+                        y1={padT + ih}
+                        x2={w - padR}
+                        y2={padT + ih}
+                        stroke="rgba(148,163,184,0.25)"
+                      />
+                      <text x={padL - 4} y={padT + 7} textAnchor="end" className="cdm-axis-txt">
+                        {maxM.toFixed(1)}
+                      </text>
+                      <text x={padL - 4} y={padT + ih} textAnchor="end" className="cdm-axis-txt">
+                        0
+                      </text>
+                      <text x={padL} y={h - 4} textAnchor="start" className="cdm-axis-txt">
+                        0 m/s
+                      </text>
+                      <text x={w - padR} y={h - 4} textAnchor="end" className="cdm-axis-txt">
+                        1.0 m/s
+                      </text>
+                      <path d={d} fill="none" stroke="#38bdf8" strokeWidth="1.8" />
+                      <circle cx={curX} cy={curY} r="3.2" fill="#34d399" />
+                    </svg>
+                  );
+                })()
+              : null}
+
+            <p className="dossier-note">
+              Academic Clohessy-Wiltshire trade study (linearized near-circular relative motion).
+              Not for operational maneuver planning.
+            </p>
+          </div>
+        ) : null}
       </div>
 
       <div className="insp-section">

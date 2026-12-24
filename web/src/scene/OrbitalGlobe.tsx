@@ -628,6 +628,9 @@ export function OrbitalGlobe({
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
       geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+      // Fixed bounding sphere covering all Earth orbits so raycasting never locks onto
+      // the initial (1e6, 1e6, 1e6) off-screen sentinel positions before the worker responds.
+      geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
       const tex = createMarkerTexture(kind);
       const mat = new THREE.PointsMaterial({
         map: tex,
@@ -931,9 +934,9 @@ export function OrbitalGlobe({
       pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.params.Points.threshold = THREE.MathUtils.clamp(
-        camera.position.length() * 0.011,
-        0.012,
-        0.06,
+        camera.position.length() * 0.014,
+        0.015,
+        0.28,
       );
       raycaster.setFromCamera(pointer, camera);
 
@@ -942,11 +945,14 @@ export function OrbitalGlobe({
       for (const layer of fleetLayers) {
         if (layer.list.length === 0) continue;
         const hits = raycaster.intersectObject(layer.points, false);
-        if (hits.length > 0 && hits[0].index !== undefined && hits[0].index < layer.list.length) {
-          if (hits[0].distance < bestDist) {
-            bestDist = hits[0].distance;
-            bestSat = layer.list[hits[0].index];
+        for (const h of hits) {
+          if (h.index === undefined || h.index >= layer.list.length) continue;
+          if (layer.positions[h.index * 3] > 1e5) continue;
+          if (h.distance < bestDist) {
+            bestDist = h.distance;
+            bestSat = layer.list[h.index];
           }
+          break;
         }
       }
       return bestSat ? { sat: bestSat, rect } : null;

@@ -96,25 +96,25 @@ export function SatelliteDossier({ sat, satcatSha }: SatelliteDossierProps) {
           className="chip dossier-link"
           href={dossier.links.celestrak}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
         >
           <span>CelesTrak</span>
           <IconExternal size={11} />
         </a>
         <a
           className="chip dossier-link"
-          href={dossier.links.satnogs}
+          href={dossier.links.n2yo}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
         >
-          <span>SatNOGS</span>
+          <span>N2YO</span>
           <IconExternal size={11} />
         </a>
         <a
           className="chip dossier-link"
           href={dossier.links.wikipedia}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
         >
           <span>Wikipedia</span>
           <IconExternal size={11} />

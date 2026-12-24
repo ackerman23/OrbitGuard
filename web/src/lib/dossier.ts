@@ -119,7 +119,7 @@ export interface MissionDossier {
   designLifeLabel: string | null;
   links: {
     celestrak: string;
-    satnogs: string;
+    n2yo: string;
     wikipedia: string;
   };
 }
@@ -359,9 +359,10 @@ export function buildSatelliteDossier(
         ? "Rocket Body"
         : "Payload";
 
+  const cleanWikiQuery = obj.OBJECT_NAME.replace(/\s*\([^)]*\)\s*/g, " ").trim();
   const wikiUrl = matchedRule?.wikiTitle
     ? `https://en.wikipedia.org/wiki/${matchedRule.wikiTitle}`
-    : `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(obj.OBJECT_NAME + " satellite")}`;
+    : `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(cleanWikiQuery)}&title=Special%3ASearch&go=Go`;
 
   return {
     statusLabel,
@@ -377,8 +378,8 @@ export function buildSatelliteDossier(
     missionSummary,
     designLifeLabel,
     links: {
-      celestrak: `https://celestrak.org/satcat/records.php?CATNR=${encodeURIComponent(obj.NORAD_CAT_ID_STR)}`,
-      satnogs: `https://db.satnogs.org/satellite/${encodeURIComponent(obj.NORAD_CAT_ID_STR)}`,
+      celestrak: `https://celestrak.org/satcat/table-satcat.php?CATNR=${encodeURIComponent(obj.NORAD_CAT_ID_STR)}`,
+      n2yo: `https://www.n2yo.com/satellite/?s=${encodeURIComponent(obj.NORAD_CAT_ID_STR)}`,
       wikipedia: wikiUrl,
     },
   };

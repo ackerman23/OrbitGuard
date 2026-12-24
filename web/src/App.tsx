@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { CdmInspectorModal } from "./components/CdmInspectorModal";
 import { ConjunctionInspector } from "./components/ConjunctionInspector";
 import {
   IconChevron,
@@ -33,6 +34,7 @@ import {
   type SidebarTab,
 } from "./components/Sidebar";
 import { TimeDock } from "./components/TimeDock";
+import type { ParsedCdm } from "./lib/cdmParser";
 import { SimClockStore } from "./lib/clockStore";
 import { computeHorizonHalfAngleRad, EARTH_RADIUS_KM } from "./lib/orbitMath";
 import { unpackColumnarShard } from "./lib/shardLoader";
@@ -112,6 +114,8 @@ export function App() {
   const [oemOverlay, setOemOverlay] = useState<OemOverlayState | null>(null);
   const [oemDivergence, setOemDivergence] = useState<OemDivergenceTelemetry | null>(null);
   const [passModalOpen, setPassModalOpen] = useState(false);
+  const [cdmModalOpen, setCdmModalOpen] = useState(false);
+  const [activeCdm, setActiveCdm] = useState<ParsedCdm | null>(null);
   const [groundStation, setGroundStation] = useState<GroundStation | null>(null);
   const [pickingGroundStation, setPickingGroundStation] = useState(false);
   const [ricViewOpen, setRicViewOpen] = useState(false);
@@ -343,6 +347,10 @@ export function App() {
           setPassModalOpen(true);
           return;
         }
+        if (cdmModalOpen) {
+          setCdmModalOpen(false);
+          return;
+        }
         if (passModalOpen) {
           setPassModalOpen(false);
           return;
@@ -397,6 +405,7 @@ export function App() {
     toolsMenuOpen,
     screenTleOpen,
     passModalOpen,
+    cdmModalOpen,
     pickingGroundStation,
   ]);
 
@@ -690,6 +699,24 @@ export function App() {
                     <div className="field-sub">Compare GP against CCSDS OEM ephemeris</div>
                   </div>
                 </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tools-menu-item"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setCdmModalOpen(true);
+                  }}
+                >
+                  <IconCrosshair />
+                  <div>
+                    <div className="tools-item-title">
+                      Inspect CCSDS CDM
+                      {activeCdm ? <span className="tools-item-tag">Loaded</span> : null}
+                    </div>
+                    <div className="field-sub">Local 6&times;6 covariance &amp; Pc sensitivity</div>
+                  </div>
+                </button>
               </div>
             ) : null}
           </div>
@@ -794,6 +821,7 @@ export function App() {
                   candidate={selectedConj}
                   objectsById={objectsById}
                   simTimeRef={simTimeRef}
+                  cdmOverride={activeCdm}
                   onBackToGlobe={() => setRicViewOpen(false)}
                 />
               ) : (
@@ -1217,6 +1245,66 @@ export function App() {
             setFlyNonce((n) => n + 1);
           }}
           onClose={() => setPassModalOpen(false)}
+        />
+      ) : null}
+
+      {cdmModalOpen ? (
+        <CdmInspectorModal
+          onOpenRicBPlane={(parsedCdm) => {
+            setActiveCdm(parsedCdm);
+            setCdmModalOpen(false);
+            const syntheticConj: ConjunctionCandidate = {
+              SCHEMA_VERSION: "ccsds-cdm-508.0-B-1",
+              OPERATIONAL_STATUS: "CCSDS_CDM_CLIENT_LOCAL",
+              CREATION_DATE: parsedCdm.creationDate || new Date().toISOString(),
+              TCA: parsedCdm.tca,
+              MISS_DISTANCE_KM: parsedCdm.missDistanceM / 1000,
+              RELATIVE_SPEED_KMS: parsedCdm.relativeSpeedMs / 1000,
+              RELATIVE_POSITION_TEME_KM: [
+                parsedCdm.relPosRtnM[0] / 1000,
+                parsedCdm.relPosRtnM[1] / 1000,
+                parsedCdm.relPosRtnM[2] / 1000,
+              ],
+              RELATIVE_VELOCITY_TEME_KMS: [
+                parsedCdm.relVelRtnMs[0] / 1000,
+                parsedCdm.relVelRtnMs[1] / 1000,
+                parsedCdm.relVelRtnMs[2] / 1000,
+              ],
+              RELATIVE_POSITION_RIC_KM: [
+                parsedCdm.relPosRtnM[0] / 1000,
+                parsedCdm.relPosRtnM[1] / 1000,
+                parsedCdm.relPosRtnM[2] / 1000,
+              ],
+              OBJECT1: {
+                OBJECT_DESIGNATOR: parsedCdm.object1.designator,
+                OBJECT_NAME: parsedCdm.object1.name,
+                INTERNATIONAL_DESIGNATOR: parsedCdm.object1.intlDesignator,
+                ELEMENT_AGE_DAYS: 0,
+                STALE_WARNING: false,
+              },
+              OBJECT2: {
+                OBJECT_DESIGNATOR: parsedCdm.object2.designator,
+                OBJECT_NAME: parsedCdm.object2.name,
+                INTERNATIONAL_DESIGNATOR: parsedCdm.object2.intlDesignator,
+                ELEMENT_AGE_DAYS: 0,
+                STALE_WARNING: false,
+              },
+              PROPAGATOR: "CCSDS CDM 6x6 RTN Covariance",
+              SCREENING_THRESHOLD_KM: Math.max(1.0, (parsedCdm.missDistanceM / 1000) * 2.5),
+              INPUT_CATALOG_SHA256: "client-local-cdm",
+              CONFIG_SHA256: parsedCdm.messageId,
+              COVARIANCE_SOURCE: "CCSDS_CDM_6X6",
+            };
+            setSelectedSat(null);
+            setSelectedConj(syntheticConj);
+            setRicViewOpen(true);
+            const tcaDate = new Date(parsedCdm.tca);
+            if (!Number.isNaN(tcaDate.getTime())) {
+              jumpClock(tcaDate);
+              setIsPlaying(false);
+            }
+          }}
+          onClose={() => setCdmModalOpen(false)}
         />
       ) : null}
     </div>

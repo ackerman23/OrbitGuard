@@ -188,7 +188,23 @@ $$P_c = \frac{1}{\sqrt{2\pi}\,\sigma_b} \int_{-R_{\text{HBR}}}^{R_{\text{HBR}}} 
 
 where $A \sim \mathcal{N}(a_m, \sigma_a^2)$ is evaluated via tail-safe `erfc` differences before passing the smooth 1D integrand to `scipy.integrate.quad` in Python (`risk.py`) or split 32-point Gauss-Legendre quadrature in the browser (`web/src/lib/bplanePc.ts`).
 
-### 9.3 Alfano Maximum Collision Probability ($P_{c,\max}$)
+### 9.3 Full 2D $P_c$ Method Suite, Covariance Frame Rotation & Casali Cross-Correlation (`#80`)
+`src/orbitguard/risk.py` now supports all five standard 2D encounter-plane methods behind `compute_pc_2d(..., method=...)`:
+- **`foster`** (default): analytical `erfc` along the wider axis + `scipy.integrate.quad` along the narrower axis.
+- **`elrod`** (Elrod 2019): closed-form radial Gaussian integral along each ray $\theta \in [0, 2\pi]$ + smooth 1D azimuthal quadrature.
+- **`hall`** (`Pc2D_Hall` / Patera): Green's-theorem contour integral around the whitened HBR ellipse, using the tail-safe exterior form when the origin lies outside the disk.
+- **`serra`** (Serra et al. 2016): exact D-finite Laplace power series using the 3-term non-negative recurrence with shift $p = \frac{1}{2\sigma_{\min}^2}$ (zero quadrature, zero alternating-sign cancellation).
+- **`chan`** (Chan 2008): equivalent-circle Rician series (exact for isotropic covariances and small $R_{\text{HBR}} / \sigma_{\min}$).
+
+On all eight NASA CARA regimes (`cara_01`–`cara_08`, including 200:1 aspect ratio and $10^{-10}$ deep tail), `foster`, `elrod`, `hall`, and `serra` agree to better than $10^{-11}$ relative error.
+
+For covariance preprocessing and uncertainty sensitivity:
+- **Higham (1988) nearest-PSD repair (`ensure_psd_covariance`):** projects slight numerical asymmetry or tiny negative roundoff eigenvalues onto the Frobenius-norm nearest symmetric PSD matrix while rejecting genuinely indefinite covariances.
+- **Frame rotation (`rotate_covariance_to_inertial`):** rotates 3×3 position covariances from `TEME`, `EME2000`/`J2000`/`GCRF`/`ICRF`, `RTN`/`RSW`/`RIC`/`UVW`, `TNW`/`VNC`, or `ITRF`/`ECEF` into the inertial target frame.
+- **Casali (2018) cross-correlation (`combine_covariances_casali`):** combines correlated covariances via either scalar correlation $\rho \in (-1, 1)$ ($C_{\text{comb}} = C_1 + C_2 - \rho(C_1^{1/2} C_2^{1/2} + C_2^{1/2} C_1^{1/2})$) or CCSDS CDM Density Consider Parameter (DCP) sensitivity vectors ($C_{\text{comb}} = C_1 + C_2 - \sigma_{\text{dcp}}^2 (\mathbf{g}_1 \mathbf{g}_2^\top + \mathbf{g}_2 \mathbf{g}_1^\top)$).
+- **Dilution curve (`compute_pc_dilution_curve`):** sweeps $P_c(k \cdot \sigma)$ across covariance scale factors $k$ and flags when an encounter is in the probability-dilution regime.
+
+### 9.4 Alfano Maximum Collision Probability ($P_{c,\max}$)
 When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD computes the exact unbounded Alfano upper bound across all 2D positive-definite covariance ellipses (the 1D degenerate-ellipse limit along the miss vector):
 
 $$\sigma^* = \sqrt{\frac{2\,d_{\min}\,R_{\text{HBR}}}{\ln\!\left(\frac{d_{\min} + R_{\text{HBR}}}{d_{\min} - R_{\text{HBR}}}\right)}}, \qquad P_{c,\max} = \frac{1}{2}\!\left[\operatorname{erfc}\!\left(\frac{d_{\min} - R_{\text{HBR}}}{\sqrt{2}\,\sigma^*}\right) - \operatorname{erfc}\!\left(\frac{d_{\min} + R_{\text{HBR}}}{\sqrt{2}\,\sigma^*}\right)\right]$$
@@ -199,6 +215,10 @@ which approaches $\sqrt{\frac{2}{\pi e}}\,\frac{R_{\text{HBR}}}{d_{\min}} \appro
 - Foster, J. L., & Estes, H. S. (1992), *"A Parametric Analysis of Orbital Debris Collision Probability and Maneuver Rate for Space Vehicles,"* NASA/JSC-25898.
 - Alfano, S. (2005), *"Relating Position Uncertainty to Maximum Conjunction Probability,"* J. Astronautical Sciences 53(2), 193–205.
 - Chan, F. K. (2008), *Spacecraft Collision Probability*, Aerospace Press.
+- Serra, R., Arzelier, D., Joldes, M., Lasserre, J.-B., Rondepierre, A., & Salvy, B. (2016), *"Fast and Accurate Computation of Orbital Collision Probability for Short-Term Encounters,"* JGCD 39(5).
+- Casali, S. J., Hall, D. T., Snow, D. E., Hejduk, M. D., Johnson, L. C., Skrehart, B. B., & Baars, L. G. (2018), *"Effect of Cross-Correlation of Orbital Error on Probability of Collision Determination,"* JGCD 41(6).
+- Elrod, C. (2019), *"A Fast, Exact Method for Calculating Conjunction Probability,"* AAS 19-403.
+- Higham, N. J. (1988), *"Computing a Nearest Symmetric Positive Semidefinite Matrix,"* Linear Algebra and its Applications 103, 103–118.
 - NASA CARA Analysis Tools, [github.com/nasa/CARA_Analysis_Tools](https://github.com/nasa/CARA_Analysis_Tools) (Tier-4 validation regimes in `tests/validation/test_cara_pc.py`).
 
 ---

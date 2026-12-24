@@ -3,17 +3,28 @@
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
 
 from orbitguard.risk import (
+    PcMethod,
+    combine_covariances_casali,
     compute_alfano_pc_max,
     compute_cw_maneuver_shift_ric_km,
     compute_pc_2d,
+    compute_pc_2d_chan,
+    compute_pc_2d_elrod,
+    compute_pc_2d_hall,
     compute_pc_2d_principal,
+    compute_pc_2d_serra,
+    compute_pc_dilution_curve,
+    ensure_psd_covariance,
     evaluate_maneuver_trade_study,
     project_to_bplane,
+    resolve_missing_covariance,
+    rotate_covariance_to_inertial,
 )
 
 
@@ -188,3 +199,143 @@ def test_cw_maneuver_shift_and_trade_study() -> None:
     assert burned.new_miss_km > base.original_miss_km
     assert base.pc_after is not None and burned.pc_after is not None
     assert burned.pc_after < base.pc_after
+
+
+def test_ensure_psd_covariance_repairs_roundoff_and_rejects_indefinite() -> None:
+    # Slightly negative eigenvalue (-1e-9) and tiny asymmetry (1e-8) -> repaired cleanly
+    noisy = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [1e-8, 0.25, 0.0],
+            [0.0, 0.0, -1e-9],
+        ],
+        dtype=np.float64,
+    )
+    res = ensure_psd_covariance(noisy, name="noisy_cov")
+    assert res.was_repaired is True
+    assert res.min_original_eigenvalue < 0.0
+    np.testing.assert_allclose(res.matrix, res.matrix.T, atol=0.0)
+    assert float(np.linalg.eigvalsh(res.matrix)[0]) >= 0.0
+
+    # Genuinely indefinite matrix -> rejected loudly
+    bad = np.diag([1.0, 0.5, -0.05])
+    with pytest.raises(ValueError, match="genuinely indefinite"):
+        ensure_psd_covariance(bad, name="bad_cov")
+
+
+def test_rotate_covariance_to_inertial_all_frames() -> None:
+    epoch = datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+    pos = np.array([7000.0, 0.0, 0.0])
+    vel = np.array([0.0, 7.5, 0.0])
+    cov_local = np.diag([0.04, 0.64, 0.16])  # distinct eigenvalues -> unique axes
+    ref_eigs = np.sort(np.linalg.eigvalsh(cov_local))
+
+    # RTN / UVW on equatorial +X position, +Y velocity: R=+X, T=+Y, N=+Z -> identity
+    for frame in ("RTN", "RSW", "RIC", "UVW"):
+        out = rotate_covariance_to_inertial(
+            cov_local, frame, pos_inertial_km=pos, vel_inertial_kms=vel
+        )
+        np.testing.assert_allclose(out, cov_local, atol=1e-12)
+
+    # TNW on +X pos, +Y vel: T=+Y, W=+Z, N=W x T = -X -> swaps X and Y variances
+    out_tnw = rotate_covariance_to_inertial(
+        cov_local, "TNW", pos_inertial_km=pos, vel_inertial_kms=vel
+    )
+    np.testing.assert_allclose(np.diag(out_tnw), [0.64, 0.04, 0.16], atol=1e-12)
+
+    # EME2000 -> TEME and ITRF -> TEME preserve spectrum exactly
+    for frame in ("EME2000", "J2000", "ITRF2014", "ECEF"):
+        out = rotate_covariance_to_inertial(cov_local, frame, epoch_utc=epoch, target_frame="TEME")
+        np.testing.assert_allclose(np.sort(np.linalg.eigvalsh(out)), ref_eigs, rtol=1e-12)
+
+    # Round-trip EME2000 -> TEME -> EME2000 recovers original covariance
+    c_teme = rotate_covariance_to_inertial(cov_local, "EME2000", epoch_utc=epoch)
+    c_back = rotate_covariance_to_inertial(c_teme, "TEME", epoch_utc=epoch, target_frame="EME2000")
+    np.testing.assert_allclose(c_back, cov_local, atol=1e-12)
+
+    with pytest.raises(ValueError, match="Unsupported COV_REF_FRAME"):
+        rotate_covariance_to_inertial(cov_local, "MOON_FIXED")
+
+
+def test_combine_covariances_casali_rho_and_dcp() -> None:
+    c1 = np.diag([0.25, 4.0, 0.25])
+    c2 = np.diag([0.25, 4.0, 0.25])
+
+    # Uncorrelated (rho=0) -> standard sum
+    c_uncorr = combine_covariances_casali(c1, c2, rho=0.0)
+    np.testing.assert_allclose(c_uncorr, c1 + c2, atol=1e-12)
+
+    # Positive correlation rho=0.5 -> C_comb = 2*(1-0.5)*C = C
+    c_pos = combine_covariances_casali(c1, c2, rho=0.5)
+    np.testing.assert_allclose(c_pos, c1, atol=1e-12)
+
+    # Casali (2018) physical behavior:
+    # 1) In dilution regime (sigma >> miss), positive rho shrinks sigma -> raises Pc
+    r_dil = np.array([0.0, 0.2, 0.0])
+    v_rel = np.array([14.0, 0.0, 0.0])
+    pc_uncorr_dil = compute_pc_2d(r_dil, v_rel, c_uncorr, hbr_km=0.02).pc
+    pc_pos_dil = compute_pc_2d(r_dil, v_rel, c_pos, hbr_km=0.02).pc
+    assert pc_pos_dil > pc_uncorr_dil
+
+    # 2) In deep tail (miss >> sigma), positive rho shrinks sigma -> lowers Pc
+    r_tail = np.array([0.0, 12.0, 0.0])
+    pc_uncorr_tail = compute_pc_2d(r_tail, v_rel, c_uncorr, hbr_km=0.02).pc
+    pc_pos_tail = compute_pc_2d(r_tail, v_rel, c_pos, hbr_km=0.02).pc
+    assert pc_pos_tail < pc_uncorr_tail
+
+    # DCP sensitivity vectors (common along-track drag error)
+    g1 = np.array([0.0, 1.0, 0.0])
+    g2 = np.array([0.0, 1.0, 0.0])
+    c_dcp = combine_covariances_casali(
+        c1, c2, dcp_sensitivity_1_km=g1, dcp_sensitivity_2_km=g2, dcp_sigma=1.0
+    )
+    expected_dcp = c1 + c2 - 2.0 * np.outer(g1, g2)
+    np.testing.assert_allclose(c_dcp, expected_dcp, atol=1e-12)
+
+    with pytest.raises(ValueError, match="rho"):
+        combine_covariances_casali(c1, c2, rho=1.0)
+
+
+def test_pc_dilution_curve_and_missing_covariance_policy() -> None:
+    v_rel = np.array([10.0, 0.0, 0.0])
+    # Diluted GEO encounter: large sigma (10 km) vs 2 km miss -> shrinking sigma raises Pc
+    dil = compute_pc_dilution_curve(
+        [0.0, 2.0, 0.5], v_rel, np.diag([1.0, 100.0, 4.0]), hbr_km=0.025
+    )
+    assert dil.is_diluted is True
+    assert dil.peak_pc > dil.nominal_pc
+    assert dil.peak_scale < 1.0
+
+    # Deep-tail encounter: miss >> sigma -> shrinking sigma lowers Pc (not diluted)
+    tail = compute_pc_dilution_curve(
+        [0.0, 3.0, 0.0], v_rel, np.diag([0.01, 0.09, 0.01]), hbr_km=0.01
+    )
+    assert tail.is_diluted is False
+
+    # Missing covariance policy
+    pc_max, cov_none = resolve_missing_covariance(1.0, 0.01, policy="pc_max")
+    assert pc_max is not None and pc_max > 0.0 and cov_none is None
+    pc_none, cov_def = resolve_missing_covariance(1.0, 0.01, policy="default_diagonal")
+    assert pc_none is None and cov_def is not None and cov_def.shape == (3, 3)
+    with pytest.raises(ValueError, match="Covariance is required"):
+        resolve_missing_covariance(1.0, 0.01, policy="raise")
+
+
+def test_compute_pc_2d_all_methods_isotropic_exact_match() -> None:
+    # Isotropic case where all 5 methods (including Chan) are analytically exact
+    r_rel = np.array([0.0, 0.15, 0.0])
+    v_rel = np.array([12.0, 0.0, 0.0])
+    cov = np.eye(3) * 0.09  # sigma = 0.3 km
+    hbr = 0.025
+    ref = compute_pc_2d(r_rel, v_rel, cov, hbr, method="foster").pc
+
+    methods: tuple[PcMethod, ...] = ("foster", "chan", "elrod", "hall", "serra")
+    for method in methods:
+        res = compute_pc_2d(r_rel, v_rel, cov, hbr, method=method)
+        assert res.method == method
+        assert res.pc == pytest.approx(ref, rel=1e-10)
+
+    # Also verify direct principal-axis helpers on degenerate zero-sigma case
+    for fn in (compute_pc_2d_chan, compute_pc_2d_elrod, compute_pc_2d_hall, compute_pc_2d_serra):
+        assert fn(0.01, 0.0, 0.0, 0.0, 0.05) == 1.0
+        assert fn(0.10, 0.0, 0.0, 0.0, 0.05) == 0.0

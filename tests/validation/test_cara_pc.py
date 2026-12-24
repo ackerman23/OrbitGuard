@@ -28,7 +28,11 @@ from orbitguard.reporting import CSV_COLUMNS, candidate_to_csv_row
 from orbitguard.risk import (
     compute_alfano_pc_max,
     compute_pc_2d,
+    compute_pc_2d_chan,
+    compute_pc_2d_elrod,
+    compute_pc_2d_hall,
     compute_pc_2d_principal,
+    compute_pc_2d_serra,
 )
 
 
@@ -185,6 +189,34 @@ def test_cara_2d_pc_matches_independent_polar_quadrature(case: CaraBenchmarkCase
     miss_km = math.hypot(case.x_m_km, case.y_m_km)
     pc_max = compute_alfano_pc_max(miss_km, case.hbr_km, aspect_ratio=ar).pc_max
     assert pc_fast <= pc_max + 1e-12
+
+
+@pytest.mark.parametrize("case", CARA_BENCHMARK_CASES, ids=lambda c: c.name)
+def test_cara_exact_2d_methods_agree_within_1e6(case: CaraBenchmarkCase) -> None:
+    """REQ-14: Foster, Elrod, Hall (Pc2D_Hall), and Serra agree within <= 1e-6 on all CARA cases."""
+    pc_foster = compute_pc_2d_principal(
+        case.x_m_km, case.y_m_km, case.sigma_x_km, case.sigma_y_km, case.hbr_km
+    )
+    pc_elrod = compute_pc_2d_elrod(
+        case.x_m_km, case.y_m_km, case.sigma_x_km, case.sigma_y_km, case.hbr_km
+    )
+    pc_hall = compute_pc_2d_hall(
+        case.x_m_km, case.y_m_km, case.sigma_x_km, case.sigma_y_km, case.hbr_km
+    )
+    pc_serra = compute_pc_2d_serra(
+        case.x_m_km, case.y_m_km, case.sigma_x_km, case.sigma_y_km, case.hbr_km
+    )
+    assert pc_elrod == pytest.approx(pc_foster, rel=1e-6, abs=1e-14)
+    assert pc_hall == pytest.approx(pc_foster, rel=1e-6, abs=1e-14)
+    assert pc_serra == pytest.approx(pc_foster, rel=1e-6, abs=1e-14)
+
+    # Chan (2008) equivalent-circle series is exact for small HBR/sigma_minor (e.g. cara_08)
+    pc_chan = compute_pc_2d_chan(
+        case.x_m_km, case.y_m_km, case.sigma_x_km, case.sigma_y_km, case.hbr_km
+    )
+    assert 0.0 <= pc_chan <= 1.0
+    if case.hbr_km / min(case.sigma_x_km, case.sigma_y_km) < 0.05:
+        assert pc_chan == pytest.approx(pc_foster, rel=1e-4, abs=1e-14)
 
 
 def test_cara_3d_rotated_encounter_frame_invariance() -> None:

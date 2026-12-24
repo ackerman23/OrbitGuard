@@ -27,7 +27,12 @@ from orbitguard.models import (
     estimate_intrack_drift_km,
 )
 from orbitguard.propagator import FloatArray, GridState, PairState, Propagator
-from orbitguard.risk import compute_alfano_pc_max, compute_pc_2d
+from orbitguard.risk import (
+    PcMethod,
+    combine_covariances_casali,
+    compute_alfano_pc_max,
+    compute_pc_2d,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -851,6 +856,8 @@ def build_conjunction_candidates(
     hbr_km: float = 0.02,
     compute_pc_max: bool = True,
     propagator: Propagator | None = None,
+    pc_method: PcMethod = "foster",
+    cov_cross_correlation: float = 0.0,
 ) -> list[ConjunctionCandidate]:
     """Convert refined PairEncounter records into validated ConjunctionCandidate models."""
     created_utc = creation_date.astimezone(UTC) if creation_date is not None else datetime.now(UTC)
@@ -895,8 +902,14 @@ def build_conjunction_candidates(
                     enc.idx_b, enc.tca_utc, pair_tca.r_b, pair_tca.v_b
                 )
                 if cov_a is not None and cov_b is not None:
-                    combined_cov = cov_a + cov_b
-                    cov_source = "CCSDS_EPHEMERIS_COMBINED"
+                    combined_cov = combine_covariances_casali(
+                        cov_a, cov_b, rho=cov_cross_correlation
+                    )
+                    cov_source = (
+                        "CCSDS_EPHEMERIS_COMBINED_CASALI"
+                        if cov_cross_correlation != 0.0
+                        else "CCSDS_EPHEMERIS_COMBINED"
+                    )
                 elif cov_a is not None:
                     combined_cov = cov_a
                     cov_source = "CCSDS_EPHEMERIS_PRIMARY_ONLY"
@@ -912,6 +925,7 @@ def build_conjunction_candidates(
                             enc.rel_vel_teme_kms,
                             combined_cov,
                             hbr_km=hbr_km,
+                            method=pc_method,
                         ).pc
                     except ValueError:
                         pc_val = None

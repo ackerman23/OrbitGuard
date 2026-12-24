@@ -44,9 +44,9 @@ Wraps all propagation behind a minimal `Propagator` protocol (`num_objects`, `pr
 
 ### `risk.py` — Isolated 2D Collision Probability Engine (`numpy`, `scipy`)
 Strictly isolated (no `sgp4`, no HTTP, no UI). Implements:
-- `project_to_bplane()`
-- `compute_pc_2d()` & `compute_pc_2d_principal()` (cancellation-free `erfc` + `scipy.integrate.quad`)
-- `compute_alfano_pc_max()` (Alfano 2005 upper bound when covariance is absent)
+- `project_to_bplane()`, `ensure_psd_covariance()` (Higham 1988 nearest-PSD repair), and `rotate_covariance_to_inertial()` (`TEME`, `EME2000`/`J2000`/`GCRF`/`ICRF`, `RTN`/`RSW`/`RIC`/`UVW`, `TNW`/`VNC`, `ITRF`/`ECEF`)
+- Full 2D $P_c$ suite via `compute_pc_2d(..., method=...)`: Foster (`compute_pc_2d_principal`), Chan (`compute_pc_2d_chan`), Elrod (`compute_pc_2d_elrod`), Hall (`compute_pc_2d_hall`), and Serra et al. (`compute_pc_2d_serra`)
+- `combine_covariances_casali()` (Casali 2018 scalar $\rho$ and CCSDS DCP cross-correlation), `compute_pc_dilution_curve()`, `resolve_missing_covariance()`, and `compute_alfano_pc_max()`
 
 ### `screening.py` — Three-Stage Conjunction Screener (`numpy`, `scipy`)
 Depends only on `models.py`, `propagator.py`, `risk.py`, `numpy`, and `scipy`:

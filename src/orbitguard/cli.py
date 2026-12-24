@@ -300,11 +300,14 @@ def _parse_watchlist_file(watchlist: Path) -> set[str]:
         return _extract_watchlist_from_mapping_or_seq(parsed, src)
 
     if suffix in {".yaml", ".yml"}:
+        import importlib
+
+        _yaml: object | None
         try:
-            import yaml as _yaml  # type: ignore[import-untyped]
+            _yaml = importlib.import_module("yaml")
         except ImportError:
             _yaml = None
-        if _yaml is not None:
+        if _yaml is not None and hasattr(_yaml, "safe_load"):
             try:
                 parsed = _yaml.safe_load(text)
             except Exception as exc:  # pragma: no cover - PyYAML parse error

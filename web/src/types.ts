@@ -203,3 +203,36 @@ export interface OemDivergenceTelemetry {
   inTrackKm: number;
   crossTrackKm: number;
 }
+
+export interface GroundStation {
+  id: string;
+  name: string;
+  latDeg: number;
+  lonDeg: number;
+  altM: number;
+}
+
+export interface PassPrediction {
+  id: string;
+  satId: string;
+  satName: string;
+  regime: "LEO" | "MEO" | "GEO" | "HEO";
+  stationName: string;
+  aosUtc: string;
+  aosMs: number;
+  maxElUtc: string;
+  maxElMs: number;
+  losUtc: string;
+  losMs: number;
+  durationSec: number;
+  maxElevationDeg: number;
+  aosAzimuthDeg: number;
+  maxAzimuthDeg: number;
+  losAzimuthDeg: number;
+  minRangeKm: number;
+  maxRangeRateKms: number;
+  maxDopplerPpm: number;
+  isVisibleNakedEye: boolean;
+  observerSunElDeg: number;
+  satSunlitAtMax: boolean;
+}

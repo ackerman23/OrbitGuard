@@ -252,7 +252,7 @@ def test_pc_and_pc_max_exposed_in_reporting_and_plotly_html() -> None:
 
     traj = sample_encounter_trajectory(cand_cov, window_s=60.0, num_samples=21)
     html_out = render_encounter_html(cand_cov, traj, include_plotlyjs=False)
-    assert "Collision Probability (Pc)" in html_out
+    assert html_out.count("Collision Probability (Pc)") == 1
+    assert html_out.count("CCSDS_OEM_COVARIANCE") == 1
     assert "1.230e-04" in html_out
-    assert "CCSDS_OEM_COVARIANCE" in html_out
     assert "0.0200 km" in html_out

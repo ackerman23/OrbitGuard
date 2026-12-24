@@ -51,7 +51,10 @@ from orbitguard.screening import build_conjunction_candidates, screen_catalog
 
 app = typer.Typer(
     name="orbitguard",
-    help="Deterministic, benchmark-validated satellite conjunction screening (non-operational).",
+    help=(
+        "Screen satellite catalogs for close approaches using SGP4 or CCSDS ephemerides "
+        "(non-operational)."
+    ),
     no_args_is_help=True,
 )
 
@@ -78,7 +81,7 @@ def configure_logging(*, verbose: bool = False, debug: bool = False) -> logging.
 
 
 def _apply_subcommand_verbosity(*, verbose: bool, debug: bool) -> None:
-    """Elevate logging level if subcommand-level --verbose/--debug flags are set."""
+    """Apply subcommand --verbose/--debug flags if passed."""
     if verbose or debug:
         configure_logging(verbose=verbose, debug=debug)
 
@@ -193,7 +196,7 @@ def fetch(
         raise typer.Exit(code=2) from exc
 
     if ttl_hours <= 0.0 or timeout <= 0.0:
-        typer.echo("Error: --ttl-hours and --timeout must be strictly positive.", err=True)
+        typer.echo("Error: --ttl-hours and --timeout must be > 0.", err=True)
         raise typer.Exit(code=2)
 
     try:
@@ -316,6 +319,20 @@ def screen(
             help="Mean-motion jump threshold in rev/day for maneuver detection.",
         ),
     ] = DEFAULT_MANEUVER_DELTA_N_REV_DAY,
+    hbr_km: Annotated[
+        float,
+        typer.Option(
+            "--hbr",
+            help="Combined hard-body radius in km for Alfano Pc_max (default 0.02 km = 20 m).",
+        ),
+    ] = 0.02,
+    chunk_hours: Annotated[
+        float | None,
+        typer.Option(
+            "--chunk-hours",
+            help="Optional time-chunk size in hours to cap peak RAM on large multi-day runs.",
+        ),
+    ] = None,
     out_json: Annotated[
         Path | None,
         typer.Option("--out-json", help="Output path for CDM-inspired JSON screening report."),
@@ -358,7 +375,19 @@ def screen(
         typer.echo("Error: --snapshot and --group are mutually exclusive.", err=True)
         raise typer.Exit(code=2)
     if hours <= 0.0:
-        typer.echo("Error: --hours must be strictly positive.", err=True)
+        typer.echo("Error: --hours must be > 0.", err=True)
+        raise typer.Exit(code=2)
+    if hbr_km <= 0.0:
+        typer.echo("Error: --hbr must be > 0.", err=True)
+        raise typer.Exit(code=2)
+    if chunk_hours is not None and chunk_hours <= 0.0:
+        typer.echo("Error: --chunk-hours must be > 0.", err=True)
+        raise typer.Exit(code=2)
+    if previous_snapshot is not None and snapshot is None and group is None:
+        typer.echo(
+            "Error: --previous-snapshot requires --snapshot or --group.",
+            err=True,
+        )
         raise typer.Exit(code=2)
 
     try:
@@ -468,7 +497,12 @@ def screen(
         catalog_sha256 = loaded.raw_sha256
         propagator_name = "SGP4_WGS72"
 
-    screening_result = screen_catalog(propagator, config, records=all_records)
+    screening_result = screen_catalog(
+        propagator,
+        config,
+        records=all_records,
+        chunk_hours=chunk_hours,
+    )
     creation_utc = datetime.now(UTC)
     candidates = build_conjunction_candidates(
         screening_result.encounters,
@@ -478,6 +512,7 @@ def screen(
         creation_date=creation_utc,
         propagator_name=propagator_name,
         maneuver_jumps=maneuver_jumps,
+        hbr_km=hbr_km,
     )
     report = build_screening_report(
         candidates,

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Protocol
+from urllib.parse import quote
 
 import requests
 import requests_cache
@@ -83,7 +84,10 @@ def build_celestrak_url(group: str, fmt: CatalogFormat = "json") -> str:
     if not cleaned_group:
         msg = "CelesTrak group name must be non-empty"
         raise ValueError(msg)
-    return f"{CELESTRAK_GP_BASE_URL}?GROUP={cleaned_group}&FORMAT={fmt}"
+    if any(ch in cleaned_group for ch in ("&", "?", "#", "/", " ", "\n", "\r")):
+        msg = f"Invalid CelesTrak group name: {group!r}"
+        raise ValueError(msg)
+    return f"{CELESTRAK_GP_BASE_URL}?GROUP={quote(cleaned_group, safe='-_')}&FORMAT={fmt}"
 
 
 def sha256_bytes(data: bytes) -> str:

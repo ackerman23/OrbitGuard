@@ -1,12 +1,12 @@
 # ORBITGUARD
 
-I built ORBITGUARD to have a clean, fast, and verifiable Python engine for screening satellite close approaches using public CelesTrak GP (OMM) catalogs and SGP4—plus a live 3D orbital globe you can explore right in the browser.
+I built ORBITGUARD as a fast, verifiable Python engine for screening satellite close approaches from public CelesTrak GP (OMM) catalogs and SGP4, with a live 3D globe in the browser.
 
 **Live 3D Globe (auto-refreshed every 6 hours):** https://ackerman23.github.io/OrbitGuard/
 
 ![ORBITGUARD Live 3D Orbital Globe Web UI](docs/assets/web_globe_ui.png)
 
-> **A quick reality check:** This is **not** an operational collision-avoidance or Space Situational Awareness (SSA) tool. Public GP elements propagated with SGP4 drift roughly 1–3 km/day in LEO (mostly in-track) and do not include covariance matrices. Real satellite operators rely on operational Conjunction Data Messages (CDMs) with Special Perturbations ephemerides from USSPACECOM/18th SDS (Space-Track) and NOAA TraCSS. I built ORBITGUARD as a transparent reference engine for learning, benchmarking, and experimenting with astrodynamics without hiding the math behind a black box.
+> **A quick reality check:** This is **not** an operational collision-avoidance or Space Situational Awareness (SSA) tool. Public GP elements propagated with SGP4 drift roughly 1–3 km/day in LEO (mostly in-track) and do not include covariance matrices. Real satellite operators rely on operational Conjunction Data Messages (CDMs) with Special Perturbations ephemerides from USSPACECOM/18th SDS (Space-Track) and NOAA TraCSS. I built ORBITGUARD as a readable reference engine so you can poke at the astrodynamics math yourself instead of trusting a black box.
 
 ---
 
@@ -121,7 +121,7 @@ Recall:       100.00% (16/16 epoch-matched; target >= 95%)
 
 ### 3. Screen High-Accuracy Operator Ephemerides (CCSDS OEM / OCM)
 
-When you have Special Perturbations ephemerides (CCSDS OEM or OCM files from NASA ISS, SpaceX, or NOAA TraCSS), pass `--ephemeris <file-or-dir>` to screen them directly with high-order Hermite/Lagrange interpolation—either standalone or mixed against an SGP4 background `--snapshot`:
+When you have Special Perturbations ephemerides (CCSDS OEM or OCM files from NASA ISS, SpaceX, or NOAA TraCSS), pass `--ephemeris <file-or-dir>` to screen them directly with high-order Hermite/Lagrange interpolation, either standalone or mixed against an SGP4 background `--snapshot`:
 
 ```bash
 # Pure OEM/OCM directory screening
@@ -146,10 +146,10 @@ For GP (SGP4) catalogs, every candidate also includes a freshness tier (`FRESH` 
 
 ### 4. Collision Probability ($P_c$ & Alfano $P_{c,\max}$)
 
-Miss distance on its own doesn't tell the whole story—a 500 m pass with 2 km uncertainty is very different from a 500 m pass with 10 m uncertainty. I added an isolated pure-Python risk module (`orbitguard.risk`) that projects encounters onto the 2D conjunction plane (B-plane) and computes:
+Miss distance alone isn't enough. A 500 m pass with 2 km uncertainty means something very different from a 500 m pass with 10 m uncertainty. I added an isolated pure-Python risk module (`orbitguard.risk`) that projects encounters onto the 2D conjunction plane (B-plane) and computes:
 
 - **2D Foster/Alfano $P_c$ (`compute_pc_2d`):** Integrates the bivariate Gaussian over the combined hard-body radius whenever 3×3 position covariance is available (tested offline against NASA CARA / Alfano benchmark regimes up to 200:1 aspect ratio).
-- **Alfano $P_{c,\max}$ (`compute_alfano_pc_max`):** Computes the worst-case upper bound when covariance is missing—so even covariance-free GP/SGP4 candidates show a transparent `PC_MAX` alongside `HBR_KM` and `COVARIANCE_SOURCE` in JSON/CSV exports, Plotly HTML reports, and the 3D web inspector.
+- **Alfano $P_{c,\max}$ (`compute_alfano_pc_max`):** Computes the worst-case upper bound when covariance is missing, so GP/SGP4 candidates still report `PC_MAX` alongside `HBR_KM` and `COVARIANCE_SOURCE` in JSON/CSV exports, Plotly HTML reports, and the 3D web inspector.
 
 ---
 
@@ -169,15 +169,15 @@ I didn't want to just assume the numbers looked right, so the test suite verifie
 
 ## Project Structure & Design Choices
 
-The package is intentionally flat—7 modules with a strict one-way dependency graph:
+The package is intentionally flat (9 modules, one-way dependency graph):
 
 ```text
-models.py  <--  catalog.py, propagator.py  <--  screening.py  <--  reporting.py, plotting.py  <--  cli.py
+models.py  <--  catalog.py, ephemeris.py, propagator.py, risk.py  <--  screening.py  <--  reporting.py  <--  plotting.py  <--  cli.py
 ```
 
 A few choices I kept strict throughout:
-- **No network or UI leaks in the math layer:** `propagator.py` and `screening.py` never import HTTP, plotting, or CLI libraries (enforced by automated tests), and the whole test suite runs with `pytest --disable-socket`.
-- **Pluggable `Propagator` protocol:** `screening.py` only depends on `propagate_grid` and `propagate_pair`. That lets me test the screener against exact analytical orbits today and plug in other ephemeris sources (like CCSDS OCM) later without touching the core algorithm.
+- **No network or UI leaks in the math layer:** `propagator.py`, `screening.py`, and `risk.py` never import HTTP, plotting, or CLI libraries (enforced by automated tests), and the whole test suite runs with `pytest --disable-socket`.
+- **Pluggable `Propagator` protocol:** `screening.py` only depends on `propagate_grid` and `propagate_pair`. That lets me test against exact analytical orbits and plug in CCSDS OEM/OCM ephemerides without touching the core screener.
 - **Ready for 6-digit NORAD IDs:** Uses CelesTrak OMM JSON (primary) and CSV (secondary) with unbounded catalog IDs instead of legacy 5-digit TLEs.
 - **Explicit provenance & units:** Every JSON/CSV report tags `NON_OPERATIONAL_SCREENING_CANDIDATE`, uses `_KM` / `_KMS` unit suffixes, flags stale elements (`> 7 days`), and pins `INPUT_CATALOG_SHA256` and `CONFIG_SHA256`.
 
@@ -185,7 +185,7 @@ A few choices I kept strict throughout:
 
 ## Live 3D Web UI (GitHub Pages)
 
-The static `web/` app (Vite + React + TypeScript + Three.js + `satellite.js`) renders live 60 FPS satellites and connects directly to ORBITGUARD's verified `conjunctions.json`—with camera fly-to, slow-motion `TCA ± 45 s` encounter replay, relatable human-scale metrics, RIC breakdown bars, an interactive `d(t)` scrubber, and catalog search/filters.
+The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog at 60 FPS and loads `conjunctions.json` directly. Click any pass to fly the camera in, replay `TCA ± 45 s` in slow motion, inspect RIC offsets, or scrub the miss-distance curve.
 
 - **Zero backend server & zero visitor hits on CelesTrak:** GitHub Actions refreshes `stations` + `visual` + `last-30-days` every 6 hours and deploys static files to GitHub Pages.
 - **Pure Python PyPI builds:** `web/` is excluded from both the wheel and `sdist` in `pyproject.toml`, so `pip install orbitguard` stays 100% pure Python.

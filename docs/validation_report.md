@@ -1,12 +1,12 @@
-# ORBITGUARD v1.0 — Validation & Benchmark Report
+# Validation & Benchmark Report
 
-> **Scope note:** ORBITGUARD is a non-operational conjunction screening engine built on public CelesTrak General Perturbations (GP / OMM) elements and SGP4 propagation. All outputs are tagged `NON_OPERATIONAL_SCREENING_CANDIDATE` and must not be used for operational collision avoidance or flight safety decisions.
+> **Scope note:** ORBITGUARD is a non-operational conjunction screening engine built on public CelesTrak GP (OMM) elements and SGP4, plus optional CCSDS OEM/OCM ephemerides. All outputs are tagged `NON_OPERATIONAL_SCREENING_CANDIDATE` and must not be used for operational collision avoidance or flight safety decisions.
 
-This report records the quantitative verification results across all three validation tiers and the laptop-scale performance/memory benchmarks (`OG-16`) required for the `v1.0.0` release.
+Offline verification numbers across all four validation tiers (Vallado SGP4, synthetic/Hypothesis, SOCRATES Plus, and NASA CARA 2D $P_c$), plus laptop-scale runtime and memory benchmarks.
 
 ---
 
-## 1. Test Environment & Software Provenance
+## 1. Test Machine & Versions
 
 All results below were measured 100% offline (`pytest --disable-socket`) on a single laptop CPU:
 
@@ -14,13 +14,13 @@ All results below were measured 100% offline (`pytest --disable-socket`) on a si
 |---|---|
 | **Platform** | `macOS-26.6-arm64` (Apple Silicon) |
 | **Python** | `3.12.15` |
-| **Core Libraries** | `sgp4 2.27`, `numpy 2.5.5`, `scipy 1.18.1`, `pydantic 2.14.4`, `plotly 6.9.0`, `typer 0.29.3`, `pandas 2.3.3` |
+| **Core Libraries** | `sgp4 2.27`, `numpy 2.5.5`, `scipy 1.18.1`, `pydantic 2.14.4`, `plotly 6.9.0`, `typer 0.29.3` |
 | **Testing & QA** | `pytest` (`--disable-socket`), `hypothesis 6.170.40`, `ruff`, `mypy --strict` |
 | **Gravity / Frame Lock** | `WGS72` gravity constants, inertial `TEME` frame (`km`, `km/s`) |
 
 ---
 
-## 2. Executive Gate Summary
+## 2. Summary
 
 | Validation Gate | Target | Measured Result | Status |
 |---|---|---|---|
@@ -135,9 +135,9 @@ CelesTrak updates public GP (OMM) element sets roughly every 2 hours and runs SO
 | **`N = 1,000`, 24 h** | 2,881 | 70.8% | 102 | None | **`6.796 s`** | **`300.8 MiB`** | $< 512\text{ MiB}$ | **PASS** |
 | **`N = 1,000`, 7 d** | 20,161 | 70.8% | 709 | `24 h` | **`47.265 s`** | **`409.1 MiB`** | $< 512\text{ MiB}$ | **PASS** |
 
-### Key Profiling Optimizations (`OG-16`)
+### How I Cut `N = 200 / 7 d` from 239 s to 3.8 s
 
-Initial profiling on `N = 200 / 7 d` measured `239.06 s` due to unconditional `scipy.optimize.minimize_scalar` fallback calls inside `refine_interval`. Four targeted optimizations achieved a **63× speedup** (`239.06 s` → `3.799 s`) with zero change in numerical results:
+The first profile of `N = 200 / 7 d` took `239.06 s` because `refine_interval` was calling `scipy.optimize.minimize_scalar` unconditionally. Four fixes got it down to `3.799 s` (**63× faster**) with identical outputs:
 
 1. **Gated `minimize_scalar` fallback:** Only invoke bounded scalar minimization when the `brentq` range-rate sign-change bracket fails or step width exceeds `300 s`.
 2. **Monotonic-interval prefiltering & threshold early-exit:** Skip strictly receding/approaching brackets and defer `compute_ric` until a refined candidate passes `miss_distance_km <= threshold_km`.
@@ -191,7 +191,7 @@ Initial profiling on `N = 200 / 7 d` measured `239.06 s` due to unconditional `s
 | `cara_08` | GEO large-covariance dilution | `5:1` | `25 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
 | 3D Rotation | Arbitrary $SO(3)$ frame rotation | `20:1` | `20 m` | Relative invariance $\le 10^{-11}$ | — | **PASS** |
 
-Every screening candidate now carries explicit `HBR_KM` (default `0.02 km` = `20 m`), `PC_MAX` (Alfano upper bound when covariance is absent), optional `COLLISION_PROBABILITY` (when covariance is supplied), and `COVARIANCE_SOURCE` across JSON reports, CSV exports, Plotly HTML reports, and the 3D web inspector.
+Every candidate includes `HBR_KM` (default `20 m`), `PC_MAX`, optional `COLLISION_PROBABILITY`, and `COVARIANCE_SOURCE` in JSON, CSV, HTML, and the web inspector.
 
 ---
 

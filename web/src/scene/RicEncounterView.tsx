@@ -4,6 +4,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import * as satellite from "satellite.js";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import type { ParsedCdm } from "../lib/cdmParser";
+import { computePc2d3x3 } from "../lib/bplanePc";
 import { initSatrec } from "../lib/orbitMath";
 
 interface RicEncounterViewProps {
@@ -83,66 +84,15 @@ function estimateBplanePc(
   sigmaC: number,
   hbrKm: number,
 ): number {
-  const vMag = Math.hypot(vRelRic[0], vRelRic[1], vRelRic[2]);
-  if (vMag < 1e-9 || sigmaR <= 0 || sigmaI <= 0 || sigmaC <= 0 || hbrKm <= 0) {
+  if (sigmaR <= 0 || sigmaI <= 0 || sigmaC <= 0 || hbrKm <= 0) {
     return 0;
   }
-  // Unit relative velocity (normal to B-plane)
-  const k = [vRelRic[0] / vMag, vRelRic[1] / vMag, vRelRic[2] / vMag];
-  // First B-plane axis e1 perpendicular to k
-  const ref = Math.abs(k[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-  let e1 = [
-    ref[1] * k[2] - ref[2] * k[1],
-    ref[2] * k[0] - ref[0] * k[2],
-    ref[0] * k[1] - ref[1] * k[0],
+  const cov: [[number, number, number], [number, number, number], [number, number, number]] = [
+    [sigmaR * sigmaR, 0, 0],
+    [0, sigmaI * sigmaI, 0],
+    [0, 0, sigmaC * sigmaC],
   ];
-  const e1Mag = Math.hypot(e1[0], e1[1], e1[2]) || 1;
-  e1 = [e1[0] / e1Mag, e1[1] / e1Mag, e1[2] / e1Mag];
-  const e2 = [
-    k[1] * e1[2] - k[2] * e1[1],
-    k[2] * e1[0] - k[0] * e1[2],
-    k[0] * e1[1] - k[1] * e1[0],
-  ];
-
-  // Miss vector projected onto B-plane
-  const bx = missRic[0] * e1[0] + missRic[1] * e1[1] + missRic[2] * e1[2];
-  const by = missRic[0] * e2[0] + missRic[1] * e2[1] + missRic[2] * e2[2];
-
-  // 2x2 projected covariance C_B = E * diag(sR^2, sI^2, sC^2) * E^T
-  const vR = sigmaR * sigmaR;
-  const vI = sigmaI * sigmaI;
-  const vC = sigmaC * sigmaC;
-  const c11 = e1[0] * e1[0] * vR + e1[1] * e1[1] * vI + e1[2] * e1[2] * vC;
-  const c22 = e2[0] * e2[0] * vR + e2[1] * e2[1] * vI + e2[2] * e2[2] * vC;
-  const c12 = e1[0] * e2[0] * vR + e1[1] * e2[1] * vI + e1[2] * e2[2] * vC;
-
-  const det = c11 * c22 - c12 * c12;
-  if (det <= 1e-24) return 0;
-  const inv11 = c22 / det;
-  const inv22 = c11 / det;
-  const inv12 = -c12 / det;
-
-  // Polar midpoint integration over HBR disk (16 radial x 32 angular cells)
-  const nR = 16;
-  const nT = 32;
-  const dR = hbrKm / nR;
-  const dT = (2 * Math.PI) / nT;
-  const normConst = 1 / (2 * Math.PI * Math.sqrt(det));
-
-  let sum = 0;
-  for (let ir = 0; ir < nR; ir++) {
-    const r = (ir + 0.5) * dR;
-    for (let it = 0; it < nT; it++) {
-      const th = (it + 0.5) * dT;
-      const dx = r * Math.cos(th) - bx;
-      const dy = r * Math.sin(th) - by;
-      const q = dx * dx * inv11 + 2 * dx * dy * inv12 + dy * dy * inv22;
-      if (q < 80) {
-        sum += Math.exp(-0.5 * q) * r * dR * dT;
-      }
-    }
-  }
-  return Math.min(1, Math.max(0, normConst * sum));
+  return computePc2d3x3(missRic, vRelRic, cov, hbrKm);
 }
 
 export function RicEncounterView({

@@ -231,35 +231,151 @@ def _ephemeris_proxy_records(segments: list[EphemerisSegment]) -> list[OMMRecord
     return proxies
 
 
+def _normalize_norad_token(tok: object, source: str) -> str:
+    """Validate and normalize a single positive numeric NORAD ID."""
+    if isinstance(tok, bool):
+        msg = f"Invalid NORAD ID in {source}: {tok!r}"
+        raise ValueError(msg)
+    if isinstance(tok, int):
+        if tok <= 0:
+            msg = f"Invalid non-positive NORAD ID in {source}: {tok!r}"
+            raise ValueError(msg)
+        return str(tok)
+    if isinstance(tok, str):
+        raw = tok.strip()
+        if not raw or not raw.isdigit() or int(raw) <= 0:
+            msg = f"Invalid NORAD ID in {source}: {tok!r}"
+            raise ValueError(msg)
+        return raw.lstrip("0")
+    msg = f"Invalid NORAD ID in {source}: {tok!r}"
+    raise ValueError(msg)
+
+
+def _extract_watchlist_from_mapping_or_seq(data: object, source: str) -> set[str]:
+    """Validate a parsed JSON/YAML watchlist document strictly."""
+    allowed_keys = {"norad_ids", "satellites", "watchlist"}
+    raw_items: list[object]
+    if isinstance(data, list):
+        raw_items = data
+    elif isinstance(data, dict):
+        unknown = set(data.keys()) - allowed_keys
+        if unknown:
+            msg = (
+                f"Unsupported keys in watchlist {source}: {sorted(unknown)}. "
+                f"Allowed keys: {sorted(allowed_keys)}"
+            )
+            raise ValueError(msg)
+        raw_items = []
+        for key in allowed_keys:
+            if key in data:
+                val = data[key]
+                if not isinstance(val, list):
+                    msg = f"Watchlist key {key!r} in {source} must be a list of NORAD IDs"
+                    raise ValueError(msg)
+                raw_items.extend(val)
+    else:
+        msg = f"Watchlist {source} must be a list of NORAD IDs or a mapping with 'norad_ids'"
+        raise ValueError(msg)
+    return {_normalize_norad_token(item, source) for item in raw_items}
+
+
+def _parse_watchlist_file(watchlist: Path) -> set[str]:
+    """Strictly parse a .txt, .csv, .json, or .yaml/.yml watchlist file (fail loudly on errors)."""
+    import json as _json
+
+    if not watchlist.is_file():
+        msg = f"Watchlist file not found: {watchlist}"
+        raise ValueError(msg)
+
+    text = watchlist.read_text(encoding="utf-8")
+    suffix = watchlist.suffix.lower()
+    src = str(watchlist)
+
+    if suffix == ".json":
+        try:
+            parsed = _json.loads(text)
+        except ValueError as exc:
+            msg = f"Malformed JSON watchlist {src}: {exc}"
+            raise ValueError(msg) from exc
+        return _extract_watchlist_from_mapping_or_seq(parsed, src)
+
+    if suffix in {".yaml", ".yml"}:
+        try:
+            import yaml as _yaml  # type: ignore[import-untyped]
+        except ImportError:
+            _yaml = None
+        if _yaml is not None:
+            try:
+                parsed = _yaml.safe_load(text)
+            except Exception as exc:  # pragma: no cover - PyYAML parse error
+                msg = f"Malformed YAML watchlist {src}: {exc}"
+                raise ValueError(msg) from exc
+            return _extract_watchlist_from_mapping_or_seq(parsed, src)
+
+        # Strict subset-YAML fallback when PyYAML is absent: only allow recognized list keys
+        # and explicit sequence items; reject unknown keys or malformed lines loudly.
+        allowed_keys = {"norad_ids", "satellites", "watchlist"}
+        ids: set[str] = set()
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if ":" in line and not line.startswith("-"):
+                key, rest = line.split(":", 1)
+                key_clean = key.strip()
+                if key_clean not in allowed_keys:
+                    msg = (
+                        f"Unsupported YAML key {key_clean!r} at {src}:{line_no}. "
+                        f"Allowed keys: {sorted(allowed_keys)}"
+                    )
+                    raise ValueError(msg)
+                rest_clean = rest.strip()
+                if rest_clean:
+                    if not (rest_clean.startswith("[") and rest_clean.endswith("]")):
+                        msg = (
+                            f"Expected inline YAML list '[...]' for {key_clean!r} "
+                            f"at {src}:{line_no}"
+                        )
+                        raise ValueError(msg)
+                    inner = rest_clean[1:-1].strip()
+                    if inner:
+                        for tok in inner.split(","):
+                            ids.add(
+                                _normalize_norad_token(tok.strip().strip("\"'"), f"{src}:{line_no}")
+                            )
+                continue
+            if line.startswith("-"):
+                item = line[1:].strip().strip("\"'")
+                ids.add(_normalize_norad_token(item, f"{src}:{line_no}"))
+                continue
+            msg = f"Malformed YAML line at {src}:{line_no}: {raw_line!r}"
+            raise ValueError(msg)
+        return ids
+
+    # Plain-text / CSV watchlist: fail loudly on any non-numeric non-comment token
+    ids = set()
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for tok in line.replace(";", ",").split(","):
+            t = tok.strip()
+            if t:
+                ids.add(_normalize_norad_token(t, f"{src}:{line_no}"))
+    return ids
+
+
 def _parse_watchlist_ids(primary_ids: str | None, watchlist: Path | None) -> set[str] | None:
-    """Parse NORAD IDs from --primary-ids and/or a txt/yaml --watchlist file."""
+    """Parse NORAD IDs from --primary-ids and/or a txt/json/yaml --watchlist file."""
     if primary_ids is None and watchlist is None:
         return None
     ids: set[str] = set()
     if primary_ids:
         for tok in primary_ids.replace(";", ",").split(","):
-            cleaned = tok.strip().lstrip("0") or ("0" if tok.strip() else "")
-            if cleaned:
-                if not cleaned.isdigit():
-                    msg = f"Invalid NORAD ID in --primary-ids: {tok!r}"
-                    raise ValueError(msg)
-                ids.add(cleaned)
+            if tok.strip():
+                ids.add(_normalize_norad_token(tok, "--primary-ids"))
     if watchlist is not None:
-        if not watchlist.is_file():
-            msg = f"Watchlist file not found: {watchlist}"
-            raise ValueError(msg)
-        for raw_line in watchlist.read_text(encoding="utf-8").splitlines():
-            line = raw_line.split("#", 1)[0].strip()
-            if not line or line.endswith(":"):
-                continue
-            line = line.lstrip("-").strip().strip("\"'")
-            for tok in line.replace(";", ",").split(","):
-                t = tok.strip().strip("[]\"'")
-                if not t:
-                    continue
-                norm = t.lstrip("0") or "0"
-                if norm.isdigit():
-                    ids.add(norm)
+        ids.update(_parse_watchlist_file(watchlist))
     if not ids:
         msg = "Watchlist resolved to 0 valid numeric NORAD IDs."
         raise ValueError(msg)
@@ -582,6 +698,7 @@ def screen(
         propagator_name=propagator_name,
         maneuver_jumps=maneuver_jumps,
         hbr_km=hbr_km,
+        propagator=propagator,
     )
     report = build_screening_report(
         candidates,

@@ -1323,20 +1323,16 @@ export function App() {
               TCA: parsedCdm.tca,
               MISS_DISTANCE_KM: parsedCdm.missDistanceM / 1000,
               RELATIVE_SPEED_KMS: parsedCdm.relativeSpeedMs / 1000,
-              RELATIVE_POSITION_TEME_KM: [
-                parsedCdm.relPosRtnM[0] / 1000,
-                parsedCdm.relPosRtnM[1] / 1000,
-                parsedCdm.relPosRtnM[2] / 1000,
-              ],
-              RELATIVE_VELOCITY_TEME_KMS: [
-                parsedCdm.relVelRtnMs[0] / 1000,
-                parsedCdm.relVelRtnMs[1] / 1000,
-                parsedCdm.relVelRtnMs[2] / 1000,
-              ],
+              REF_FRAME: "RTN",
               RELATIVE_POSITION_RIC_KM: [
                 parsedCdm.relPosRtnM[0] / 1000,
                 parsedCdm.relPosRtnM[1] / 1000,
                 parsedCdm.relPosRtnM[2] / 1000,
+              ],
+              RELATIVE_VELOCITY_RIC_KMS: [
+                parsedCdm.relVelRtnMs[0] / 1000,
+                parsedCdm.relVelRtnMs[1] / 1000,
+                parsedCdm.relVelRtnMs[2] / 1000,
               ],
               OBJECT1: {
                 OBJECT_DESIGNATOR: parsedCdm.object1.designator,

@@ -363,6 +363,10 @@ export function ConjunctionInspector({
                 <strong style={{ color: "#34d399" }}>{burnOutcome.missKm.toFixed(3)} km</strong>
               </div>
               <div>
+                <span className="field-label">Post-burn Pc,max</span>
+                <span>&le; {burnOutcome.pcMaxAfter.toExponential(2)}</span>
+              </div>
+              <div>
                 <span className="field-label">Shifted RIC (km)</span>
                 <span>
                   {burnOutcome.ricKm

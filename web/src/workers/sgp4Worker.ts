@@ -92,7 +92,7 @@ function screenCustomTle(
 
   const noradStr = String(customSatrec.satnum).replace(/\D/g, "") || "99999";
   const meanMotionRevDay = (customSatrec.no * 1440) / (2 * Math.PI);
-  const mu = 398600.4418;
+  const mu = 398600.8; // WGS-72 gravitational parameter (matches Python MU_WGS72_KM3_S2)
   const nRadS = customSatrec.no / 60;
   const aKm = Math.cbrt(mu / (nRadS * nRadS));
   const perigeeKm = Math.max(0, aKm * (1 - customSatrec.ecco) - EARTH_RADIUS_KM);

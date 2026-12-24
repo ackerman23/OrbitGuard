@@ -147,6 +147,85 @@ export function interpolateOemEci(
 }
 
 /**
+ * Per-epoch IAU-76/FK5 rotation from EME2000/J2000/GCRF/ICRF into TEME
+ * (matching `src/orbitguard/propagator.py:_eme2000_to_teme_matrix`).
+ */
+function rotateEme2000ToTeme(
+  x: number,
+  y: number,
+  z: number,
+  date: Date,
+): { x: number; y: number; z: number } {
+  const jdUtc = date.getTime() / 86_400_000 + 2440587.5;
+  const tCent = (jdUtc - 2451545.0) / 36525.0;
+  const arcsec = Math.PI / (180 * 3600);
+  const deg = Math.PI / 180;
+
+  const zeta = (2306.2181 * tCent + 0.30188 * tCent * tCent + 0.017998 * tCent ** 3) * arcsec;
+  const theta = (2004.3109 * tCent - 0.42665 * tCent * tCent - 0.041833 * tCent ** 3) * arcsec;
+  const zAng = (2306.2181 * tCent + 1.09468 * tCent * tCent + 0.018203 * tCent ** 3) * arcsec;
+
+  const eps0 =
+    (84381.448 - 46.815 * tCent - 0.00059 * tCent * tCent + 0.001813 * tCent ** 3) * arcsec;
+  const omega = (125.04452 - 1934.136261 * tCent) * deg;
+  const lSun = (280.4665 + 36000.7698 * tCent) * deg;
+  const lMoon = (218.3165 + 481267.8813 * tCent) * deg;
+
+  const dPsi =
+    (-17.2 * Math.sin(omega) -
+      1.32 * Math.sin(2 * lSun) -
+      0.23 * Math.sin(2 * lMoon) +
+      0.21 * Math.sin(2 * omega)) *
+    arcsec;
+  const dEps =
+    (9.2 * Math.cos(omega) +
+      0.57 * Math.cos(2 * lSun) +
+      0.1 * Math.cos(2 * lMoon) -
+      0.09 * Math.cos(2 * omega)) *
+    arcsec;
+  const epsTrue = eps0 + dEps;
+  const eqE = dPsi * Math.cos(eps0);
+
+  // Apply passive rotations in sequence: Rz(+eqE) Rx(-epsTrue) Rz(-dPsi) Rx(eps0) Rz(-zAng) Ry(theta) Rz(-zeta)
+  let vx = x;
+  let vy = y;
+  let vz = z;
+  const rotZ = (a: number) => {
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    const nx = c * vx + s * vy;
+    const ny = -s * vx + c * vy;
+    vx = nx;
+    vy = ny;
+  };
+  const rotY = (a: number) => {
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    const nx = c * vx - s * vz;
+    const nz = s * vx + c * vz;
+    vx = nx;
+    vz = nz;
+  };
+  const rotX = (a: number) => {
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    const ny = c * vy + s * vz;
+    const nz = -s * vy + c * vz;
+    vy = ny;
+    vz = nz;
+  };
+
+  rotZ(-zeta);
+  rotY(theta);
+  rotZ(-zAng);
+  rotX(eps0);
+  rotZ(-dPsi);
+  rotX(-epsTrue);
+  rotZ(eqE);
+  return { x: vx, y: vy, z: vz };
+}
+
+/**
  * Convert an OEM inertial state into Three.js scene coordinates (Earth radii, +Y = North).
  */
 export function oemStateToScene(
@@ -159,20 +238,25 @@ export function oemStateToScene(
   if (!st) return null;
 
   const gmst = precomputedGmst ?? computeGmst(date);
-  const isFixedFrame = oem.refFrame.startsWith("ITRF") || oem.refFrame === "ECEF";
+  const rf = oem.refFrame.toUpperCase();
+  const isFixedFrame = rf.startsWith("ITRF") || rf === "ECEF";
+  const needsEme2000ToTeme =
+    !isFixedFrame && (rf === "EME2000" || rf === "J2000" || rf === "GCRF" || rf === "ICRF");
+
+  const temePos = needsEme2000ToTeme ? rotateEme2000ToTeme(st.x, st.y, st.z, date) : st;
 
   let vec: { x: number; y: number; z: number };
   if (frame === "eci") {
-    vec = isFixedFrame ? satellite.ecfToEci(st, gmst) : st;
+    vec = isFixedFrame ? satellite.ecfToEci(st, gmst) : temePos;
   } else {
-    vec = isFixedFrame ? st : satellite.eciToEcf(st, gmst);
+    vec = isFixedFrame ? st : satellite.eciToEcf(temePos, gmst);
   }
 
   return {
     x: vec.x / EARTH_RADIUS_KM,
     y: vec.z / EARTH_RADIUS_KM,
     z: -vec.y / EARTH_RADIUS_KM,
-    eciKm: [st.x, st.y, st.z],
+    eciKm: [temePos.x, temePos.y, temePos.z],
   };
 }
 

@@ -52,7 +52,7 @@ class AlfanoMaxResult:
 
     pc_max: float
     optimal_sigma_major_km: float
-    aspect_ratio: float
+    aspect_ratio: float | None
     hbr_km: float
     miss_distance_km: float
 
@@ -289,13 +289,19 @@ def compute_alfano_pc_max(
     miss_distance_km: float,
     hbr_km: float,
     *,
-    aspect_ratio: float = 1.0,
+    aspect_ratio: float | None = None,
 ) -> AlfanoMaxResult:
     """Compute Alfano's upper-bound collision probability Pc_max without covariance.
 
-    Maximizes the exact 2D encounter-plane collision probability over all covariance scales
-    ``sigma_major > 0`` with fixed ellipse aspect ratio ``AR = sigma_major / sigma_minor >= 1``
-    aligned along the miss vector (worst-case orientation).
+    When ``aspect_ratio`` is ``None`` (default) or ``math.inf``, returns the true
+    unbounded worst-case upper bound across all 2D positive-definite covariance
+    ellipses (the 1D degenerate-ellipse limit along the miss vector):
+    ``sigma* = sqrt(2 * d * R / ln((d + R) / (d - R)))``, approaching
+    ``sqrt(2 / (pi * e)) * (R / d)`` for ``R << d``.
+
+    When a finite ``aspect_ratio >= 1.0`` is supplied, maximizes the exact 2D
+    encounter-plane probability over all ``sigma_major > 0`` with fixed ellipse
+    aspect ratio ``AR = sigma_major / sigma_minor`` aligned along the miss vector.
     """
     if miss_distance_km < 0.0 or not math.isfinite(miss_distance_km):
         msg = f"miss_distance_km must be finite and non-negative, got {miss_distance_km}"
@@ -303,20 +309,43 @@ def compute_alfano_pc_max(
     if hbr_km <= 0.0 or not math.isfinite(hbr_km):
         msg = f"hbr_km must be finite and strictly positive, got {hbr_km}"
         raise ValueError(msg)
-    if aspect_ratio < 1.0 or not math.isfinite(aspect_ratio):
-        msg = f"aspect_ratio must be finite and >= 1.0, got {aspect_ratio}"
+    if aspect_ratio is not None and (math.isnan(aspect_ratio) or aspect_ratio < 1.0):
+        msg = f"aspect_ratio must be >= 1.0 or None, got {aspect_ratio}"
         raise ValueError(msg)
+
+    unbounded = aspect_ratio is None or math.isinf(aspect_ratio)
+    reported_ar: float | None = None if unbounded else aspect_ratio
 
     # Inside the combined hard-body sphere, worst-case Pc -> 1.0 as sigma -> 0
     if miss_distance_km <= hbr_km:
         return AlfanoMaxResult(
             pc_max=1.0,
             optimal_sigma_major_km=0.0,
-            aspect_ratio=aspect_ratio,
+            aspect_ratio=reported_ar,
             hbr_km=hbr_km,
             miss_distance_km=miss_distance_km,
         )
 
+    if unbounded:
+        # Exact closed-form maximum of P(d - R <= X <= d + R) over X ~ N(0, sigma^2):
+        # d/dsigma = 0  <=>  sigma* = sqrt(2 * d * R / ln((d + R) / (d - R)))
+        log_ratio = math.log1p((2.0 * hbr_km) / (miss_distance_km - hbr_km))
+        opt_sigma = math.sqrt((2.0 * miss_distance_km * hbr_km) / log_ratio)
+        pc_max = _gaussian_interval_prob(
+            miss_distance_km - hbr_km,
+            miss_distance_km + hbr_km,
+            0.0,
+            opt_sigma,
+        )
+        return AlfanoMaxResult(
+            pc_max=float(min(1.0, max(0.0, pc_max))),
+            optimal_sigma_major_km=opt_sigma,
+            aspect_ratio=None,
+            hbr_km=hbr_km,
+            miss_distance_km=miss_distance_km,
+        )
+
+    assert aspect_ratio is not None
     # Optimize in log(sigma_major) around the analytical thin-HBR peak sigma* = d / sqrt(2)
     sigma_guess = miss_distance_km / _SQRT2
     log_lo = math.log(max(1e-6 * hbr_km, 1e-4 * sigma_guess))

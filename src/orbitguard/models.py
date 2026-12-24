@@ -89,6 +89,27 @@ class OMMRecord(BaseModel):
     BSTAR: float = 0.0
     MEAN_MOTION_DOT: float = 0.0
     MEAN_MOTION_DDOT: float = 0.0
+    MEAN_ELEMENT_THEORY: str | None = None
+
+    @field_validator("MEAN_ELEMENT_THEORY", mode="before")
+    @classmethod
+    def _validate_mean_element_theory(cls, value: object) -> str | None:
+        """Reject non-SGP4 OMM records (e.g., DSST or SGP4-XP) before SGP4 propagation."""
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            msg = f"MEAN_ELEMENT_THEORY must be a string, got {type(value).__name__}"
+            raise ValueError(msg)
+        cleaned = value.strip().upper()
+        if not cleaned:
+            return None
+        if cleaned not in {"SGP4", "SGP/SGP4"}:
+            msg = (
+                f"Unsupported MEAN_ELEMENT_THEORY {cleaned!r}; "
+                "OrbitGuard SGP4Propagator requires 'SGP4'"
+            )
+            raise ValueError(msg)
+        return "SGP4"
 
     @field_validator("NORAD_CAT_ID", mode="before")
     @classmethod

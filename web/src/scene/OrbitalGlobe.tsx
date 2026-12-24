@@ -278,6 +278,14 @@ export function OrbitalGlobe({
     return list;
   }, [objects]);
 
+  const satsRef = useRef<FleetSatMeta[]>(sats);
+  satsRef.current = sats;
+  const syncFleetRef = useRef<((nextSats: FleetSatMeta[]) => void) | null>(null);
+
+  useEffect(() => {
+    syncFleetRef.current?.(sats);
+  }, [sats]);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -296,16 +304,8 @@ export function OrbitalGlobe({
       return sr;
     };
 
+    let currentSats: FleetSatMeta[] = [];
     const satById = new Map<string, FleetSatMeta>();
-    const byClass: Record<ObjectClass, FleetSatMeta[]> = {
-      payload: [],
-      debris: [],
-      station: [],
-    };
-    for (const s of sats) {
-      satById.set(s.obj.NORAD_CAT_ID_STR, s);
-      byClass[s.kind].push(s);
-    }
 
     // Offload fleet SGP4 propagation to a dedicated Web Worker (zero-allocation ping-pong Float32Array)
     let workerReady = false;
@@ -313,7 +313,7 @@ export function OrbitalGlobe({
     let recycleBuffer: ArrayBuffer | null = null;
     let lastWorkerDispatchMs = 0;
     let workerMaskDirty = true;
-    let activeVisibleCount = sats.length;
+    let activeVisibleCount = 0;
     let worker: Worker | null = null;
     try {
       worker = new Worker(new URL("../workers/sgp4Worker.ts", import.meta.url), {
@@ -618,45 +618,77 @@ export function OrbitalGlobe({
       points: THREE.Points;
     }
 
-    const denseFleet = sats.length > 1500;
-    const fleetLayers: FleetLayer[] = (["payload", "debris", "station"] as const).map((kind) => {
-      const list = byClass[kind];
-      const count = Math.max(list.length, 1);
-      const positions = new Float32Array(count * 3);
-      positions.fill(1e6);
-      const colors = new Float32Array(count * 3);
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-      geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-      // Fixed bounding sphere covering all Earth orbits so raycasting never locks onto
-      // the initial (1e6, 1e6, 1e6) off-screen sentinel positions before the worker responds.
-      geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
-      const tex = createMarkerTexture(kind);
-      const mat = new THREE.PointsMaterial({
-        map: tex,
-        vertexColors: true,
-        size:
-          kind === "station"
-            ? 0.092
-            : kind === "payload"
-              ? denseFleet
-                ? 0.052
-                : 0.068
-              : denseFleet
-                ? 0.046
-                : 0.058,
-        sizeAttenuation: true,
-        transparent: true,
-        alphaTest: 0.12,
-        depthWrite: false,
-      });
-      const points = new THREE.Points(geo, mat);
-      points.frustumCulled = false;
-      scene.add(points);
-      return { kind, list, positions, colors, geo, mat, tex, points };
-    });
+    let fleetLayers: FleetLayer[] = [];
 
-    if (worker && sats.length > 0) {
+    const applyFleet = (nextSats: FleetSatMeta[]) => {
+      for (const layer of fleetLayers) {
+        scene.remove(layer.points);
+        layer.geo.dispose();
+        layer.mat.dispose();
+        layer.tex.dispose();
+      }
+      currentSats = nextSats;
+      satById.clear();
+      const byClass: Record<ObjectClass, FleetSatMeta[]> = {
+        payload: [],
+        debris: [],
+        station: [],
+      };
+      for (const s of currentSats) {
+        satById.set(s.obj.NORAD_CAT_ID_STR, s);
+        byClass[s.kind].push(s);
+      }
+
+      const denseFleet = currentSats.length > 1500;
+      fleetLayers = (["payload", "debris", "station"] as const).map((kind) => {
+        const list = byClass[kind];
+        const count = Math.max(list.length, 1);
+        const positions = new Float32Array(count * 3);
+        positions.fill(1e6);
+        const colors = new Float32Array(count * 3);
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+        // Fixed bounding sphere covering all Earth orbits so raycasting never locks onto
+        // the initial (1e6, 1e6, 1e6) off-screen sentinel positions before the worker responds.
+        geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
+        const tex = createMarkerTexture(kind);
+        const mat = new THREE.PointsMaterial({
+          map: tex,
+          vertexColors: true,
+          size:
+            kind === "station"
+              ? 0.092
+              : kind === "payload"
+                ? denseFleet
+                  ? 0.052
+                  : 0.068
+                : denseFleet
+                  ? 0.046
+                  : 0.058,
+          sizeAttenuation: true,
+          transparent: true,
+          alphaTest: 0.12,
+          depthWrite: false,
+        });
+        const points = new THREE.Points(geo, mat);
+        points.frustumCulled = false;
+        scene.add(points);
+        return { kind, list, positions, colors, geo, mat, tex, points };
+      });
+
+      activeVisibleCount = currentSats.length;
+      recycleBuffer = null;
+      workerReady = false;
+      workerBusy = false;
+      workerMaskDirty = true;
+      colorDirtyRef.current = true;
+      if (worker && currentSats.length > 0) {
+        worker.postMessage({ type: "init", objects: currentSats.map((s) => s.obj) });
+      }
+    };
+
+    if (worker) {
       worker.onmessage = (e: MessageEvent) => {
         const data = e.data;
         if (data.type === "ready") {
@@ -666,6 +698,10 @@ export function OrbitalGlobe({
           workerBusy = false;
           const buf = data.buffer as ArrayBuffer;
           const flat = new Float32Array(buf);
+          // Ignore stale buffers from before an incremental shard merge
+          if (flat.length < currentSats.length * 3) {
+            return;
+          }
           for (const layer of fleetLayers) {
             for (let i = 0; i < layer.list.length; i++) {
               const gIdx = layer.list[i].globalIdx * 3;
@@ -681,8 +717,10 @@ export function OrbitalGlobe({
           recycleBuffer = buf;
         }
       };
-      worker.postMessage({ type: "init", objects: sats.map((s) => s.obj) });
     }
+
+    applyFleet(satsRef.current);
+    syncFleetRef.current = applyFleet;
 
     // Dynamic 3D miniature spacecraft models for focused object(s)
     let focusMeshA: THREE.Group | null = null;
@@ -929,7 +967,7 @@ export function OrbitalGlobe({
       clientX: number,
       clientY: number,
     ): { sat: FleetSatMeta; rect: DOMRect } | null => {
-      if (sats.length === 0) return null;
+      if (currentSats.length === 0) return null;
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -1014,7 +1052,7 @@ export function OrbitalGlobe({
         }
       }
 
-      if (sats.length === 0) return;
+      if (currentSats.length === 0) return;
 
       const hit = pickFleetAtClient(e.clientX, e.clientY);
       if (hit) {
@@ -1123,10 +1161,10 @@ export function OrbitalGlobe({
 
       if (worker && workerReady && workerMaskDirty) {
         workerMaskDirty = false;
-        const mask = new Uint8Array(sats.length);
+        const mask = new Uint8Array(currentSats.length);
         let visCount = 0;
-        for (let i = 0; i < sats.length; i++) {
-          const nid = sats[i].obj.NORAD_CAT_ID_STR;
+        for (let i = 0; i < currentSats.length; i++) {
+          const nid = currentSats[i].obj.NORAD_CAT_ID_STR;
           const keep =
             filterSet === null ||
             filterSet.has(nid) ||
@@ -1678,6 +1716,7 @@ export function OrbitalGlobe({
     rafId = window.requestAnimationFrame(animate);
 
     return () => {
+      syncFleetRef.current = null;
       window.cancelAnimationFrame(rafId);
       worker?.terminate();
       resizeObserver.disconnect();
@@ -1750,7 +1789,7 @@ export function OrbitalGlobe({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [sats, simTimeRef]);
+  }, [simTimeRef]);
 
   return (
     <div

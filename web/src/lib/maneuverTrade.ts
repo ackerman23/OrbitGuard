@@ -1,9 +1,12 @@
+import { computeAlfanoPcMaxUnbounded } from "./bplanePc";
+
 export type BurnAxis = "prograde" | "retrograde" | "radial" | "crosstrack";
 
 export interface ManeuverTradePoint {
   dvMs: number;
   missKm: number;
   ricKm: [number, number, number];
+  pcMaxAfter: number;
 }
 
 /**
@@ -41,6 +44,7 @@ export function evaluateBurnOutcome(
   dvMs: number,
   leadOrbits: number,
   meanMotionRevPerDay: number,
+  hbrKm = 0.02,
 ): ManeuverTradePoint {
   const shift = computeCwShiftRicKm(axis, dvMs, leadOrbits, meanMotionRevPerDay);
   const ricKm: [number, number, number] = [
@@ -48,10 +52,12 @@ export function evaluateBurnOutcome(
     baseRicKm[1] - shift[1],
     baseRicKm[2] - shift[2],
   ];
+  const missKm = Math.hypot(ricKm[0], ricKm[1], ricKm[2]);
   return {
     dvMs,
-    missKm: Math.hypot(ricKm[0], ricKm[1], ricKm[2]),
+    missKm,
     ricKm,
+    pcMaxAfter: computeAlfanoPcMaxUnbounded(missKm, hbrKm),
   };
 }
 
@@ -60,9 +66,10 @@ export function buildManeuverTradeCurve(
   axis: BurnAxis,
   leadOrbits: number,
   meanMotionRevPerDay: number,
+  hbrKm = 0.02,
 ): ManeuverTradePoint[] {
   const steps = [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
   return steps.map((dv) =>
-    evaluateBurnOutcome(baseRicKm, axis, dv, leadOrbits, meanMotionRevPerDay),
+    evaluateBurnOutcome(baseRicKm, axis, dv, leadOrbits, meanMotionRevPerDay, hbrKm),
   );
 }

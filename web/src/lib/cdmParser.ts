@@ -1,3 +1,5 @@
+import { computePc2d3x3 } from "./bplanePc";
+
 export interface CdmObjectData {
   name: string;
   designator: string;
@@ -271,79 +273,13 @@ export function computeCdmPc(cdm: ParsedCdm, hbrM: number, covScale = 1.0): numb
   const c2 = cdm.object2.covPosM2;
 
   // Symmetric 3x3 combined RTN covariance (m^2)
-  const C = [
+  const C: [[number, number, number], [number, number, number], [number, number, number]] = [
     [(c1[0] + c2[0]) * s2, (c1[1] + c2[1]) * s2, (c1[3] + c2[3]) * s2],
     [(c1[1] + c2[1]) * s2, (c1[2] + c2[2]) * s2, (c1[4] + c2[4]) * s2],
     [(c1[3] + c2[3]) * s2, (c1[4] + c2[4]) * s2, (c1[5] + c2[5]) * s2],
   ];
 
-  // Orthonormal B-plane basis (u1, u2) perpendicular to relative velocity
-  const v = cdm.relVelRtnMs;
-  const vNorm = Math.hypot(v[0], v[1], v[2]);
-  const w: [number, number, number] =
-    vNorm > 1e-6 ? [v[0] / vNorm, v[1] / vNorm, v[2] / vNorm] : [0, 1, 0];
-  const ref: [number, number, number] = Math.abs(w[0]) < 0.9 ? [1, 0, 0] : [0, 0, 1];
-  const cross = (a: [number, number, number], b: [number, number, number]): [number, number, number] => [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0],
-  ];
-  const norm = (a: [number, number, number]): [number, number, number] => {
-    const m = Math.hypot(a[0], a[1], a[2]) || 1;
-    return [a[0] / m, a[1] / m, a[2] / m];
-  };
-  const dot = (a: [number, number, number], b: [number, number, number]) =>
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const matVec = (a: [number, number, number]): [number, number, number] => [
-    C[0][0] * a[0] + C[0][1] * a[1] + C[0][2] * a[2],
-    C[1][0] * a[0] + C[1][1] * a[1] + C[1][2] * a[2],
-    C[2][0] * a[0] + C[2][1] * a[1] + C[2][2] * a[2],
-  ];
-
-  const u1 = norm(cross(w, ref));
-  const u2 = norm(cross(w, u1));
-
-  // Projected 2D miss vector (m)
-  const r = cdm.relPosRtnM;
-  const x0 = dot(r, u1);
-  const y0 = dot(r, u2);
-
-  // Projected 2x2 B-plane covariance
-  const Cu1 = matVec(u1);
-  const Cu2 = matVec(u2);
-  const a = Math.max(1e-6, dot(u1, Cu1));
-  const b = dot(u1, Cu2);
-  const d = Math.max(1e-6, dot(u2, Cu2));
-  const det = a * d - b * b;
-  if (det <= 1e-12) return 0;
-
-  const invA = d / det;
-  const invB = -b / det;
-  const invD = a / det;
-  const normFactor = 1 / (2 * Math.PI * Math.sqrt(det));
-
-  // Polar midpoint quadrature over disk radius hbrM (8 radial x 24 angular cells)
-  const nr = 8;
-  const nTheta = 24;
-  const dr = hbrM / nr;
-  const dTheta = (2 * Math.PI) / nTheta;
-  let integral = 0;
-
-  for (let ir = 0; ir < nr; ir++) {
-    const rad = (ir + 0.5) * dr;
-    const weight = rad * dr * dTheta;
-    for (let it = 0; it < nTheta; it++) {
-      const th = (it + 0.5) * dTheta;
-      const dx = x0 + rad * Math.cos(th);
-      const dy = y0 + rad * Math.sin(th);
-      const q = invA * dx * dx + 2 * invB * dx * dy + invD * dy * dy;
-      if (q < 80) {
-        integral += Math.exp(-0.5 * q) * weight;
-      }
-    }
-  }
-
-  return Math.min(1, Math.max(0, normFactor * integral));
+  return computePc2d3x3(cdm.relPosRtnM, cdm.relVelRtnMs, C, hbrM);
 }
 
 export function buildHbrSensitivity(cdm: ParsedCdm, covScale = 1.0): PcSensitivityPoint[] {

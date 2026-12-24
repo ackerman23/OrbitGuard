@@ -62,7 +62,7 @@ Depends only on `models.py`, `propagator.py`, `risk.py`, `numpy`, and `scipy`:
 
 ## 3. Live 3D Web Observatory (`web/`)
 
-A completely static frontend deployed to GitHub Pages via `.github/workflows/deploy-pages.yml` (refreshed every 6 hours UTC) and excluded from PyPI wheel/sdist builds in `pyproject.toml`:
+A completely static frontend deployed to GitHub Pages via `.github/workflows/deploy-pages.yml` (refreshed every 2 hours UTC) and excluded from PyPI wheel/sdist builds in `pyproject.toml`:
 - **Stack:** Vite + React + TypeScript + Three.js + `satellite.js`.
 - **60 FPS Performance:** Fleet SGP4 propagation runs off the main thread in `web/src/workers/sgp4Worker.ts` using zero-copy `Float32Array` transfers; the simulation clock (`SimClockStore`) updates HUDs without triggering root React re-renders.
 - **Features:** NASA Black Marble night city lights blended across the live UTC solar terminator, 1-orbit ECEF ground track & geodesic horizon footprint, interactive **3D RIC / B-plane** view with adjustable $1\sigma$/$3\sigma$ uncertainty ellipsoid (`RicEncounterView.tsx`), browser **CCSDS OEM overlay** (`oemParser.ts`), and local **Screen TLE**.

@@ -26,7 +26,7 @@ All results below were measured 100% offline (`pytest --disable-socket`) on a si
 |---|---|---|---|
 | **Tier 1 — Vallado SGP4 (`SGP4-VER.TLE`)** | Pos $\le 10^{-6}\text{ km}$, Vel $\le 10^{-9}\text{ km/s}$, 100% error codes | Max pos `1.203e-07 km`, max vel `4.997e-10 km/s`, `7/7` error codes matched (`666` valid rows) | **PASS** |
 | **Tier 2 — Synthetic & Hypothesis** | $\|\Delta\text{TCA}\| \le 0.01\text{ s}$, $\|\Delta d_{\min}\| \le 10^{-4}\text{ km}$, 0% FN/FP | Max $\|\Delta\text{TCA}\| = 1.14 \times 10^{-13}\text{ s}$, max $\|\Delta d_{\min}\| = 1.19 \times 10^{-12}\text{ km}$, 0% FN/FP | **PASS** |
-| **Tier 3 — SOCRATES Plus Reconciliation** | Recall $\ge 95\%$, $\|\Delta\text{TCA}\| \le 1.0\text{ s}$, $\|\Delta d_{\min}\| \le 0.1\text{ km}$, $\|\Delta v_{\text{rel}}\| \le 0.01\text{ km/s}$ | **100.00% recall (`16/16`)**, max $\|\Delta\text{TCA}\| = 0.0059\text{ s}$, max $\|\Delta d_{\min}\| = 0.00049\text{ km}$, max $\|\Delta v_{\text{rel}}\| = 0.000492\text{ km/s}$ | **PASS** |
+| **Tier 3 — SOCRATES Plus Reconciliation (Synthetic Schema Fixture)** | Recall $\ge 95\%$, $\|\Delta\text{TCA}\| \le 1.0\text{ s}$, $\|\Delta d_{\min}\| \le 0.1\text{ km}$, $\|\Delta v_{\text{rel}}\| \le 0.01\text{ km/s}$ | **100.00% recall (`16/16`)**, max $\|\Delta\text{TCA}\| = 0.0059\text{ s}$, max $\|\Delta d_{\min}\| = 0.00049\text{ km}$, max $\|\Delta v_{\text{rel}}\| = 0.000492\text{ km/s}$ *(synthetic 30-sat schema fixture; real archived CelesTrak snapshot tracked under benchmark Pillar 2)* | **PASS** |
 | **Scale — `N = 200` LEO, 24 h (`dt = 30 s`)** | $\le 2.0\text{ s}$ wall, $< 512\text{ MiB}$ peak RSS | **`0.533 s`** wall, **`114.4 MiB`** peak RSS | **PASS** |
 | **Scale — `N = 200` LEO, 7 d (`dt = 30 s`)** | $\le 15.0\text{ s}$ wall, $< 512\text{ MiB}$ peak RSS | **`3.799 s`** wall, **`305.0 MiB`** peak RSS | **PASS** |
 | **Scale — `N = 1,000` LEO, 7 d (`chunk = 24 h`)** | $< 512\text{ MiB}$ peak RSS | **`47.265 s`** wall, **`409.1 MiB`** peak RSS | **PASS** |
@@ -97,12 +97,14 @@ Targets: $|\Delta\text{TCA}| \le 0.01\text{ s}$, $|\Delta d_{\min}| \le 10^{-4}\
 
 ---
 
-## 5. Tier 3 — Real-Data Benchmark (CelesTrak SOCRATES Plus Reconciliation)
+## 5. Tier 3 — SOCRATES Plus Reconciliation Harness (Synthetic Schema-Matched Fixture)
+
+> **Fixture honesty note:** `tests/fixtures/socrates_30sat_fixture.csv` and `tests/fixtures/omm_30sat_snapshot/` are **synthetic**, schema-matched 30-satellite fixtures (`LEO550-CROSS-A/B`, `LEO420-CROSS-A/B`, placeholder `MAX_PROB`) created to verify the `validate-socrates` CSV parser, epoch-mismatch classifier, and recall/residual gates deterministically offline. They are **not** a live CelesTrak SOCRATES Plus production export; archiving simultaneous real CelesTrak GP + SOCRATES Plus snapshots is part of the open 5-pillar benchmark roadmap.
 
 **Test module:** [`tests/validation/test_socrates.py`](../tests/validation/test_socrates.py)  
 **Fixtures:**
-- Catalog snapshot: [`tests/fixtures/omm_30sat_snapshot/`](../tests/fixtures/omm_30sat_snapshot/) (`SHA-256: bbf651f52944e3f94486e7fd96eb13eeba06ca7eb77d06a48bd2e6313f2cb29a`, 30 LEO objects across 4 altitude shells, 1 stale element `> 7 d`)
-- Reference SOCRATES Plus CSV: [`tests/fixtures/socrates_30sat_fixture.csv`](../tests/fixtures/socrates_30sat_fixture.csv) (18 events: 16 epoch-matched in-catalog, 1 epoch-mismatched in-catalog, 1 out-of-catalog)
+- Synthetic catalog snapshot: [`tests/fixtures/omm_30sat_snapshot/`](../tests/fixtures/omm_30sat_snapshot/) (`SHA-256: bbf651f52944e3f94486e7fd96eb13eeba06ca7eb77d06a48bd2e6313f2cb29a`, 30 synthetic LEO objects across 4 altitude shells, 1 stale element `> 7 d`)
+- Synthetic SOCRATES-format CSV: [`tests/fixtures/socrates_30sat_fixture.csv`](../tests/fixtures/socrates_30sat_fixture.csv) (18 rows: 16 epoch-matched in-catalog, 1 epoch-mismatched in-catalog, 1 out-of-catalog)
 
 ### Measured Reconciliation Output
 

@@ -151,7 +151,7 @@ Public GP elements have no covariance and drift roughly **1–3 km/day** in-trac
 
    $$\Delta I_{\text{pair}} = \left[\sqrt{\Delta I_{\text{low},1}^2 + \Delta I_{\text{low},2}^2},\; \sqrt{\Delta I_{\text{high},1}^2 + \Delta I_{\text{high},2}^2}\right]$$
 
-3. **Snapshot-to-snapshot maneuver-jump detector (`--previous-snapshot`):** Compares semi-major axis $a$ and mean motion $n_{\text{rev}}$ between two catalog snapshots for the same NORAD ID and flags a potential burn when $|\Delta a| > 0.5\text{ km}$ or $|\Delta n_{\text{rev}}| > 0.002\text{ rev/day}$ (configurable via CLI).
+3. **Snapshot-to-snapshot maneuver-jump detector (`--previous-snapshot`):** Compares semi-major axis $a$ and mean motion $n_{\text{rev}}$ between two catalog snapshots for the same NORAD ID and flags a potential burn when $|\Delta a| \ge 0.5\text{ km}$ or $|\Delta n_{\text{rev}}| \ge 0.001\text{ rev/day}$ (configurable via CLI).
 
 *Reference:* Kelso, T. S. (2007), *"Validation of SGP4 and IS-GPS-200D Against GPS Precision Ephemerides,"* [AAS 07-127](https://celestrak.org/publications/AAS/07-127/).
 
@@ -161,8 +161,8 @@ Public GP elements have no covariance and drift roughly **1–3 km/day** in-trac
 
 To screen operator Special Perturbations ephemerides (`EphemerisPropagator` and `CompositePropagator` in `propagator.py`, plus `web/src/lib/oemParser.ts` in the browser):
 
-- **State interpolation:** Local cubic Hermite interpolation (using both tabulated position $\mathbf{r}_k$ and velocity $\mathbf{v}_k$ on each interval $[t_k, t_{k+1}]$) or high-order barycentric Lagrange interpolation for position-only tables. For any timestamp outside $[t_{\text{start}}, t_{\text{stop}}]$, the propagator returns error code `101` and `NaN` rather than extrapolating.
-- **Frame alignment (`EME2000`/`J2000` $\to$ `TEME`):** When mixing an `EME2000` operator OEM with a CelesTrak `TEME` GP object in `CompositePropagator`, `ephemeris.py` rotates `EME2000` states into `TEME` using the IAU-76/FK5 precession-nutation rotation matrix (equinox-based).
+- **State interpolation:** High-order Newton divided-difference Hermite interpolation (using both tabulated position $\mathbf{r}_k$ and velocity $\mathbf{v}_k$ across the stencil) or barycentric Lagrange interpolation (`Berrut & Trefethen, 2004`) with analytical derivatives—avoiding ill-conditioned monomial Vandermonde solves. For any timestamp outside $[t_{\text{start}}, t_{\text{stop}}]$, the propagator returns error code `101` and `NaN` rather than extrapolating.
+- **Frame alignment (`EME2000`/`J2000` $\to$ `TEME`):** When mixing an `EME2000` operator OEM with a CelesTrak `TEME` GP object in `CompositePropagator` (or rendering an OEM in `web/src/lib/oemParser.ts`), states are rotated per epoch using the IAU-76/FK5 precession-nutation matrix with passive Equation-of-the-Equinoxes removal $R_z(+\text{EqE})\,N(t)\,P(t)$.
 
 *References:* CCSDS 502.0-B-3 (2023), [Orbit Data Messages Blue Book](https://public.ccsds.org/Pubs/502x0b3e2tc11.pdf); Vallado (2013), *Fundamentals of Astrodynamics and Applications*, 4th ed., Ch. 3.
 
@@ -182,16 +182,18 @@ With projection matrix $P = [\hat{\mathbf{e}}_1,\;\hat{\mathbf{e}}_2]^\top \in \
 $$\mathbf{b} = P\,\mathbf{r}_{\text{rel}} \in \mathbb{R}^2, \qquad C_B = P\,(C_1 + C_2)\,P^\top \in \mathbb{R}^{2\times 2}$$
 
 ### 9.2 Cancellation-Free 2D Foster / Alfano Integral
-Diagonalizing $C_B = U\,\text{diag}(\sigma_x^2, \sigma_y^2)\,U^\top$ rotates the miss vector into principal axes $(x_m, y_m) = U^\top \mathbf{b}$. Integrating the 2D Gaussian over the circular Hard-Body Radius (HBR) disk $x^2 + y^2 \le R_{\text{HBR}}^2$ reduces analytically along the $y$-axis via the error function:
+Diagonalizing $C_B = U\,\text{diag}(\sigma_a^2, \sigma_b^2)\,U^\top$ with $\sigma_a \ge \sigma_b$ rotates the miss vector into principal axes $(a_m, b_m) = U^\top \mathbf{b}$. Integrating the 2D Gaussian over the circular Hard-Body Radius (HBR) disk $a^2 + b^2 \le R_{\text{HBR}}^2$ reduces analytically along the **wider** principal axis $a$ via `erfc` and numerically along the narrower axis $b$:
 
-$$P_c = \frac{1}{\sqrt{2\pi}\,\sigma_x} \int_{-R_{\text{HBR}}}^{R_{\text{HBR}}} \exp\!\left(-\frac{(x - x_m)^2}{2\sigma_x^2}\right) \cdot \frac{1}{2}\!\left[\operatorname{erf}\!\left(\frac{y_+(x) - y_m}{\sqrt{2}\,\sigma_y}\right) - \operatorname{erf}\!\left(\frac{-y_+(x) - y_m}{\sqrt{2}\,\sigma_y}\right)\right] dx$$
+$$P_c = \frac{1}{\sqrt{2\pi}\,\sigma_b} \int_{-R_{\text{HBR}}}^{R_{\text{HBR}}} \exp\!\left(-\frac{(b - b_m)^2}{2\sigma_b^2}\right) \cdot P\!\left(|A| \le \sqrt{R_{\text{HBR}}^2 - b^2}\right) db$$
 
-where $y_+(x) = \sqrt{R_{\text{HBR}}^2 - x^2}$. To avoid catastrophic cancellation in the tails (e.g., high aspect ratios up to $200:1$ where both `erf` arguments are near $\pm 1$), `risk.py` evaluates the bracket using `erfc` in the positive/negative tails before passing the smooth 1D integrand to `scipy.integrate.quad`.
+where $A \sim \mathcal{N}(a_m, \sigma_a^2)$ is evaluated via tail-safe `erfc` differences before passing the smooth 1D integrand to `scipy.integrate.quad` in Python (`risk.py`) or split 32-point Gauss-Legendre quadrature in the browser (`web/src/lib/bplanePc.ts`).
 
 ### 9.3 Alfano Maximum Collision Probability ($P_{c,\max}$)
-When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD reports Alfano's analytical upper bound over all possible aspect ratios and orientations of the covariance ellipse:
+When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD computes the exact unbounded Alfano upper bound across all 2D positive-definite covariance ellipses (the 1D degenerate-ellipse limit along the miss vector):
 
-$$P_{c,\max} = \frac{R_{\text{HBR}}^2}{d_{\min}^2 \cdot e} \quad (\text{exact disk scaling for } R_{\text{HBR}} \ll d_{\min};\; \text{full Alfano 2005 } \max_{\sigma} P_c \text{ in } \texttt{risk.py})$$
+$$\sigma^* = \sqrt{\frac{2\,d_{\min}\,R_{\text{HBR}}}{\ln\!\left(\frac{d_{\min} + R_{\text{HBR}}}{d_{\min} - R_{\text{HBR}}}\right)}}, \qquad P_{c,\max} = \frac{1}{2}\!\left[\operatorname{erfc}\!\left(\frac{d_{\min} - R_{\text{HBR}}}{\sqrt{2}\,\sigma^*}\right) - \operatorname{erfc}\!\left(\frac{d_{\min} + R_{\text{HBR}}}{\sqrt{2}\,\sigma^*}\right)\right]$$
+
+which approaches $\sqrt{\frac{2}{\pi e}}\,\frac{R_{\text{HBR}}}{d_{\min}} \approx 0.4839\,\frac{R_{\text{HBR}}}{d_{\min}}$ for $R_{\text{HBR}} \ll d_{\min}$ (and supports fixed finite aspect ratios `aspect_ratio >= 1.0`, whose isotropic `AR = 1` thin-HBR limit is $\frac{R_{\text{HBR}}^2}{e\,d_{\min}^2}$).
 
 *References:*
 - Foster, J. L., & Estes, H. S. (1992), *"A Parametric Analysis of Orbital Debris Collision Probability and Maneuver Rate for Space Vehicles,"* NASA/JSC-25898.

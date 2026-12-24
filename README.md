@@ -116,7 +116,7 @@ orbitguard fetch --group stations --format json --output-dir data/snapshots
 
 ### 2. Reconcile Against CelesTrak SOCRATES Plus
 
-To check screening results against a local CelesTrak SOCRATES Plus CSV export, run `validate-socrates`. It matches pairs by NORAD ID and TCA, and separates epoch-matched pairs from epoch-mismatched ones so SGP4 catalog drift doesn't get confused with a screening bug:
+To check screening results against a local CelesTrak SOCRATES Plus CSV export, run `validate-socrates`. It matches pairs by NORAD ID and TCA, and separates epoch-matched pairs from epoch-mismatched ones so SGP4 catalog drift doesn't get confused with a screening bug. The command below runs against the bundled **synthetic schema-matched** 30-satellite fixture (`tests/fixtures/socrates_30sat_fixture.csv`) for offline CI verification; swap in a simultaneous live CelesTrak OMM snapshot + SOCRATES Plus CSV export to benchmark against real orbital catalogs:
 
 ```bash
 orbitguard validate-socrates \
@@ -209,16 +209,16 @@ The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog 
 
 ## Roadmap
 
-Work is tracked across Milestones `M0`–`M10` ([Issues](https://github.com/ackerman23/OrbitGuard/issues)):
+Work is tracked across Milestones `M0`–`M12` ([Issues](https://github.com/ackerman23/OrbitGuard/issues)):
 
-- **v1.0 Core Python Engine (`M0`–`M5`, shipped):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES validation → [`v1.0.0` release](https://github.com/ackerman23/OrbitGuard/releases/tag/v1.0.0).
-- **v1.1 Live 3D Orbital Observatory (`M6`, `#49`–`#50`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages with a 6-hourly GitHub Actions refresh.
+- **v1.0 Core Python Engine (`M0`–`M5`, shipped):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES reconciliation → [`v1.0.0` release](https://github.com/ackerman23/OrbitGuard/releases/tag/v1.0.0).
+- **v1.1 Live 3D Orbital Observatory (`M6`, `#49`–`#50`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages.
 - **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`, shipped):** GP freshness grading, empirical drift bands, snapshot maneuver-jump detection (`--previous-snapshot`), CCSDS OEM/OCM parser, `EphemerisPropagator`, `CompositePropagator`, and CLI `--ephemeris` mode.
-- **v2.0 Collision Probability (`M8`, `#44`–`#45`, shipped):** Pure-Python 2D B-plane collision probability ($P_c$ + Alfano $P_{c,\max}$) in `risk.py`, validated offline against NASA CARA / Alfano benchmark regimes and surfaced across JSON/CSV, Plotly HTML, and the 3D web inspector.
-- **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`, shipped):** NASA Black Marble night city lights, 1-orbit ground tracks & horizon coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, 10k+ active regime shards with density slider & constellation filters, WebP textures, baked skydome, and 2-hour live refresh.
-- **PyPI Distribution (`M10`, `#57`):** Automated OIDC Trusted Publishing for `pip install orbitguard`.
-- **v2.2 Ground Visibility, Satellite Dossier & Sky Analytics (`M11`, `#66`–`#68`):** City/ground-station pass predictor (AOS/MAX/LOS, visibility, Doppler, CSV/iCal), on-demand Satellite Dossier (SATCAT + mission metadata), altitude congestion histogram, and re-entry watchlist.
-- **v2.3 Professional Conjunction Ops & Fleet Tools (`M12`, `#69`–`#71`):** Client-side CCSDS CDM drag-and-drop inspector, impulsive $\Delta v$ maneuver trade-space calculator, and 1-to-many custom fleet screening.
+- **v2.0 Collision Probability (`M8`, `#44`–`#45`, shipped):** Pure-Python 2D B-plane collision probability ($P_c$ + unbounded Alfano $P_{c,\max}$) in `risk.py`, validated offline against NASA CARA / Alfano benchmark regimes and surfaced across JSON/CSV, Plotly HTML, and the 3D web inspector.
+- **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`, shipped):** NASA Black Marble night city lights, 1-orbit ground tracks & horizon coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, 17k+ active regime shards with density slider & constellation filters, WebP textures, baked skydome, and 2-hour live refresh.
+- **PyPI Packaging (`M10`, `#57`, shipped):** Pure-Python wheel/sdist checks and automated OIDC Trusted Publishing workflow for `pip install orbitguard`.
+- **v2.2 Ground Visibility, Satellite Dossier & Sky Analytics (`M11`, `#66`–`#68`, shipped):** City/ground-station pass predictor (AOS/MAX/LOS, visibility, Doppler, CSV/iCal), on-demand Satellite Dossier (SATCAT + mission metadata), altitude congestion histogram, and re-entry watchlist.
+- **v2.3 Professional Conjunction Ops & Fleet Tools (`M12`, `#69`–`#71`, shipped):** Client-side CCSDS CDM drag-and-drop inspector, impulsive $\Delta v$ maneuver trade-space calculator, and 1-to-many custom fleet screening.
 
 See [docs/roadmap.md](docs/roadmap.md) for the full roadmap, future 3D observatory features, 10k+ scalability plans, and PyPI distribution notes.
 

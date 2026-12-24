@@ -352,11 +352,12 @@ def parse_ocm_text(text: str) -> list[EphemerisSegment]:
     traj_vel_scale = 1.0
 
     cov_meta: dict[str, str] = {}
-    cov_list: list[CovarianceMatrix] = []
+    cov_blocks: list[tuple[dict[str, str], list[CovarianceMatrix]]] = []
+    current_covs: list[CovarianceMatrix] = []
     cov_pos_scale = 1.0
     cov_vel_scale = 1.0
 
-    raw_segments: list[tuple[dict[str, str], list[EphemerisState]]] = []
+    raw_segments: list[tuple[dict[str, str], list[EphemerisState], str | None]] = []
 
     for line_no, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
@@ -401,16 +402,18 @@ def parse_ocm_text(text: str) -> list[EphemerisSegment]:
                 merged_meta["USEABLE_STOP_TIME"] = _parse_epoch_or_offset(
                     traj_meta["USEABLE_STOP_TIME"], epoch_tzero
                 ).isoformat()
-            raw_segments.append((merged_meta, traj_states))
+            raw_segments.append((merged_meta, traj_states, traj_meta.get("TRAJ_ID")))
             mode = "BODY"
             continue
         if upper == "COV_START":
             mode = "COV"
             cov_meta = {}
+            current_covs = []
             cov_pos_scale = 1.0
             cov_vel_scale = 1.0
             continue
         if upper == "COV_STOP":
+            cov_blocks.append((cov_meta, current_covs))
             mode = "BODY"
             continue
 
@@ -490,7 +493,7 @@ def parse_ocm_text(text: str) -> list[EphemerisSegment]:
             except ValueError as exc:
                 msg = f"Invalid numeric values in OCM COV row at line {line_no}: {raw_line!r}"
                 raise EphemerisParseError(msg) from exc
-            cov_list.append(
+            current_covs.append(
                 CovarianceMatrix(
                     EPOCH=epoch,
                     COV_REF_FRAME=cov_meta.get("COV_REF_FRAME"),
@@ -506,15 +509,47 @@ def parse_ocm_text(text: str) -> list[EphemerisSegment]:
         msg = "No TRAJ blocks found in CCSDS OCM payload"
         raise EphemerisParseError(msg)
 
+    # Match each COV block to its owning TRAJ segment via COV_BASIS_ID / TRAJ_ID first,
+    # otherwise by epoch containment (with nearest-segment fallback).
+    seg_covs: list[list[CovarianceMatrix]] = [[] for _ in raw_segments]
+    traj_id_to_idx: dict[str, int] = {
+        tid: idx for idx, (_m, _s, tid) in enumerate(raw_segments) if tid
+    }
+    seg_bounds: list[tuple[datetime, datetime]] = [
+        (states[0].EPOCH, states[-1].EPOCH) for _m, states, _tid in raw_segments if states
+    ]
+
+    for c_meta, c_rows in cov_blocks:
+        if not c_rows:
+            continue
+        basis_id = c_meta.get("COV_BASIS_ID")
+        if basis_id and basis_id in traj_id_to_idx:
+            seg_covs[traj_id_to_idx[basis_id]].extend(c_rows)
+            continue
+        for cov_row in c_rows:
+            matched_any = False
+            for idx, (seg_start, seg_stop) in enumerate(seg_bounds):
+                if seg_start <= cov_row.EPOCH <= seg_stop:
+                    seg_covs[idx].append(cov_row)
+                    matched_any = True
+            if not matched_any and seg_bounds:
+                best_idx = min(
+                    range(len(seg_bounds)),
+                    key=lambda idx: min(
+                        abs((cov_row.EPOCH - seg_bounds[idx][0]).total_seconds()),
+                        abs((cov_row.EPOCH - seg_bounds[idx][1]).total_seconds()),
+                    ),
+                )
+                seg_covs[best_idx].append(cov_row)
+
     segments: list[EphemerisSegment] = []
-    for idx, (seg_meta, seg_states) in enumerate(raw_segments):
-        attached_covs = cov_list if idx == 0 else []
+    for idx, (seg_meta, seg_states, _tid) in enumerate(raw_segments):
         segments.append(
             _build_segment(
                 fmt="OCM",
                 meta=seg_meta,
                 states=seg_states,
-                covariances=attached_covs,
+                covariances=seg_covs[idx],
             )
         )
     return segments

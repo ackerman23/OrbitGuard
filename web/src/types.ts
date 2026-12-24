@@ -133,9 +133,11 @@ export interface ConjunctionCandidate {
   TCA: string;
   MISS_DISTANCE_KM: number;
   RELATIVE_SPEED_KMS: number;
-  RELATIVE_POSITION_TEME_KM: [number, number, number];
-  RELATIVE_VELOCITY_TEME_KMS: [number, number, number];
+  REF_FRAME?: string;
+  RELATIVE_POSITION_TEME_KM?: [number, number, number];
+  RELATIVE_VELOCITY_TEME_KMS?: [number, number, number];
   RELATIVE_POSITION_RIC_KM: [number, number, number];
+  RELATIVE_VELOCITY_RIC_KMS?: [number, number, number];
   COMBINED_INTRACK_DRIFT_KM?: [number, number] | null;
   MANEUVER_WARNING?: boolean;
   OBJECT1: ConjunctionObjectSummary;

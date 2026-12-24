@@ -27,7 +27,7 @@ from orbitguard.models import (
     estimate_intrack_drift_km,
 )
 from orbitguard.propagator import FloatArray, GridState, PairState, Propagator
-from orbitguard.risk import compute_alfano_pc_max
+from orbitguard.risk import compute_alfano_pc_max, compute_pc_2d
 
 logger = logging.getLogger(__name__)
 
@@ -850,11 +850,13 @@ def build_conjunction_candidates(
     maneuver_jumps: Mapping[str, ManeuverJump] | None = None,
     hbr_km: float = 0.02,
     compute_pc_max: bool = True,
+    propagator: Propagator | None = None,
 ) -> list[ConjunctionCandidate]:
     """Convert refined PairEncounter records into validated ConjunctionCandidate models."""
     created_utc = creation_date.astimezone(UTC) if creation_date is not None else datetime.now(UTC)
     cfg_sha = config.config_sha256()
     jumps = maneuver_jumps or {}
+    cov_fn = getattr(propagator, "covariance_teme_at", None) if propagator is not None else None
     candidates: list[ConjunctionCandidate] = []
     for enc in encounters:
         rec1 = records[enc.idx_a]
@@ -880,11 +882,44 @@ def build_conjunction_candidates(
             and obj2.ESTIMATED_INTRACK_DRIFT_KM is not None
             else None
         )
+        pc_val: float | None = None
         pc_max_val: float | None = None
         cov_source: str | None = None
+        if propagator is not None and callable(cov_fn):
+            pair_tca = propagator.propagate_pair(enc.idx_a, enc.idx_b, enc.tca_utc, 0.0)
+            if pair_tca.err_a == 0 and pair_tca.err_b == 0:
+                cov_a: FloatArray | None = cov_fn(
+                    enc.idx_a, enc.tca_utc, pair_tca.r_a, pair_tca.v_a
+                )
+                cov_b: FloatArray | None = cov_fn(
+                    enc.idx_b, enc.tca_utc, pair_tca.r_b, pair_tca.v_b
+                )
+                if cov_a is not None and cov_b is not None:
+                    combined_cov = cov_a + cov_b
+                    cov_source = "CCSDS_EPHEMERIS_COMBINED"
+                elif cov_a is not None:
+                    combined_cov = cov_a
+                    cov_source = "CCSDS_EPHEMERIS_PRIMARY_ONLY"
+                elif cov_b is not None:
+                    combined_cov = cov_b
+                    cov_source = "CCSDS_EPHEMERIS_SECONDARY_ONLY"
+                else:
+                    combined_cov = None
+                if combined_cov is not None and enc.relative_speed_kms > 0.0:
+                    try:
+                        pc_val = compute_pc_2d(
+                            enc.rel_pos_teme_km,
+                            enc.rel_vel_teme_kms,
+                            combined_cov,
+                            hbr_km=hbr_km,
+                        ).pc
+                    except ValueError:
+                        pc_val = None
+                        cov_source = None
         if compute_pc_max:
             pc_max_val = compute_alfano_pc_max(enc.miss_distance_km, hbr_km).pc_max
-            cov_source = "NONE_ALFANO_UPPER_BOUND"
+            if cov_source is None:
+                cov_source = "NONE_ALFANO_UPPER_BOUND"
         candidates.append(
             ConjunctionCandidate(
                 CREATION_DATE=created_utc,
@@ -900,7 +935,8 @@ def build_conjunction_candidates(
                 RELATIVE_POSITION_RIC_KM=enc.rel_pos_ric_km,
                 COMBINED_INTRACK_DRIFT_KM=combined_drift,
                 MANEUVER_WARNING=obj1.MANEUVER_FLAG or obj2.MANEUVER_FLAG,
-                HBR_KM=hbr_km if compute_pc_max else None,
+                HBR_KM=hbr_km if (compute_pc_max or pc_val is not None) else None,
+                COLLISION_PROBABILITY=pc_val,
                 PC_MAX=pc_max_val,
                 COVARIANCE_SOURCE=cov_source,
                 OBJECT1=obj1,

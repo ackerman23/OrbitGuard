@@ -272,24 +272,191 @@ def _eme2000_to_teme_matrix(jd_utc: float) -> FloatArray:
     eps_true = eps0 + d_eps
 
     nut = _rot_x(-eps_true) @ _rot_z(-d_psi) @ _rot_x(eps0)
-    # Remove equation of the equinoxes to arrive at TEME (True Equator, Mean Equinox)
+    # Remove equation of the equinoxes to arrive at TEME (True Equator, Mean Equinox).
+    # ROT3(GMST) r_TEME = ROT3(GMST + EqE) r_TOD => passive r_TEME = ROT3(+EqE) r_TOD.
     eq_equinoxes = d_psi * math.cos(eps0)
-    return _rot_z(-eq_equinoxes) @ nut @ prec
+    return _rot_z(eq_equinoxes) @ nut @ prec
 
 
-def _horner_eval_pos_vel(
-    coeffs: FloatArray,
-    s: FloatArray,
+def _eme2000_to_teme_matrices(jd_utc: FloatArray) -> FloatArray:
+    """Vectorized IAU-76/FK5 EME2000/GCRF -> TEME rotation matrices of shape (M, 3, 3)."""
+    t_cent = (jd_utc - 2451545.0) / 36525.0
+    arcsec_to_rad = math.pi / (180.0 * 3600.0)
+    deg_to_rad = math.pi / 180.0
+
+    zeta = (2306.2181 * t_cent + 0.30188 * t_cent**2 + 0.017998 * t_cent**3) * arcsec_to_rad
+    theta = (2004.3109 * t_cent - 0.42665 * t_cent**2 - 0.041833 * t_cent**3) * arcsec_to_rad
+    z_ang = (2306.2181 * t_cent + 1.09468 * t_cent**2 + 0.018203 * t_cent**3) * arcsec_to_rad
+
+    eps0 = (
+        84381.448 - 46.8150 * t_cent - 0.00059 * t_cent**2 + 0.001813 * t_cent**3
+    ) * arcsec_to_rad
+    omega = (125.04452 - 1934.136261 * t_cent) * deg_to_rad
+    l_sun = (280.4665 + 36000.7698 * t_cent) * deg_to_rad
+    l_moon = (218.3165 + 481267.8813 * t_cent) * deg_to_rad
+
+    d_psi = (
+        -17.20 * np.sin(omega)
+        - 1.32 * np.sin(2.0 * l_sun)
+        - 0.23 * np.sin(2.0 * l_moon)
+        + 0.21 * np.sin(2.0 * omega)
+    ) * arcsec_to_rad
+    d_eps = (
+        9.20 * np.cos(omega)
+        + 0.57 * np.cos(2.0 * l_sun)
+        + 0.10 * np.cos(2.0 * l_moon)
+        - 0.09 * np.cos(2.0 * omega)
+    ) * arcsec_to_rad
+    eps_true = eps0 + d_eps
+    eq_equinoxes = d_psi * np.cos(eps0)
+
+    def _rz(ang: FloatArray) -> FloatArray:
+        c = np.cos(ang)
+        s = np.sin(ang)
+        m = np.zeros((len(ang), 3, 3), dtype=np.float64)
+        m[:, 0, 0] = c
+        m[:, 0, 1] = s
+        m[:, 1, 0] = -s
+        m[:, 1, 1] = c
+        m[:, 2, 2] = 1.0
+        return m
+
+    def _ry(ang: FloatArray) -> FloatArray:
+        c = np.cos(ang)
+        s = np.sin(ang)
+        m = np.zeros((len(ang), 3, 3), dtype=np.float64)
+        m[:, 0, 0] = c
+        m[:, 0, 2] = -s
+        m[:, 1, 1] = 1.0
+        m[:, 2, 0] = s
+        m[:, 2, 2] = c
+        return m
+
+    def _rx(ang: FloatArray) -> FloatArray:
+        c = np.cos(ang)
+        s = np.sin(ang)
+        m = np.zeros((len(ang), 3, 3), dtype=np.float64)
+        m[:, 0, 0] = 1.0
+        m[:, 1, 1] = c
+        m[:, 1, 2] = s
+        m[:, 2, 1] = -s
+        m[:, 2, 2] = c
+        return m
+
+    prec = _rz(-z_ang) @ _ry(theta) @ _rz(-zeta)
+    nut = _rx(-eps_true) @ _rz(-d_psi) @ _rx(eps0)
+    return np.asarray(_rz(eq_equinoxes) @ nut @ prec, dtype=np.float64)
+
+
+def _ric_to_inertial_matrix(r_vec: FloatArray, v_vec: FloatArray) -> FloatArray:
+    """Return 3x3 orthogonal matrix Q mapping RIC/RTN vectors into the inertial frame."""
+    r_norm = float(np.linalg.norm(r_vec))
+    if r_norm == 0.0:
+        msg = "Position vector has zero magnitude; RIC basis is undefined"
+        raise ValueError(msg)
+    u_r = r_vec / r_norm
+    h_vec = np.cross(r_vec, v_vec)
+    h_norm = float(np.linalg.norm(h_vec))
+    if h_norm == 0.0:
+        msg = "Angular momentum (r x v) is zero; RIC basis is undefined"
+        raise ValueError(msg)
+    u_c = h_vec / h_norm
+    u_i = np.cross(u_c, u_r)
+    return np.column_stack((u_r, u_i, u_c))
+
+
+def _barycentric_weights(s_nodes: FloatArray) -> FloatArray:
+    """Compute barycentric Lagrange weights w_j = 1 / prod_{m != j} (s_j - s_m)."""
+    diff = s_nodes[:, None] - s_nodes[None, :]
+    np.fill_diagonal(diff, 1.0)
+    return np.asarray(1.0 / np.prod(diff, axis=1), dtype=np.float64)
+
+
+def _barycentric_eval_pos_vel(
+    s_nodes: FloatArray,
+    r_nodes: FloatArray,
+    weights: FloatArray,
+    s_query: FloatArray,
     half_span: float,
 ) -> tuple[FloatArray, FloatArray]:
-    """Evaluate polynomial r(s) and derivative dr/dt = (dr/ds) / half_span via Horner's method."""
-    deg = coeffs.shape[0] - 1
-    r = np.broadcast_to(coeffs[deg], (len(s), 3)).copy()
-    dr_ds = np.zeros((len(s), 3), dtype=np.float64)
-    s_col = s[:, None]
-    for p in range(deg - 1, -1, -1):
-        dr_ds = dr_ds * s_col + r
-        r = r * s_col + coeffs[p]
+    """Evaluate barycentric Lagrange polynomial r(s) and derivative dr/dt stably."""
+    n_q = len(s_query)
+    r_out = np.empty((n_q, 3), dtype=np.float64)
+    v_out = np.empty((n_q, 3), dtype=np.float64)
+    k = len(s_nodes)
+
+    for q_idx, s_val in enumerate(s_query):
+        diffs = float(s_val) - s_nodes
+        exact = np.flatnonzero(np.abs(diffs) <= 1e-14)
+        if len(exact) > 0:
+            i = int(exact[0])
+            r_out[q_idx] = r_nodes[i]
+            # Exact barycentric derivative at node s_i:
+            # p'(s_i) = -(1/w_i) * sum_{j != i} w_j * (r_i - r_j) / (s_i - s_j)
+            deriv = np.zeros(3, dtype=np.float64)
+            for j in range(k):
+                if j == i:
+                    continue
+                deriv += weights[j] * (r_nodes[i] - r_nodes[j]) / (s_nodes[i] - s_nodes[j])
+            v_out[q_idx] = (-deriv / weights[i]) / half_span
+        else:
+            inv_d = 1.0 / diffs
+            term = weights * inv_d
+            denom = float(np.sum(term))
+            p_val = (term @ r_nodes) / denom
+            r_out[q_idx] = p_val
+            # Berrut & Trefethen (2004) barycentric derivative away from nodes:
+            # p'(s) = sum_j [w_j / (s - s_j)^2 * (p(s) - r_j)] / sum_j [w_j / (s - s_j)]
+            d_num = (term * inv_d) @ (p_val[None, :] - r_nodes)
+            v_out[q_idx] = (d_num / denom) / half_span
+    return r_out, v_out
+
+
+def _hermite_newton_coeffs(
+    s_nodes: FloatArray,
+    r_nodes: FloatArray,
+    v_nodes_scaled: FloatArray,
+) -> tuple[FloatArray, FloatArray]:
+    """Build Newton divided-difference Hermite table (Burden & Faires Alg. 3.3)."""
+    k = len(s_nodes)
+    n = 2 * k
+    z = np.empty(n, dtype=np.float64)
+    dd = np.empty((n, 3), dtype=np.float64)
+    for i in range(k):
+        z[2 * i] = s_nodes[i]
+        z[2 * i + 1] = s_nodes[i]
+        dd[2 * i] = r_nodes[i]
+        dd[2 * i + 1] = r_nodes[i]
+
+    # Column 1 (first divided differences; repeated nodes use analytical derivative)
+    for i in range(n - 1, 0, -1):
+        if i % 2 == 1:
+            dd[i] = v_nodes_scaled[i // 2]
+        else:
+            dd[i] = (dd[i] - dd[i - 1]) / (z[i] - z[i - 1])
+
+    # Higher-order divided differences in place
+    for order in range(2, n):
+        for i in range(n - 1, order - 1, -1):
+            dd[i] = (dd[i] - dd[i - 1]) / (z[i] - z[i - order])
+
+    return z, dd
+
+
+def _newton_hermite_eval_pos_vel(
+    z_nodes: FloatArray,
+    dd_coeffs: FloatArray,
+    s_query: FloatArray,
+    half_span: float,
+) -> tuple[FloatArray, FloatArray]:
+    """Evaluate Newton-form Hermite polynomial r(s) and derivative dr/dt simultaneously."""
+    n = len(z_nodes)
+    r = np.broadcast_to(dd_coeffs[n - 1], (len(s_query), 3)).copy()
+    dr_ds = np.zeros((len(s_query), 3), dtype=np.float64)
+    for j in range(n - 2, -1, -1):
+        factor = (s_query - z_nodes[j])[:, None]
+        dr_ds = dr_ds * factor + r
+        r = r * factor + dd_coeffs[j]
     return r, dr_ds / half_span
 
 
@@ -306,6 +473,7 @@ class _CompiledSegment:
         self.target_frame = target_frame
         self.needs_teme_rot = target_frame == "TEME" and segment.REF_FRAME != "TEME"
         self.epoch0 = segment.STATES[0].EPOCH
+        self.jd0, self.fr0 = _split_jd_scalar(self.epoch0, 0.0)
         self.times_s = np.array(
             [(s.EPOCH - self.epoch0).total_seconds() for s in segment.STATES],
             dtype=np.float64,
@@ -330,14 +498,13 @@ class _CompiledSegment:
         else:
             self.stencil_k = min(self.num_states, max(2, segment.INTERPOLATION_DEGREE + 1))
 
-        self._stencil_cache: dict[int, tuple[float, float, FloatArray]] = {}
-        self._rot_matrix: FloatArray | None = None
-        if self.needs_teme_rot:
-            mid_s = 0.5 * (self.valid_start_s + self.valid_stop_s)
-            jd_mid, fr_mid = _split_jd_scalar(self.epoch0, mid_s)
-            self._rot_matrix = _eme2000_to_teme_matrix(jd_mid + fr_mid)
+        self._stencil_cache: dict[
+            int, tuple[float, float, FloatArray, FloatArray, FloatArray | None]
+        ] = {}
 
-    def _get_stencil_coeffs(self, start: int) -> tuple[float, float, FloatArray]:
+    def _get_stencil(
+        self, start: int
+    ) -> tuple[float, float, FloatArray, FloatArray, FloatArray | None]:
         cached = self._stencil_cache.get(start)
         if cached is not None:
             return cached
@@ -351,21 +518,19 @@ class _CompiledSegment:
         half_span = 0.5 * float(t_nodes[-1] - t_nodes[0])
         s_nodes = (t_nodes - t_mid) / half_span
 
-        k = self.stencil_k
         if self.interpolation == "HERMITE":
-            n_terms = 2 * k
-            powers = np.arange(n_terms, dtype=np.float64)
-            vander = np.zeros((n_terms, n_terms), dtype=np.float64)
-            vander[:k, :] = s_nodes[:, None] ** powers[None, :]
-            vander[k:, 1:] = powers[1:][None, :] * (s_nodes[:, None] ** (powers[1:] - 1.0)[None, :])
-            rhs = np.vstack((r_nodes, v_nodes * half_span))
-            coeffs = np.asarray(np.linalg.solve(vander, rhs), dtype=np.float64)
+            z_nodes, dd_coeffs = _hermite_newton_coeffs(s_nodes, r_nodes, v_nodes * half_span)
+            entry: tuple[float, float, FloatArray, FloatArray, FloatArray | None] = (
+                t_mid,
+                half_span,
+                z_nodes,
+                dd_coeffs,
+                None,
+            )
         else:
-            powers = np.arange(k, dtype=np.float64)
-            vander = s_nodes[:, None] ** powers[None, :]
-            coeffs = np.asarray(np.linalg.solve(vander, r_nodes), dtype=np.float64)
+            weights = _barycentric_weights(s_nodes)
+            entry = (t_mid, half_span, s_nodes, r_nodes, weights)
 
-        entry = (t_mid, half_span, coeffs)
         self._stencil_cache[start] = entry
         return entry
 
@@ -404,12 +569,20 @@ class _CompiledSegment:
         for start_raw in np.unique(starts):
             start = int(start_raw)
             mask = starts == start
-            t_mid, half_span, coeffs = self._get_stencil_coeffs(start)
-            s_q = (t_valid[mask] - t_mid) / half_span
-            r_sub, v_sub = _horner_eval_pos_vel(coeffs, s_q, half_span)
-            if self._rot_matrix is not None:
-                r_sub = r_sub @ self._rot_matrix.T
-                v_sub = v_sub @ self._rot_matrix.T
+            t_mid, half_span, nodes_arr, data_arr, weights = self._get_stencil(start)
+            t_sub = t_valid[mask]
+            s_q = (t_sub - t_mid) / half_span
+            if weights is None:
+                r_sub, v_sub = _newton_hermite_eval_pos_vel(nodes_arr, data_arr, s_q, half_span)
+            else:
+                r_sub, v_sub = _barycentric_eval_pos_vel(
+                    nodes_arr, data_arr, weights, s_q, half_span
+                )
+            if self.needs_teme_rot:
+                jd_sub = self.jd0 + (self.fr0 + t_sub / 86400.0)
+                rot_mats = _eme2000_to_teme_matrices(jd_sub)
+                r_sub = np.einsum("nij,nj->ni", rot_mats, r_sub)
+                v_sub = np.einsum("nij,nj->ni", rot_mats, v_sub)
             target_idx = valid_idx[mask]
             r_out[target_idx] = r_sub
             v_out[target_idx] = v_sub
@@ -433,15 +606,92 @@ class _CompiledSegment:
             )
         )
         start = self._stencil_start(interval_idx)
-        t_mid, half_span, coeffs = self._get_stencil_coeffs(start)
+        t_mid, half_span, nodes_arr, data_arr, weights = self._get_stencil(start)
         s_val = np.array([(t_clamped - t_mid) / half_span], dtype=np.float64)
-        r_arr, v_arr = _horner_eval_pos_vel(coeffs, s_val, half_span)
+        if weights is None:
+            r_arr, v_arr = _newton_hermite_eval_pos_vel(nodes_arr, data_arr, s_val, half_span)
+        else:
+            r_arr, v_arr = _barycentric_eval_pos_vel(nodes_arr, data_arr, weights, s_val, half_span)
         r_vec = r_arr[0]
         v_vec = v_arr[0]
-        if self._rot_matrix is not None:
-            r_vec = self._rot_matrix @ r_vec
-            v_vec = self._rot_matrix @ v_vec
+        if self.needs_teme_rot:
+            jd_val = self.jd0 + (self.fr0 + t_clamped / 86400.0)
+            rot = _eme2000_to_teme_matrix(jd_val)
+            r_vec = rot @ r_vec
+            v_vec = rot @ v_vec
         return r_vec, v_vec, 0
+
+    def covariance_teme_at(
+        self,
+        t_utc: datetime,
+        r_teme: FloatArray,
+        v_teme: FloatArray,
+    ) -> FloatArray | None:
+        """Return 3x3 position covariance (km^2) rotated into target/TEME frame at t_utc."""
+        covs = self.segment.COVARIANCES
+        if not covs:
+            return None
+
+        t_ref = _to_utc(t_utc)
+        sorted_covs = sorted(covs, key=lambda c: c.EPOCH)
+        cov_times = [c.EPOCH for c in sorted_covs]
+
+        # Interpolate linearly between bracketing covariance epochs (preserves PSD),
+        # or clamp to nearest endpoint if outside covariance table bounds.
+        if len(sorted_covs) == 1 or t_ref <= cov_times[0]:
+            chosen = sorted_covs[0]
+            p_pos = np.asarray(chosen.MATRIX_6X6, dtype=np.float64)[:3, :3].copy()
+            cov_frame = (chosen.COV_REF_FRAME or self.segment.REF_FRAME).upper()
+        elif t_ref >= cov_times[-1]:
+            chosen = sorted_covs[-1]
+            p_pos = np.asarray(chosen.MATRIX_6X6, dtype=np.float64)[:3, :3].copy()
+            cov_frame = (chosen.COV_REF_FRAME or self.segment.REF_FRAME).upper()
+        else:
+            hi_idx = 1
+            while hi_idx < len(cov_times) and cov_times[hi_idx] < t_ref:
+                hi_idx += 1
+            lo_cov = sorted_covs[hi_idx - 1]
+            hi_cov = sorted_covs[hi_idx]
+            lo_frame = (lo_cov.COV_REF_FRAME or self.segment.REF_FRAME).upper()
+            hi_frame = (hi_cov.COV_REF_FRAME or self.segment.REF_FRAME).upper()
+            span_s = (hi_cov.EPOCH - lo_cov.EPOCH).total_seconds()
+            if lo_frame == hi_frame and span_s > 0.0:
+                alpha = (t_ref - lo_cov.EPOCH).total_seconds() / span_s
+                p_lo = np.asarray(lo_cov.MATRIX_6X6, dtype=np.float64)[:3, :3]
+                p_hi = np.asarray(hi_cov.MATRIX_6X6, dtype=np.float64)[:3, :3]
+                p_pos = (1.0 - alpha) * p_lo + alpha * p_hi
+                cov_frame = lo_frame
+            else:
+                nearest = (
+                    lo_cov
+                    if abs((t_ref - lo_cov.EPOCH).total_seconds())
+                    <= abs((hi_cov.EPOCH - t_ref).total_seconds())
+                    else hi_cov
+                )
+                p_pos = np.asarray(nearest.MATRIX_6X6, dtype=np.float64)[:3, :3].copy()
+                cov_frame = (nearest.COV_REF_FRAME or self.segment.REF_FRAME).upper()
+
+        p_pos = 0.5 * (p_pos + p_pos.T)
+
+        if cov_frame in {"RTN", "RSW", "RIC", "UVW"}:
+            q_mat = _ric_to_inertial_matrix(r_teme, v_teme)
+            p_pos = q_mat @ p_pos @ q_mat.T
+        elif cov_frame in {"EME2000", "J2000", "GCRF", "ICRF"} and self.target_frame == "TEME":
+            jd_val, fr_val = _split_jd_scalar(t_ref, 0.0)
+            rot = _eme2000_to_teme_matrix(jd_val + fr_val)
+            p_pos = rot @ p_pos @ rot.T
+
+        p_pos = 0.5 * (p_pos + p_pos.T)
+        # Clip tiny numerical roundoff negative eigenvalues while preserving PSD
+        eigvals, eigvecs = np.linalg.eigh(p_pos)
+        scale = max(1.0, float(eigvals[-1]))
+        if float(eigvals[0]) < -1e-8 * scale:
+            return None
+        if float(eigvals[0]) < 0.0:
+            eigvals = np.maximum(eigvals, 0.0)
+            p_pos = (eigvecs * eigvals) @ eigvecs.T
+            p_pos = 0.5 * (p_pos + p_pos.T)
+        return p_pos
 
 
 class EphemerisPropagator:
@@ -511,6 +761,16 @@ class EphemerisPropagator:
             err_b=err_b,
         )
 
+    def covariance_teme_at(
+        self,
+        idx: int,
+        t_utc: datetime,
+        r_teme: FloatArray,
+        v_teme: FloatArray,
+    ) -> FloatArray | None:
+        """Return 3x3 position covariance (km^2) in target/TEME frame for segment idx."""
+        return self._compiled[idx].covariance_teme_at(t_utc, r_teme, v_teme)
+
 
 class CompositePropagator:
     """Combine heterogeneous Propagator instances (e.g. OEM primary + SGP4 background)."""
@@ -577,3 +837,19 @@ class CompositePropagator:
             err_a=state_a.err_a,
             err_b=state_b.err_a,
         )
+
+    def covariance_teme_at(
+        self,
+        idx: int,
+        t_utc: datetime,
+        r_teme: FloatArray,
+        v_teme: FloatArray,
+    ) -> FloatArray | None:
+        """Delegate covariance lookup to the owning child propagator if supported."""
+        prop_idx, local_idx = self._locate(idx)
+        child = self._propagators[prop_idx]
+        cov_fn = getattr(child, "covariance_teme_at", None)
+        if callable(cov_fn):
+            result: FloatArray | None = cov_fn(local_idx, t_utc, r_teme, v_teme)
+            return result
+        return None

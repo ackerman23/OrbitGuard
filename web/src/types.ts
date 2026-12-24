@@ -79,6 +79,10 @@ export interface ConjunctionCandidate {
   SCREENING_THRESHOLD_KM: number;
   INPUT_CATALOG_SHA256: string;
   CONFIG_SHA256: string;
+  HBR_KM?: number | null;
+  COLLISION_PROBABILITY?: number | null;
+  PC_MAX?: number | null;
+  COVARIANCE_SOURCE?: string | null;
 }
 
 export interface ScreeningSummary {

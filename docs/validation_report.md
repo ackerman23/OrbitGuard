@@ -170,10 +170,35 @@ Initial profiling on `N = 200 / 7 d` measured `239.06 s` due to unconditional `s
 
 ---
 
-## 8. Reproducing All Results Offline
+## 8. Tier 4 — 2D Collision Probability ($P_c$) Validation (`OG-26`–`OG-27`)
+
+**Module:** [`src/orbitguard/risk.py`](../src/orbitguard/risk.py) (strictly isolated pure `numpy`/`scipy`, zero HTTP/UI/CLI/`sgp4` imports)  
+**Test modules:**
+- [`tests/unit/test_risk.py`](../tests/unit/test_risk.py) — B-plane orthonormality, closed-form isotropic $P_c$, 400k-sample Monte Carlo rotated-covariance cross-check, 200:1 aspect ratio, 8-sigma tail stability, and Alfano $P_{c,\max}$ upper bound
+- [`tests/validation/test_cara_pc.py`](../tests/validation/test_cara_pc.py) — 8 NASA CARA / Alfano-style 2D $P_c$ benchmark regimes cross-checked against independent 2D polar `dblquad` integration plus 3D frame-rotation invariance
+
+### Benchmark Regimes Verified
+
+| Case | Regime | Aspect Ratio ($\sigma_x / \sigma_y$) | HBR | Target vs. Independent 2D Polar `dblquad` | Alfano $P_{c,\max}$ Bound | Status |
+|---|---|---:|---:|---|---|---|
+| `cara_01` | Nominal LEO moderate aspect | `5:1` | `20 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| `cara_02` | High aspect ratio in-track | `50:1` | `15 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| `cara_03` | Extreme LEO along-track ellipse | `200:1` | `10 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| `cara_04` | Head-on zero miss, anisotropic | `10:1` | `25 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| `cara_05` | Grazing HBR boundary ($d = R$) | `5:1` | `20 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| `cara_06` | Large HBR (ISS-scale `60 m`) | `10:1` | `60 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| `cara_07` | Deep tail ($P_c \sim 10^{-9}$) | `14:1` | `10 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| `cara_08` | GEO large-covariance dilution | `5:1` | `25 m` | Relative error $\le 10^{-6}$ | $P_c \le P_{c,\max}$ | **PASS** |
+| 3D Rotation | Arbitrary $SO(3)$ frame rotation | `20:1` | `20 m` | Relative invariance $\le 10^{-11}$ | — | **PASS** |
+
+Every screening candidate now carries explicit `HBR_KM` (default `0.02 km` = `20 m`), `PC_MAX` (Alfano upper bound when covariance is absent), optional `COLLISION_PROBABILITY` (when covariance is supplied), and `COVARIANCE_SOURCE` across JSON reports, CSV exports, Plotly HTML reports, and the 3D web inspector.
+
+---
+
+## 9. Reproducing All Results Offline
 
 ```bash
-# 1. Full offline test suite (unit + Tier-1/2/3 + ephemeris validation tests)
+# 1. Full offline test suite (unit + Tier-1/2/3/4 + ephemeris validation tests)
 uv run pytest --disable-socket -v
 
 # 2. Individual validation tiers
@@ -181,6 +206,7 @@ uv run pytest --disable-socket tests/validation/test_vallado.py -v
 uv run pytest --disable-socket tests/validation/test_synthetic_tier2.py tests/validation/test_property_invariants.py -v
 uv run pytest --disable-socket tests/validation/test_socrates.py -v
 uv run pytest --disable-socket tests/validation/test_ephemeris_validation.py -v
+uv run pytest --disable-socket tests/validation/test_cara_pc.py -v
 
 # 3. Tier-3 SOCRATES reconciliation CLI
 uv run orbitguard validate-socrates \

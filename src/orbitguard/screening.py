@@ -27,6 +27,7 @@ from orbitguard.models import (
     estimate_intrack_drift_km,
 )
 from orbitguard.propagator import FloatArray, GridState, PairState, Propagator
+from orbitguard.risk import compute_alfano_pc_max
 
 logger = logging.getLogger(__name__)
 
@@ -773,6 +774,8 @@ def build_conjunction_candidates(
     creation_date: datetime | None = None,
     propagator_name: str = "SGP4_WGS72",
     maneuver_jumps: Mapping[str, ManeuverJump] | None = None,
+    hbr_km: float = 0.02,
+    compute_pc_max: bool = True,
 ) -> list[ConjunctionCandidate]:
     """Convert refined PairEncounter records into validated ConjunctionCandidate models."""
     created_utc = creation_date.astimezone(UTC) if creation_date is not None else datetime.now(UTC)
@@ -803,6 +806,11 @@ def build_conjunction_candidates(
             and obj2.ESTIMATED_INTRACK_DRIFT_KM is not None
             else None
         )
+        pc_max_val: float | None = None
+        cov_source: str | None = None
+        if compute_pc_max:
+            pc_max_val = compute_alfano_pc_max(enc.miss_distance_km, hbr_km).pc_max
+            cov_source = "NONE_ALFANO_UPPER_BOUND"
         candidates.append(
             ConjunctionCandidate(
                 CREATION_DATE=created_utc,
@@ -818,6 +826,9 @@ def build_conjunction_candidates(
                 RELATIVE_POSITION_RIC_KM=enc.rel_pos_ric_km,
                 COMBINED_INTRACK_DRIFT_KM=combined_drift,
                 MANEUVER_WARNING=obj1.MANEUVER_FLAG or obj2.MANEUVER_FLAG,
+                HBR_KM=hbr_km if compute_pc_max else None,
+                PC_MAX=pc_max_val,
+                COVARIANCE_SOURCE=cov_source,
                 OBJECT1=obj1,
                 OBJECT2=obj2,
             )

@@ -44,6 +44,10 @@ CSV_COLUMNS: tuple[str, ...] = (
     "COMBINED_INTRACK_DRIFT_LOW_KM",
     "COMBINED_INTRACK_DRIFT_HIGH_KM",
     "MANEUVER_WARNING",
+    "HBR_KM",
+    "COLLISION_PROBABILITY",
+    "PC_MAX",
+    "COVARIANCE_SOURCE",
     "OBJECT1_DESIGNATOR",
     "OBJECT1_NAME",
     "OBJECT1_INTERNATIONAL_DESIGNATOR",
@@ -253,6 +257,12 @@ def candidate_to_csv_row(candidate: ConjunctionCandidate) -> dict[str, object]:
         "COMBINED_INTRACK_DRIFT_LOW_KM": combined_drift[0] if combined_drift else "",
         "COMBINED_INTRACK_DRIFT_HIGH_KM": combined_drift[1] if combined_drift else "",
         "MANEUVER_WARNING": data["MANEUVER_WARNING"],
+        "HBR_KM": data["HBR_KM"] if data["HBR_KM"] is not None else "",
+        "COLLISION_PROBABILITY": (
+            data["COLLISION_PROBABILITY"] if data["COLLISION_PROBABILITY"] is not None else ""
+        ),
+        "PC_MAX": data["PC_MAX"] if data["PC_MAX"] is not None else "",
+        "COVARIANCE_SOURCE": data["COVARIANCE_SOURCE"] or "",
         "OBJECT1_DESIGNATOR": obj1["OBJECT_DESIGNATOR"],
         "OBJECT1_NAME": obj1["OBJECT_NAME"],
         "OBJECT1_INTERNATIONAL_DESIGNATOR": obj1["INTERNATIONAL_DESIGNATOR"],

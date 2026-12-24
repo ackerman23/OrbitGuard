@@ -119,6 +119,31 @@ Recall:       100.00% (16/16 epoch-matched; target >= 95%)
 |dVrel|:      max=0.000492 km/s, median=0.000248 km/s (target <= 0.01 km/s)
 ```
 
+### 3. Screen High-Accuracy Operator Ephemerides (CCSDS OEM / OCM)
+
+When you have Special Perturbations ephemerides (CCSDS OEM or OCM files from NASA ISS, SpaceX, or NOAA TraCSS), pass `--ephemeris <file-or-dir>` to screen them directly with high-order Hermite/Lagrange interpolation—either standalone or mixed against an SGP4 background `--snapshot`:
+
+```bash
+# Pure OEM/OCM directory screening
+orbitguard screen \
+  --ephemeris tests/fixtures/operator_ephemerides \
+  --start 2026-12-10T12:00:00Z \
+  --hours 0.5 \
+  --step 30 \
+  --threshold 5.0 \
+  --out-json out/ephemeris_report.json
+
+# Mixed mode: high-accuracy OEM/OCM primaries vs. SGP4 background catalog
+orbitguard screen \
+  --ephemeris tests/fixtures/operator_ephemerides \
+  --snapshot tests/fixtures/omm_2sat_snapshot \
+  --start 2026-12-10T12:00:00Z \
+  --hours 0.5 \
+  --out-json out/mixed_report.json
+```
+
+For GP (SGP4) catalogs, every candidate also includes a freshness tier (`FRESH` / `MODERATE` / `AGING` / `STALE`), an empirical `1–3 km/day` in-track drift band, and optional snapshot-to-snapshot maneuver-jump detection via `--previous-snapshot <prior-snapshot>`.
+
 ---
 
 ## Validation & Benchmarks
@@ -167,7 +192,7 @@ Work is tracked across Milestones `M0`–`M10` ([Issues](https://github.com/acke
 
 - **v1.0 Core Python Engine (`M0`–`M5`, shipped):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES validation → [`v1.0.0` release](https://github.com/ackerman23/OrbitGuard/releases/tag/v1.0.0).
 - **v1.1 Live 3D Orbital Observatory (`M6`, `#49`–`#50`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages with a 6-hourly GitHub Actions refresh.
-- **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`):** GP freshness grading, maneuver-jump detection, and a plug-in `EphemerisPropagator` for public CCSDS OEM/OCM Special Perturbations ephemerides (SpaceX, ISS, NOAA TraCSS).
+- **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`, shipped):** GP freshness grading, empirical drift bands, snapshot maneuver-jump detection (`--previous-snapshot`), CCSDS OEM/OCM parser, `EphemerisPropagator`, `CompositePropagator`, and CLI `--ephemeris` mode.
 - **v2.0 Collision Probability (`M8`, `#44`–`#45`):** Pure-Python 2D collision probability ($P_c$ + Alfano $P_{c,\max}$) validated against NASA CARA test cases.
 - **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`):** NASA Black Marble night city lights, ground tracks & coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, and 10k+ tiered catalog scaling.
 - **PyPI Distribution (`M10`, `#57`):** Automated OIDC Trusted Publishing for `pip install orbitguard`.

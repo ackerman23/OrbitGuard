@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -22,14 +23,20 @@ from orbitguard.catalog import (
     fetch_snapshot,
     load_snapshot,
 )
-from orbitguard.models import ScreeningConfig
+from orbitguard.ephemeris import EphemerisParseError, load_ephemeris_path
+from orbitguard.models import EphemerisSegment, OMMRecord, ScreeningConfig
 from orbitguard.plotting import (
     PlotFrame,
     sample_encounter_trajectory,
     select_candidate,
     write_encounter_html,
 )
-from orbitguard.propagator import SGP4Propagator
+from orbitguard.propagator import (
+    CompositePropagator,
+    EphemerisPropagator,
+    Propagator,
+    SGP4Propagator,
+)
 from orbitguard.reporting import (
     build_screening_report,
     format_run_summary,
@@ -211,6 +218,16 @@ def fetch(
     )
 
 
+def _ephemeris_proxy_records(segments: list[EphemerisSegment]) -> list[OMMRecord]:
+    """Build proxy OMMRecord metadata for ephemeris segments (Stage 0 Hoots & reporting)."""
+    proxies: list[OMMRecord] = []
+    for idx, seg in enumerate(segments):
+        cleaned_id = seg.OBJECT_ID.strip()
+        norad_id = cleaned_id if cleaned_id.isdigit() and int(cleaned_id) > 0 else str(990000 + idx)
+        proxies.append(seg.to_proxy_omm(norad_id))
+    return proxies
+
+
 @app.command()
 def screen(
     snapshot: Annotated[
@@ -227,6 +244,17 @@ def screen(
             "--group",
             "-g",
             help="Fetch and screen a CelesTrak group (uses 2h cache) if --snapshot is not set.",
+        ),
+    ] = None,
+    ephemeris: Annotated[
+        Path | None,
+        typer.Option(
+            "--ephemeris",
+            "-e",
+            help=(
+                "Path to a CCSDS OEM/OCM file or directory of OEM/OCM files "
+                "(standalone or combined with --snapshot / --group)."
+            ),
         ),
     ] = None,
     start: Annotated[
@@ -320,8 +348,11 @@ def screen(
     """Screen a satellite catalog snapshot (or CelesTrak group) for close approaches."""
     _apply_subcommand_verbosity(verbose=verbose, debug=debug)
 
-    if snapshot is None and group is None:
-        typer.echo("Error: provide either --snapshot <path> or --group <name>.", err=True)
+    if snapshot is None and group is None and ephemeris is None:
+        typer.echo(
+            "Error: provide --snapshot <path>, --group <name>, and/or --ephemeris <path>.",
+            err=True,
+        )
         raise typer.Exit(code=2)
     if snapshot is not None and group is not None:
         typer.echo("Error: --snapshot and --group are mutually exclusive.", err=True)
@@ -354,36 +385,46 @@ def screen(
         typer.echo(f"Error: invalid screening config ({loc}): {msg}", err=True)
         raise typer.Exit(code=2) from exc
 
-    try:
-        if snapshot is not None:
-            source_path = snapshot
-        else:
-            assert group is not None
-            source_path, _ = fetch_snapshot(
-                group=group,
-                fmt="json",
-                snapshot_root=snapshot_dir,
-                cache_path=cache_path,
-            )
-        loaded = load_snapshot(
-            source_path,
-            ref_time=config.t_start,
-            max_element_age_days=config.max_element_age_days,
-            verify_checksum=not no_verify_checksum,
-        )
-    except (CatalogFetchError, SnapshotLoadError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=2) from exc
+    eph_result = None
+    if ephemeris is not None:
+        try:
+            eph_result = load_ephemeris_path(ephemeris)
+        except (EphemerisParseError, OSError) as exc:
+            typer.echo(f"Error loading ephemeris {ephemeris}: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
 
-    if not loaded.records:
-        typer.echo(f"Error: catalog at {source_path} contains 0 valid OMM records.", err=True)
-        raise typer.Exit(code=1)
+    loaded = None
+    if snapshot is not None or group is not None:
+        try:
+            if snapshot is not None:
+                source_path = snapshot
+            else:
+                assert group is not None
+                source_path, _ = fetch_snapshot(
+                    group=group,
+                    fmt="json",
+                    snapshot_root=snapshot_dir,
+                    cache_path=cache_path,
+                )
+            loaded = load_snapshot(
+                source_path,
+                ref_time=config.t_start,
+                max_element_age_days=config.max_element_age_days,
+                verify_checksum=not no_verify_checksum,
+            )
+        except (CatalogFetchError, SnapshotLoadError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+
+        if not loaded.records:
+            typer.echo(f"Error: catalog at {source_path} contains 0 valid OMM records.", err=True)
+            raise typer.Exit(code=1)
 
     maneuver_jumps = {}
-    if previous_snapshot is not None:
+    if previous_snapshot is not None and loaded is not None:
         try:
             prev_loaded = load_snapshot(
                 previous_snapshot,
@@ -404,23 +445,47 @@ def screen(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=2) from exc
 
-    propagator = SGP4Propagator.from_omm_records(loaded.records)
-    screening_result = screen_catalog(propagator, config, records=loaded.records)
+    propagator: Propagator
+    all_records: list[OMMRecord]
+    if eph_result is not None and loaded is not None:
+        eph_prop = EphemerisPropagator(eph_result.segments, target_frame="TEME")
+        sgp4_prop = SGP4Propagator.from_omm_records(loaded.records)
+        propagator = CompositePropagator([eph_prop, sgp4_prop])
+        all_records = _ephemeris_proxy_records(eph_result.segments) + loaded.records
+        catalog_sha256 = hashlib.sha256(
+            f"ephemeris:{eph_result.raw_sha256}|catalog:{loaded.raw_sha256}".encode()
+        ).hexdigest()
+        propagator_name = "COMPOSITE_EPHEMERIS_SGP4"
+    elif eph_result is not None:
+        propagator = EphemerisPropagator(eph_result.segments, target_frame="TEME")
+        all_records = _ephemeris_proxy_records(eph_result.segments)
+        catalog_sha256 = eph_result.raw_sha256
+        propagator_name = "CCSDS_EPHEMERIS"
+    else:
+        assert loaded is not None
+        propagator = SGP4Propagator.from_omm_records(loaded.records)
+        all_records = loaded.records
+        catalog_sha256 = loaded.raw_sha256
+        propagator_name = "SGP4_WGS72"
+
+    screening_result = screen_catalog(propagator, config, records=all_records)
     creation_utc = datetime.now(UTC)
     candidates = build_conjunction_candidates(
         screening_result.encounters,
-        loaded.records,
+        all_records,
         config,
-        catalog_sha256=loaded.raw_sha256,
+        catalog_sha256=catalog_sha256,
         creation_date=creation_utc,
+        propagator_name=propagator_name,
         maneuver_jumps=maneuver_jumps,
     )
     report = build_screening_report(
         candidates,
         screening_result.stats,
         config,
-        catalog_sha256=loaded.raw_sha256,
+        catalog_sha256=catalog_sha256,
         creation_date=creation_utc,
+        propagator_name=propagator_name,
         maneuver_flagged_objects=len(maneuver_jumps),
     )
 

@@ -34,6 +34,7 @@ import {
   type SidebarTab,
 } from "./components/Sidebar";
 import { TimeDock } from "./components/TimeDock";
+import { WatchlistModal } from "./components/WatchlistModal";
 import type { ParsedCdm } from "./lib/cdmParser";
 import { SimClockStore } from "./lib/clockStore";
 import { computeHorizonHalfAngleRad, EARTH_RADIUS_KM } from "./lib/orbitMath";
@@ -116,6 +117,17 @@ export function App() {
   const [passModalOpen, setPassModalOpen] = useState(false);
   const [cdmModalOpen, setCdmModalOpen] = useState(false);
   const [activeCdm, setActiveCdm] = useState<ParsedCdm | null>(null);
+  const [watchlistModalOpen, setWatchlistModalOpen] = useState(false);
+  const [watchlistIds, setWatchlistIds] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem("orbitguard.watchlist.v1");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  });
   const [groundStation, setGroundStation] = useState<GroundStation | null>(null);
   const [pickingGroundStation, setPickingGroundStation] = useState(false);
   const [ricViewOpen, setRicViewOpen] = useState(false);
@@ -409,6 +421,16 @@ export function App() {
     pickingGroundStation,
   ]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("orbitguard.watchlist.v1", JSON.stringify(watchlistIds));
+    } catch {
+      // Ignore storage quota / private mode errors
+    }
+  }, [watchlistIds]);
+
+  const watchlistSet = useMemo(() => new Set(watchlistIds), [watchlistIds]);
+
   const objectsById = useMemo(() => {
     const map = new Map<string, CatalogObject>();
     for (const obj of catalog?.objects ?? []) {
@@ -458,6 +480,7 @@ export function App() {
           obj.GROUPS.includes("last-30-days")
         );
       }
+      if (catalogFilter === "fleet") return watchlistSet.has(obj.NORAD_CAT_ID_STR);
       if (catalogFilter === "stations") {
         return (
           obj.GROUPS.includes("stations") ||
@@ -484,7 +507,7 @@ export function App() {
       if (catalogFilter === "stale") return obj.STALE_WARNING;
       return true;
     });
-  }, [catalog, deferredSearch, catalogFilter, altitudeBand, hideMegaConstellations]);
+  }, [catalog, deferredSearch, catalogFilter, altitudeBand, hideMegaConstellations, watchlistSet]);
 
   const displayedCatalogCount =
     maxDisplayed === null
@@ -717,6 +740,26 @@ export function App() {
                     <div className="field-sub">Local 6&times;6 covariance &amp; Pc sensitivity</div>
                   </div>
                 </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tools-menu-item"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setWatchlistModalOpen(true);
+                  }}
+                >
+                  <IconFocus />
+                  <div>
+                    <div className="tools-item-title">
+                      Fleet Watchlist
+                      {watchlistIds.length > 0 ? (
+                        <span className="tools-item-tag">{watchlistIds.length}</span>
+                      ) : null}
+                    </div>
+                    <div className="field-sub">Custom NORAD list &amp; 1-to-many screening</div>
+                  </div>
+                </button>
               </div>
             ) : null}
           </div>
@@ -797,6 +840,7 @@ export function App() {
               setCatalogFilter("recent");
               setSidebarTab("catalog");
             }}
+            watchlistCount={watchlistIds.length}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             searchInputRef={searchInputRef}
@@ -1178,6 +1222,25 @@ export function App() {
                 <IconPin />
                 <span>Predict passes over city</span>
               </button>
+              <button
+                type="button"
+                className={
+                  watchlistSet.has(selectedSat.NORAD_CAT_ID_STR)
+                    ? "btn-ghost active-toggle"
+                    : "btn-ghost"
+                }
+                style={{ width: "100%", marginTop: 8, justifyContent: "center" }}
+                onClick={() => {
+                  const nid = selectedSat.NORAD_CAT_ID_STR;
+                  setWatchlistIds((prev) =>
+                    prev.includes(nid) ? prev.filter((x) => x !== nid) : [...prev, nid],
+                  );
+                }}
+              >
+                {watchlistSet.has(selectedSat.NORAD_CAT_ID_STR)
+                  ? "In My Fleet (remove)"
+                  : "Add to My Fleet"}
+              </button>
             </div>
 
             <SatelliteDossier sat={selectedSat} satcatSha={meta?.satcat_meta?.sha256} />
@@ -1305,6 +1368,22 @@ export function App() {
             }
           }}
           onClose={() => setCdmModalOpen(false)}
+        />
+      ) : null}
+
+      {watchlistModalOpen && catalog ? (
+        <WatchlistModal
+          objects={catalog.objects}
+          watchlistIds={watchlistIds}
+          onWatchlistChange={setWatchlistIds}
+          onHighlightFleet={() => {
+            setAltitudeBand(null);
+            setCatalogFilter("fleet");
+            setSidebarTab("catalog");
+            setWatchlistModalOpen(false);
+          }}
+          onSelectResult={(c) => handleSelectConjunction(c)}
+          onClose={() => setWatchlistModalOpen(false)}
         />
       ) : null}
     </div>

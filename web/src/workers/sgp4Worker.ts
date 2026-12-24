@@ -26,6 +26,13 @@ type WorkerRequest =
       startMs: number;
       durationHours: number;
       thresholdKm: number;
+    }
+  | {
+      type: "screen_watchlist";
+      primaryIds: string[];
+      startMs: number;
+      durationHours: number;
+      thresholdKm: number;
     };
 
 let satList: WorkerSat[] = [];
@@ -242,6 +249,145 @@ function screenCustomTle(
   };
 }
 
+function screenWatchlist(
+  primaryIds: string[],
+  startMs: number,
+  durationHours: number,
+  thresholdKm: number,
+) {
+  const idSet = new Set(primaryIds);
+  const primaries = satList.filter(
+    (s): s is WorkerSat & { satrec: satellite.SatRec } => s.satrec !== null && idSet.has(s.id),
+  );
+  const stepMs = 60_000;
+  const steps = Math.max(2, Math.floor((durationHours * 3600_000) / stepMs));
+  const marginKm = thresholdKm + 120;
+  const coarseGateKm = thresholdKm + 60 * 16.0;
+  const nowIso = new Date().toISOString();
+  const seenPairs = new Set<string>();
+  const candidates: ConjunctionCandidate[] = [];
+  let pairsScreened = 0;
+
+  for (const primary of primaries) {
+    const pStates: ({ r: [number, number, number]; v: [number, number, number] } | null)[] = [];
+    for (let k = 0; k <= steps; k++) {
+      pStates.push(propagateEci(primary.satrec, new Date(startMs + k * stepMs)));
+    }
+
+    const eligible = satList.filter(
+      (s): s is WorkerSat & { satrec: satellite.SatRec } =>
+        s.satrec !== null &&
+        s.id !== primary.id &&
+        s.obj.APOGEE_KM + marginKm >= primary.obj.PERIGEE_KM &&
+        s.obj.PERIGEE_KM - marginKm <= primary.obj.APOGEE_KM,
+    );
+
+    for (const target of eligible) {
+      const pairKey =
+        primary.id < target.id ? `${primary.id}:${target.id}` : `${target.id}:${primary.id}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+      pairsScreened++;
+
+      const dists = new Float64Array(steps + 1);
+      dists.fill(1e9);
+      for (let k = 0; k <= steps; k++) {
+        const a = pStates[k];
+        if (!a) continue;
+        const b = propagateEci(target.satrec, new Date(startMs + k * stepMs));
+        if (!b) continue;
+        dists[k] = Math.hypot(b.r[0] - a.r[0], b.r[1] - a.r[1], b.r[2] - a.r[2]);
+      }
+
+      for (let k = 1; k < steps; k++) {
+        if (dists[k] > coarseGateKm) continue;
+        if (dists[k] <= dists[k - 1] && dists[k] <= dists[k + 1]) {
+          let lo = startMs + (k - 1) * stepMs;
+          let hi = startMs + (k + 1) * stepMs;
+          const phi = 0.618033988749895;
+          const evalDist = (tMs: number): number => {
+            const a = propagateEci(primary.satrec, new Date(tMs));
+            const b = propagateEci(target.satrec, new Date(tMs));
+            if (!a || !b) return 1e9;
+            return Math.hypot(b.r[0] - a.r[0], b.r[1] - a.r[1], b.r[2] - a.r[2]);
+          };
+          let x1 = hi - phi * (hi - lo);
+          let x2 = lo + phi * (hi - lo);
+          let f1 = evalDist(x1);
+          let f2 = evalDist(x2);
+          for (let iter = 0; iter < 20; iter++) {
+            if (f1 < f2) {
+              hi = x2;
+              x2 = x1;
+              f2 = f1;
+              x1 = hi - phi * (hi - lo);
+              f1 = evalDist(x1);
+            } else {
+              lo = x1;
+              x1 = x2;
+              f1 = f2;
+              x2 = lo + phi * (hi - lo);
+              f2 = evalDist(x2);
+            }
+          }
+          const tcaMs = 0.5 * (lo + hi);
+          const s1 = propagateEci(primary.satrec, new Date(tcaMs));
+          const s2 = propagateEci(target.satrec, new Date(tcaMs));
+          if (!s1 || !s2) continue;
+          const dr: [number, number, number] = [
+            s2.r[0] - s1.r[0],
+            s2.r[1] - s1.r[1],
+            s2.r[2] - s1.r[2],
+          ];
+          const dv: [number, number, number] = [
+            s2.v[0] - s1.v[0],
+            s2.v[1] - s1.v[1],
+            s2.v[2] - s1.v[2],
+          ];
+          const missKm = Math.hypot(dr[0], dr[1], dr[2]);
+          if (missKm > thresholdKm) continue;
+          candidates.push({
+            SCHEMA_VERSION: "1.0-client-watchlist",
+            OPERATIONAL_STATUS: "NON_OPERATIONAL_SCREENING_CANDIDATE",
+            CREATION_DATE: nowIso,
+            TCA: new Date(tcaMs).toISOString(),
+            MISS_DISTANCE_KM: missKm,
+            RELATIVE_SPEED_KMS: Math.hypot(dv[0], dv[1], dv[2]),
+            RELATIVE_POSITION_TEME_KM: dr,
+            RELATIVE_VELOCITY_TEME_KMS: dv,
+            RELATIVE_POSITION_RIC_KM: computeRic(s1.r, s1.v, dr),
+            OBJECT1: {
+              OBJECT_DESIGNATOR: primary.obj.NORAD_CAT_ID_STR,
+              OBJECT_NAME: primary.obj.OBJECT_NAME,
+              INTERNATIONAL_DESIGNATOR: primary.obj.OBJECT_ID,
+              EPOCH: primary.obj.EPOCH,
+              ELEMENT_EPOCH: primary.obj.EPOCH,
+              ELEMENT_AGE_DAYS: primary.obj.ELEMENT_AGE_DAYS,
+              STALE_WARNING: primary.obj.STALE_WARNING,
+            },
+            OBJECT2: {
+              OBJECT_DESIGNATOR: target.obj.NORAD_CAT_ID_STR,
+              OBJECT_NAME: target.obj.OBJECT_NAME,
+              INTERNATIONAL_DESIGNATOR: target.obj.OBJECT_ID,
+              EPOCH: target.obj.EPOCH,
+              ELEMENT_EPOCH: target.obj.EPOCH,
+              ELEMENT_AGE_DAYS: target.obj.ELEMENT_AGE_DAYS,
+              STALE_WARNING: target.obj.STALE_WARNING,
+            },
+            PROPAGATOR: "SGP4 (1-to-many Watchlist Worker)",
+            SCREENING_THRESHOLD_KM: thresholdKm,
+            INPUT_CATALOG_SHA256: "client-watchlist-screening",
+            CONFIG_SHA256: "client-watchlist-screening",
+          });
+        }
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a.MISS_DISTANCE_KM - b.MISS_DISTANCE_KM);
+  return { candidates, pairsScreened, primaryCount: primaries.length };
+}
+
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
 
@@ -331,6 +477,24 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       self.postMessage({
         type: "screen_tle_error",
         error: err instanceof Error ? err.message : "Failed to screen TLE.",
+      });
+    }
+    return;
+  }
+
+  if (msg.type === "screen_watchlist") {
+    try {
+      const result = screenWatchlist(
+        msg.primaryIds,
+        msg.startMs,
+        msg.durationHours,
+        msg.thresholdKm,
+      );
+      self.postMessage({ type: "screen_watchlist_result", ...result });
+    } catch (err) {
+      self.postMessage({
+        type: "screen_watchlist_error",
+        error: err instanceof Error ? err.message : "Failed to screen watchlist.",
       });
     }
   }

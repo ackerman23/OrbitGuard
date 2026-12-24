@@ -1706,3 +1706,39 @@ button:focus-visible,
   padding: 7px 10px;
   font-size: 12.5px;
 }
+
+/* Globe Density Slider & Presets */
+.density-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.density-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.density-count {
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.density-slider {
+  width: 100%;
+  accent-color: var(--accent-sky);
+  cursor: pointer;
+}
+
+.density-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}

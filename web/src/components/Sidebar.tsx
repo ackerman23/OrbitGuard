@@ -1,14 +1,27 @@
-import { useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import { IconCheck, IconSearch } from "./Icons";
 
 export type SidebarTab = "conjunctions" | "catalog";
 export type ConjFilter = "all" | "close" | "fast" | "stale";
 export type ConjSort = "miss" | "tca" | "speed";
-export type CatalogFilter = "all" | "stations" | "recent" | "leo" | "high" | "stale";
+export type CatalogFilter =
+  | "all"
+  | "priority"
+  | "stations"
+  | "recent"
+  | "leo"
+  | "meo"
+  | "geo"
+  | "heo"
+  | "starlink"
+  | "oneweb"
+  | "debris"
+  | "stale";
 
 interface SidebarProps {
   isLoading: boolean;
+  shardsLoading: boolean;
   tab: SidebarTab;
   onTabChange: (tab: SidebarTab) => void;
   conjunctions: ConjunctionCandidate[];
@@ -21,6 +34,13 @@ interface SidebarProps {
   selectedConjunction: ConjunctionCandidate | null;
   onSelectConjunction: (c: ConjunctionCandidate, triggerEl?: HTMLElement | null) => void;
   catalogObjects: CatalogObject[];
+  totalCatalogCount: number;
+  priorityCount: number;
+  displayedCount: number;
+  maxDisplayed: number | null;
+  onMaxDisplayedChange: (limit: number | null) => void;
+  hideMegaConstellations: boolean;
+  onToggleHideMegaConstellations: () => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
@@ -45,6 +65,7 @@ function formatReadableTca(iso: string): string {
 
 export function Sidebar({
   isLoading,
+  shardsLoading,
   tab,
   onTabChange,
   conjunctions,
@@ -57,6 +78,13 @@ export function Sidebar({
   selectedConjunction,
   onSelectConjunction,
   catalogObjects,
+  totalCatalogCount,
+  priorityCount,
+  displayedCount,
+  maxDisplayed,
+  onMaxDisplayedChange,
+  hideMegaConstellations,
+  onToggleHideMegaConstellations,
   searchQuery,
   onSearchChange,
   searchInputRef,
@@ -67,7 +95,27 @@ export function Sidebar({
 }: SidebarProps) {
   const [conjScrollTop, setConjScrollTop] = useState(0);
   const [catScrollTop, setCatScrollTop] = useState(0);
-  const viewportHeight = 820;
+  const [viewportHeight, setViewportHeight] = useState(720);
+  const conjListRef = useRef<HTMLDivElement | null>(null);
+  const catListRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = tab === "conjunctions" ? conjListRef.current : catListRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (h && h > 100) setViewportHeight(h);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tab]);
+
+  useEffect(() => {
+    if (catListRef.current) {
+      catListRef.current.scrollTop = 0;
+    }
+    setCatScrollTop(0);
+  }, [catalogFilter, searchQuery, hideMegaConstellations]);
 
   const conjStart = Math.max(0, Math.floor(conjScrollTop / CONJ_ROW_H) - OVERSCAN);
   const conjEnd = Math.min(
@@ -172,6 +220,7 @@ export function Sidebar({
           </div>
 
           <div
+            ref={conjListRef}
             className="scroll-list"
             onScroll={(e) => setConjScrollTop(e.currentTarget.scrollTop)}
           >
@@ -275,10 +324,16 @@ export function Sidebar({
               {(
                 [
                   ["all", "All"],
+                  ["priority", "Priority"],
                   ["stations", "Stations"],
-                  ["recent", "Recent"],
                   ["leo", "LEO"],
-                  ["high", "MEO/GEO"],
+                  ["meo", "MEO / GNSS"],
+                  ["geo", "GEO"],
+                  ["heo", "HEO"],
+                  ["starlink", "Starlink"],
+                  ["oneweb", "OneWeb"],
+                  ["debris", "Debris"],
+                  ["recent", "Recent"],
                   ["stale", "Stale"],
                 ] as const
               ).map(([key, label]) => (
@@ -293,9 +348,90 @@ export function Sidebar({
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={hideMegaConstellations}
+              className={
+                hideMegaConstellations ? "custom-check-row checked" : "custom-check-row"
+              }
+              onClick={onToggleHideMegaConstellations}
+            >
+              <span className="check-box" aria-hidden="true">
+                {hideMegaConstellations ? <IconCheck size={11} /> : null}
+              </span>
+              <span>Hide mega-constellations (Starlink / OneWeb)</span>
+            </button>
+
+            {totalCatalogCount > 0 ? (
+              <div className="density-box">
+                <div className="density-head">
+                  <span className="field-label">Globe density</span>
+                  <span className="mono density-count">
+                    {displayedCount.toLocaleString()} / {catalogObjects.length.toLocaleString()}
+                    {shardsLoading ? " (loading…)" : ""}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  className="density-slider"
+                  aria-label="Maximum satellites displayed on globe"
+                  min={Math.min(100, Math.max(1, catalogObjects.length))}
+                  max={Math.max(1, catalogObjects.length)}
+                  step={catalogObjects.length > 1000 ? 100 : 10}
+                  value={
+                    maxDisplayed === null
+                      ? catalogObjects.length
+                      : Math.min(maxDisplayed, catalogObjects.length)
+                  }
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    onMaxDisplayedChange(v >= catalogObjects.length ? null : v);
+                  }}
+                />
+                <div className="density-presets" role="group" aria-label="Satellite density presets">
+                  {priorityCount > 0 && priorityCount < catalogObjects.length ? (
+                    <button
+                      type="button"
+                      className={maxDisplayed === priorityCount ? "chip active" : "chip"}
+                      onClick={() => onMaxDisplayedChange(priorityCount)}
+                    >
+                      Priority ({priorityCount})
+                    </button>
+                  ) : null}
+                  {catalogObjects.length > 2500 ? (
+                    <button
+                      type="button"
+                      className={maxDisplayed === 2500 ? "chip active" : "chip"}
+                      onClick={() => onMaxDisplayedChange(2500)}
+                    >
+                      2.5k
+                    </button>
+                  ) : null}
+                  {catalogObjects.length > 5000 ? (
+                    <button
+                      type="button"
+                      className={maxDisplayed === 5000 ? "chip active" : "chip"}
+                      onClick={() => onMaxDisplayedChange(5000)}
+                    >
+                      5k
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={maxDisplayed === null ? "chip active" : "chip"}
+                    onClick={() => onMaxDisplayedChange(null)}
+                  >
+                    All ({catalogObjects.length.toLocaleString()})
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div
+            ref={catListRef}
             className="scroll-list"
             onScroll={(e) => setCatScrollTop(e.currentTarget.scrollTop)}
           >

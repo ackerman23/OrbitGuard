@@ -37,6 +37,47 @@ export interface WebCatalogBundle {
   objects: CatalogObject[];
 }
 
+export interface ShardManifestEntry {
+  regime: "LEO" | "MEO" | "GEO" | "HEO";
+  path: string;
+  count: number;
+  bytes: number;
+  sha256: string;
+}
+
+export interface ColumnarShardPayload {
+  schema_version: string;
+  regime: "LEO" | "MEO" | "GEO" | "HEO";
+  generated_utc: string;
+  count: number;
+  columns: {
+    OBJECT_NAME: string[];
+    OBJECT_ID: string[];
+    EPOCH: string[];
+    MEAN_MOTION: number[];
+    ECCENTRICITY: number[];
+    INCLINATION: number[];
+    RA_OF_ASC_NODE: number[];
+    ARG_OF_PERICENTER: number[];
+    MEAN_ANOMALY: number[];
+    EPHEMERIS_TYPE: number[];
+    CLASSIFICATION_TYPE: string[];
+    NORAD_CAT_ID: number[];
+    NORAD_CAT_ID_STR: string[];
+    ELEMENT_SET_NO: number[];
+    REV_AT_EPOCH: number[];
+    BSTAR: number[];
+    MEAN_MOTION_DOT: number[];
+    MEAN_MOTION_DDOT: number[];
+    GROUPS: string[][];
+    PERIGEE_KM: number[];
+    APOGEE_KM: number[];
+    REGIME: ("LEO" | "MEO" | "GEO" | "HEO")[];
+    ELEMENT_AGE_DAYS: number[];
+    STALE_WARNING: boolean[];
+  };
+}
+
 export interface WebBundleMeta {
   schema_version: string;
   orbitguard_version: string;
@@ -48,10 +89,12 @@ export interface WebBundleMeta {
   threshold_km: number;
   source_groups: string[];
   object_count: number;
+  priority_object_count?: number;
   stale_count: number;
   candidate_count: number;
   catalog_sha256: string;
   config_sha256: string;
+  shards?: ShardManifestEntry[];
 }
 
 export interface ConjunctionObjectSummary {

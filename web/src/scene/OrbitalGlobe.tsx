@@ -49,11 +49,74 @@ interface OrbitalGlobeProps {
   onOemDivergenceUpdate?: (telemetry: OemDivergenceTelemetry | null) => void;
 }
 
-interface PropagatableSat {
+interface FleetSatMeta {
   obj: CatalogObject;
-  satrec: satellite.SatRec;
   kind: ObjectClass;
   globalIdx: number;
+}
+
+/** Bake a static Milky Way + deep-space sky gradient once at startup (zero per-frame FBM cost). */
+function createBakedSkydomeTexture(): THREE.CanvasTexture {
+  const width = 512;
+  const height = 256;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    const img = ctx.createImageData(width, height);
+    const data = img.data;
+    const gx = 0.32;
+    const gy = 0.52;
+    const gz = -0.79;
+    const gLen = Math.hypot(gx, gy, gz);
+    const nx = gx / gLen;
+    const ny = gy / gLen;
+    const nz = gz / gLen;
+
+    for (let py = 0; py < height; py++) {
+      const v = py / (height - 1);
+      const phi = v * Math.PI;
+      const sinP = Math.sin(phi);
+      const dy = Math.cos(phi);
+
+      for (let px = 0; px < width; px++) {
+        const u = px / width;
+        const theta = u * Math.PI * 2;
+        const dx = sinP * Math.cos(theta);
+        const dz = sinP * Math.sin(theta);
+
+        const skyT = 0.5 + 0.5 * dy;
+        let r = 0.032 + (0.052 - 0.032) * skyT;
+        let g = 0.048 + (0.078 - 0.048) * skyT;
+        let b = 0.082 + (0.125 - 0.082) * skyT;
+
+        const galLat = Math.abs(dx * nx + dy * ny + dz * nz);
+        const band = Math.exp(-galLat * galLat * 14.0);
+        // Fast deterministic trigonometric cloud modulation
+        const cloud =
+          0.5 +
+          0.25 * Math.sin(dx * 7.3 + dy * 5.1) * Math.cos(dz * 6.7 - dx * 3.2) +
+          0.18 * Math.sin(dx * 15.1 - dz * 11.4 + dy * 9.2);
+        const cClamped = Math.max(0, Math.min(1, cloud));
+        const mwScale = band * (0.42 + 0.42 * cClamped);
+        r += (0.11 + (0.24 - 0.11) * cClamped) * mwScale;
+        g += (0.16 + (0.27 - 0.16) * cClamped) * mwScale;
+        b += (0.26 + (0.34 - 0.26) * cClamped) * mwScale;
+
+        const idx = (py * width + px) * 4;
+        data[idx] = Math.min(255, Math.round(r * 255));
+        data[idx + 1] = Math.min(255, Math.round(g * 255));
+        data[idx + 2] = Math.min(255, Math.round(b * 255));
+        data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  return tex;
 }
 
 const COLOR_PAYLOAD = new THREE.Color("#7dd3fc");
@@ -192,13 +255,11 @@ export function OrbitalGlobe({
   onTelemetryRef.current = onTelemetryUpdate;
   onOemDivRef.current = onOemDivergenceUpdate;
 
-  const sats = useMemo<PropagatableSat[]>(() => {
-    const list: PropagatableSat[] = [];
-    for (const obj of objects) {
-      const satrec = initSatrec(obj);
-      if (satrec) {
-        list.push({ obj, satrec, kind: classifyObject(obj), globalIdx: list.length });
-      }
+  const sats = useMemo<FleetSatMeta[]>(() => {
+    const list: FleetSatMeta[] = [];
+    for (let i = 0; i < objects.length; i++) {
+      const obj = objects[i];
+      list.push({ obj, kind: classifyObject(obj), globalIdx: i });
     }
     return list;
   }, [objects]);
@@ -209,8 +270,20 @@ export function OrbitalGlobe({
 
     colorDirtyRef.current = true;
 
-    const satById = new Map<string, PropagatableSat>();
-    const byClass: Record<ObjectClass, PropagatableSat[]> = {
+    // Lazy main-thread SatRec cache (only initializes the 1-2 focused/hovered objects, never all 12k)
+    const satrecCache = new Map<string, satellite.SatRec | null>();
+    const getSatrec = (sat: FleetSatMeta): satellite.SatRec | null => {
+      const id = sat.obj.NORAD_CAT_ID_STR;
+      if (satrecCache.has(id)) {
+        return satrecCache.get(id) ?? null;
+      }
+      const sr = initSatrec(sat.obj);
+      satrecCache.set(id, sr);
+      return sr;
+    };
+
+    const satById = new Map<string, FleetSatMeta>();
+    const byClass: Record<ObjectClass, FleetSatMeta[]> = {
       payload: [],
       debris: [],
       station: [],
@@ -220,9 +293,13 @@ export function OrbitalGlobe({
       byClass[s.kind].push(s);
     }
 
-    // Offload fleet SGP4 propagation to a dedicated Web Worker (zero-copy Float32Array transfer)
+    // Offload fleet SGP4 propagation to a dedicated Web Worker (zero-allocation ping-pong Float32Array)
     let workerReady = false;
     let workerBusy = false;
+    let recycleBuffer: ArrayBuffer | null = null;
+    let lastWorkerDispatchMs = 0;
+    let workerMaskDirty = true;
+    let activeVisibleCount = sats.length;
     let worker: Worker | null = null;
     try {
       worker = new Worker(new URL("../workers/sgp4Worker.ts", import.meta.url), {
@@ -278,75 +355,13 @@ export function OrbitalGlobe({
     const celestialGroup = new THREE.Group();
     scene.add(celestialGroup);
 
-    // Deep-space celestial skydome
-    const skyGeo = new THREE.SphereGeometry(95, 48, 32);
-    const skyMat = new THREE.ShaderMaterial({
+    // One-time baked deep-space Milky Way skydome (zero per-frame FBM fragment cost)
+    const skyGeo = new THREE.SphereGeometry(95, 36, 24);
+    const skyTex = createBakedSkydomeTexture();
+    const skyMat = new THREE.MeshBasicMaterial({
+      map: skyTex,
       side: THREE.BackSide,
       depthWrite: false,
-      uniforms: {
-        uSunDir: { value: initSunDir.clone() },
-      },
-      vertexShader: `
-        varying vec3 vDir;
-        void main() {
-          vDir = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uSunDir;
-        varying vec3 vDir;
-
-        float hash(vec3 p) {
-          p = fract(p * 0.3183099 + 0.1);
-          p *= 17.0;
-          return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
-        }
-
-        float noise(vec3 x) {
-          vec3 i = floor(x);
-          vec3 f = fract(x);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(
-              mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
-              mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x),
-              f.y
-            ),
-            mix(
-              mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
-              mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x),
-              f.y
-            ),
-            f.z
-          );
-        }
-
-        float fbm(vec3 p) {
-          float v = 0.0;
-          float a = 0.5;
-          for (int i = 0; i < 3; i++) {
-            v += a * noise(p);
-            p = p * 2.08 + vec3(13.1, 7.7, 5.3);
-            a *= 0.5;
-          }
-          return v;
-        }
-
-        void main() {
-          vec3 dir = normalize(vDir);
-          vec3 col = mix(vec3(0.032, 0.048, 0.082), vec3(0.052, 0.078, 0.125), 0.5 + 0.5 * dir.y);
-          vec3 galNormal = normalize(vec3(0.32, 0.52, -0.79));
-          float galLat = abs(dot(dir, galNormal));
-          float band = exp(-galLat * galLat * 14.0);
-          float cloud = fbm(dir * 3.8);
-          vec3 mwColor = mix(vec3(0.11, 0.16, 0.26), vec3(0.24, 0.27, 0.34), cloud);
-          col += mwColor * band * (0.48 + 0.45 * cloud);
-          float sunAlign = max(dot(dir, normalize(uSunDir)), 0.0);
-          col += vec3(0.16, 0.22, 0.34) * pow(sunAlign, 8.0) * 0.42;
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `,
     });
     celestialGroup.add(new THREE.Mesh(skyGeo, skyMat));
 
@@ -459,14 +474,14 @@ export function OrbitalGlobe({
     scene.add(earthGroup);
 
     const loader = new THREE.TextureLoader();
-    const dayTex = loader.load("./textures/earth_day.jpg");
+    const dayTex = loader.load("./textures/earth_day.webp");
     dayTex.colorSpace = THREE.SRGBColorSpace;
     dayTex.anisotropy = 8;
 
-    const normalTex = loader.load("./textures/earth_normal.jpg");
+    const normalTex = loader.load("./textures/earth_normal.webp");
     const nightTex = loader.load("./textures/earth_night.webp");
     nightTex.anisotropy = 8;
-    const cloudsTex = loader.load("./textures/earth_clouds.png");
+    const cloudsTex = loader.load("./textures/earth_clouds.webp");
     cloudsTex.colorSpace = THREE.SRGBColorSpace;
 
     const earthGeo = new THREE.SphereGeometry(1, 72, 54);
@@ -579,7 +594,7 @@ export function OrbitalGlobe({
     // Typed fleet reticle layers
     interface FleetLayer {
       kind: ObjectClass;
-      list: PropagatableSat[];
+      list: FleetSatMeta[];
       positions: Float32Array;
       colors: Float32Array;
       geo: THREE.BufferGeometry;
@@ -588,6 +603,7 @@ export function OrbitalGlobe({
       points: THREE.Points;
     }
 
+    const denseFleet = sats.length > 1500;
     const fleetLayers: FleetLayer[] = (["payload", "debris", "station"] as const).map((kind) => {
       const list = byClass[kind];
       const count = Math.max(list.length, 1);
@@ -601,7 +617,16 @@ export function OrbitalGlobe({
       const mat = new THREE.PointsMaterial({
         map: tex,
         vertexColors: true,
-        size: kind === "station" ? 0.088 : kind === "payload" ? 0.064 : 0.056,
+        size:
+          kind === "station"
+            ? 0.088
+            : kind === "payload"
+              ? denseFleet
+                ? 0.042
+                : 0.064
+              : denseFleet
+                ? 0.038
+                : 0.056,
         sizeAttenuation: true,
         transparent: true,
         alphaTest: 0.12,
@@ -618,9 +643,11 @@ export function OrbitalGlobe({
         const data = e.data;
         if (data.type === "ready") {
           workerReady = true;
+          workerMaskDirty = true;
         } else if (data.type === "positions") {
           workerBusy = false;
-          const flat = new Float32Array(data.buffer as ArrayBuffer);
+          const buf = data.buffer as ArrayBuffer;
+          const flat = new Float32Array(buf);
           for (const layer of fleetLayers) {
             for (let i = 0; i < layer.list.length; i++) {
               const gIdx = layer.list[i].globalIdx * 3;
@@ -632,6 +659,8 @@ export function OrbitalGlobe({
               (layer.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
             }
           }
+          // Return buffer to ping-pong pool for zero-allocation reuse on next tick
+          recycleBuffer = buf;
         }
       };
       worker.postMessage({ type: "init", objects: sats.map((s) => s.obj) });
@@ -645,7 +674,7 @@ export function OrbitalGlobe({
 
     const ensureFocusModel = (
       slot: "A" | "B",
-      sat: PropagatableSat | null,
+      sat: FleetSatMeta | null,
       beaconHex: string,
     ): THREE.Group | null => {
       const targetKey = sat ? `${sat.kind}:${beaconHex}` : "";
@@ -849,7 +878,7 @@ export function OrbitalGlobe({
     const pickFleetAtClient = (
       clientX: number,
       clientY: number,
-    ): { sat: PropagatableSat; rect: DOMRect } | null => {
+    ): { sat: FleetSatMeta; rect: DOMRect } | null => {
       if (sats.length === 0) return null;
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -862,7 +891,7 @@ export function OrbitalGlobe({
       raycaster.setFromCamera(pointer, camera);
 
       let bestDist = Infinity;
-      let bestSat: PropagatableSat | null = null;
+      let bestSat: FleetSatMeta | null = null;
       for (const layer of fleetLayers) {
         if (layer.list.length === 0) continue;
         const hits = raycaster.intersectObject(layer.points, false);
@@ -889,12 +918,10 @@ export function OrbitalGlobe({
       const hit = pickFleetAtClient(e.clientX, e.clientY);
       if (hit) {
         container.dataset.hover = "true";
-        const live = propagateScenePosition(
-          hit.sat.satrec,
-          simTimeRef.current,
-          undefined,
-          frameRef.current,
-        );
+        const hoverSr = getSatrec(hit.sat);
+        const live = hoverSr
+          ? propagateScenePosition(hoverSr, simTimeRef.current, undefined, frameRef.current)
+          : null;
         onHoverRef.current?.({
           obj: hit.sat.obj,
           altitudeKm: live ? live.altitudeKm : hit.sat.obj.PERIGEE_KM,
@@ -977,7 +1004,6 @@ export function OrbitalGlobe({
         const sunDir = computeSunDirection(simDate, curFrame, gmst);
         sun.position.copy(sunDir.clone().multiplyScalar(12));
         nightFill.position.copy(sunDir.clone().multiplyScalar(-10));
-        skyMat.uniforms.uSunDir.value.copy(sunDir);
         nightMat.uniforms.uSunDir.value.copy(sunDir);
       }
 
@@ -987,9 +1013,10 @@ export function OrbitalGlobe({
       const conjId1 = activeConj?.OBJECT1.OBJECT_DESIGNATOR ?? null;
       const conjId2 = activeConj?.OBJECT2.OBJECT_DESIGNATOR ?? null;
 
-      // Update vertex colors ONLY when filter or selection changes
+      // Update vertex colors & worker visibility mask ONLY when filter or selection changes
       if (colorDirtyRef.current) {
         colorDirtyRef.current = false;
+        workerMaskDirty = true;
         for (const layer of fleetLayers) {
           const defaultColor =
             layer.kind === "station"
@@ -1017,31 +1044,68 @@ export function OrbitalGlobe({
         }
       }
 
+      if (worker && workerReady && workerMaskDirty) {
+        workerMaskDirty = false;
+        const mask = new Uint8Array(sats.length);
+        let visCount = 0;
+        for (let i = 0; i < sats.length; i++) {
+          const nid = sats[i].obj.NORAD_CAT_ID_STR;
+          const keep =
+            filterSet === null ||
+            filterSet.has(nid) ||
+            nid === activeId ||
+            nid === conjId1 ||
+            nid === conjId2;
+          mask[i] = keep ? 1 : 0;
+          if (keep) visCount++;
+        }
+        activeVisibleCount = visCount;
+        worker.postMessage({ type: "set_mask", mask }, [mask.buffer]);
+      }
+
       const hiddenIds: string[] = [];
       if (conjId1) hiddenIds.push(conjId1);
       if (conjId2) hiddenIds.push(conjId2);
       if (activeId) hiddenIds.push(activeId);
 
-      // Dispatch Web Worker propagation when ready & idle; fallback to sync before worker boots
+      // Dispatch Web Worker propagation when ready & idle (paced cleanly at 10k+ scale)
+      const workerIntervalMs = activeVisibleCount > 3000 ? 32 : 0;
       if (worker && workerReady) {
-        if (!workerBusy) {
+        if (!workerBusy && nowMs - lastWorkerDispatchMs >= workerIntervalMs) {
           workerBusy = true;
-          worker.postMessage({
+          lastWorkerDispatchMs = nowMs;
+          const transfer: Transferable[] = [];
+          const msg: {
+            type: "propagate";
+            simTimeMs: number;
+            frame: OrbitFrame;
+            hiddenIds: string[];
+            recycleBuffer?: ArrayBuffer;
+          } = {
             type: "propagate",
             simTimeMs: simDate.getTime(),
             frame: curFrame,
             hiddenIds,
-          });
+          };
+          if (recycleBuffer) {
+            msg.recycleBuffer = recycleBuffer;
+            transfer.push(recycleBuffer);
+            recycleBuffer = null;
+          }
+          worker.postMessage(msg, transfer);
         }
-      } else {
+      } else if (!worker) {
         for (const layer of fleetLayers) {
           for (let i = 0; i < layer.list.length; i++) {
             const sat = layer.list[i];
             const nid = sat.obj.NORAD_CAT_ID_STR;
-            const isHidden = nid === conjId1 || nid === conjId2 || nid === activeId;
-            const state = isHidden
-              ? null
-              : propagateScenePosition(sat.satrec, simDate, gmst, curFrame);
+            const isHidden =
+              nid === conjId1 ||
+              nid === conjId2 ||
+              nid === activeId ||
+              (filterSet !== null && !filterSet.has(nid));
+            const sr = isHidden ? null : getSatrec(sat);
+            const state = sr ? propagateScenePosition(sr, simDate, gmst, curFrame) : null;
             if (state) {
               layer.positions[i * 3] = state.x;
               layer.positions[i * 3 + 1] = state.y;
@@ -1065,20 +1129,22 @@ export function OrbitalGlobe({
           ? (satById.get(activeId) ?? null)
           : null;
       const secondarySat = conjId2 ? (satById.get(conjId2) ?? null) : null;
+      const primarySr = primarySat ? getSatrec(primarySat) : null;
+      const secondarySr = secondarySat ? getSatrec(secondarySat) : null;
 
-      const focusStateA = primarySat
-        ? propagateScenePosition(primarySat.satrec, simDate, gmst, curFrame)
+      const focusStateA = primarySr
+        ? propagateScenePosition(primarySr, simDate, gmst, curFrame)
         : null;
-      const focusStateB = secondarySat
-        ? propagateScenePosition(secondarySat.satrec, simDate, gmst, curFrame)
+      const focusStateB = secondarySr
+        ? propagateScenePosition(secondarySr, simDate, gmst, curFrame)
         : null;
 
-      const aheadDate = primarySat || secondarySat ? new Date(simDate.getTime() + 5_000) : null;
+      const aheadDate = primarySr || secondarySr ? new Date(simDate.getTime() + 5_000) : null;
 
       const meshA = ensureFocusModel("A", primarySat, conjId1 ? "#38bdf8" : "#eef2f6");
-      if (meshA && primarySat && focusStateA && aheadDate) {
+      if (meshA && primarySr && focusStateA && aheadDate) {
         posVecA.set(focusStateA.x, focusStateA.y, focusStateA.z);
-        const aheadA = propagateScenePosition(primarySat.satrec, aheadDate, undefined, curFrame);
+        const aheadA = propagateScenePosition(primarySr, aheadDate, undefined, curFrame);
         orientSpacecraft(
           meshA,
           posVecA,
@@ -1091,9 +1157,9 @@ export function OrbitalGlobe({
       }
 
       const meshB = ensureFocusModel("B", secondarySat, "#f59e0b");
-      if (meshB && secondarySat && focusStateB && aheadDate) {
+      if (meshB && secondarySr && focusStateB && aheadDate) {
         posVecB.set(focusStateB.x, focusStateB.y, focusStateB.z);
-        const aheadB = propagateScenePosition(secondarySat.satrec, aheadDate, undefined, curFrame);
+        const aheadB = propagateScenePosition(secondarySr, aheadDate, undefined, curFrame);
         orientSpacecraft(
           meshB,
           posVecB,
@@ -1272,12 +1338,12 @@ export function OrbitalGlobe({
       }
 
       const orbitBucket = Math.floor(simDate.getTime() / 30_000);
-      if (primarySat) {
+      if (primarySat && primarySr) {
         const keyA = `${primarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}:${curFrame}`;
         if (keyA !== lastOrbitKeyA) {
           lastOrbitKeyA = keyA;
           const pts = sampleOrbitTrack(
-            primarySat.satrec,
+            primarySr,
             primarySat.obj.MEAN_MOTION,
             simDate,
             160,
@@ -1293,12 +1359,12 @@ export function OrbitalGlobe({
       }
 
       // 1-orbit ECEF ground track for single selected satellite
-      if (!activeConj && primarySat) {
+      if (!activeConj && primarySat && primarySr) {
         const gtKey = `${primarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}`;
         if (gtKey !== lastGroundTrackKey) {
           lastGroundTrackKey = gtKey;
           const gtPts = sampleGroundTrack(
-            primarySat.satrec,
+            primarySr,
             primarySat.obj.MEAN_MOTION,
             simDate,
             180,
@@ -1314,12 +1380,12 @@ export function OrbitalGlobe({
         lastGroundTrackKey = "";
       }
 
-      if (secondarySat) {
+      if (secondarySat && secondarySr) {
         const keyB = `${secondarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}:${curFrame}`;
         if (keyB !== lastOrbitKeyB) {
           lastOrbitKeyB = keyB;
           const pts = sampleOrbitTrack(
-            secondarySat.satrec,
+            secondarySr,
             secondarySat.obj.MEAN_MOTION,
             simDate,
             160,
@@ -1334,12 +1400,12 @@ export function OrbitalGlobe({
         lastOrbitKeyB = "";
       }
 
-      if (activeConj && primarySat) {
+      if (activeConj && primarySat && primarySr) {
         const tcaKey = `${conjId1}:${conjId2}:${activeConj.TCA}:${curFrame}`;
         if (tcaKey !== lastTcaKey) {
           lastTcaKey = tcaKey;
           const tcaState = propagateScenePosition(
-            primarySat.satrec,
+            primarySr,
             new Date(activeConj.TCA),
             undefined,
             curFrame,
@@ -1383,9 +1449,9 @@ export function OrbitalGlobe({
       if (flyNonceRef.current !== lastHandledFlyNonce) {
         lastHandledFlyNonce = flyNonceRef.current;
         let focusVec: THREE.Vector3 | null = null;
-        if (activeConj && primarySat) {
+        if (activeConj && primarySat && primarySr) {
           const tcaState = propagateScenePosition(
-            primarySat.satrec,
+            primarySr,
             new Date(activeConj.TCA),
             undefined,
             curFrame,
@@ -1437,7 +1503,10 @@ export function OrbitalGlobe({
           oemMarker.scale.setScalar(THREE.MathUtils.clamp(camDist * 0.42, 0.35, 2.2));
           oemMarker.visible = true;
           if (matchedSat) {
-            const gpPt = propagateScenePosition(matchedSat.satrec, simDate, gmst, curFrame);
+            const matchedSr = getSatrec(matchedSat);
+            const gpPt = matchedSr
+              ? propagateScenePosition(matchedSr, simDate, gmst, curFrame)
+              : null;
             if (gpPt) {
               const divAttr = oemDivGeo.attributes.position as THREE.BufferAttribute;
               divAttr.setXYZ(0, gpPt.x, gpPt.y, gpPt.z);
@@ -1447,7 +1516,9 @@ export function OrbitalGlobe({
             } else {
               oemDivLine.visible = false;
             }
-            latestOemDiv = computeGpOemDivergence(matchedSat.satrec, curOemOverlay.oem, simDate);
+            latestOemDiv = matchedSr
+              ? computeGpOemDivergence(matchedSr, curOemOverlay.oem, simDate)
+              : null;
           } else {
             oemDivLine.visible = false;
           }
@@ -1509,6 +1580,7 @@ export function OrbitalGlobe({
       atmoMat.dispose();
       skyGeo.dispose();
       skyMat.dispose();
+      skyTex.dispose();
       starGeo.dispose();
       starMat.dispose();
       for (const layer of fleetLayers) {

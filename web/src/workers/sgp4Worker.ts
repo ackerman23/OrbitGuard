@@ -10,7 +10,14 @@ interface WorkerSat {
 
 type WorkerRequest =
   | { type: "init"; objects: CatalogObject[] }
-  | { type: "propagate"; simTimeMs: number; frame: OrbitFrame; hiddenIds: string[] }
+  | { type: "set_mask"; mask: Uint8Array }
+  | {
+      type: "propagate";
+      simTimeMs: number;
+      frame: OrbitFrame;
+      hiddenIds: string[];
+      recycleBuffer?: ArrayBuffer;
+    }
   | {
       type: "screen_tle";
       name: string;
@@ -22,6 +29,7 @@ type WorkerRequest =
     };
 
 let satList: WorkerSat[] = [];
+let activeMask: Uint8Array | null = null;
 
 function vec3Cross(
   a: [number, number, number],
@@ -238,6 +246,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
 
   if (msg.type === "init") {
     satList = [];
+    activeMask = null;
     for (const obj of msg.objects) {
       const satrec = initSatrec(obj);
       if (satrec) {
@@ -248,17 +257,27 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
     return;
   }
 
+  if (msg.type === "set_mask") {
+    activeMask = msg.mask;
+    return;
+  }
+
   if (msg.type === "propagate") {
     const count = satList.length;
-    const positions = new Float32Array(count * 3);
+    const neededBytes = count * 3 * 4;
+    const positions =
+      msg.recycleBuffer && msg.recycleBuffer.byteLength === neededBytes
+        ? new Float32Array(msg.recycleBuffer)
+        : new Float32Array(count * 3);
     const date = new Date(msg.simTimeMs);
     const gmst = satellite.gstime(date);
     const hiddenSet = msg.hiddenIds.length > 0 ? new Set(msg.hiddenIds) : null;
     const isEci = msg.frame === "eci";
+    const mask = activeMask && activeMask.length === count ? activeMask : null;
 
     for (let i = 0; i < count; i++) {
       const sat = satList[i];
-      if (hiddenSet && hiddenSet.has(sat.id)) {
+      if ((mask && mask[i] === 0) || (hiddenSet && hiddenSet.has(sat.id))) {
         positions[i * 3] = 1e6;
         positions[i * 3 + 1] = 1e6;
         positions[i * 3 + 2] = 1e6;

@@ -6,7 +6,7 @@ import logging
 import resource
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -15,12 +15,21 @@ from numpy.typing import NDArray
 from scipy.optimize import brentq, minimize_scalar
 from scipy.spatial import cKDTree
 
-from orbitguard.models import ConjunctionCandidate, ObjectSummary, OMMRecord, ScreeningConfig
+from orbitguard.models import (
+    MU_WGS72_KM3_S2,
+    ConjunctionCandidate,
+    ManeuverJump,
+    ObjectSummary,
+    OMMRecord,
+    ScreeningConfig,
+    classify_freshness,
+    combine_intrack_drift_km,
+    estimate_intrack_drift_km,
+)
 from orbitguard.propagator import FloatArray, GridState, PairState, Propagator
 
 logger = logging.getLogger(__name__)
 
-MU_WGS72_KM3_S2: float = 398600.8
 BoolArray = NDArray[np.bool_]
 IntPArray = NDArray[np.intp]
 
@@ -735,6 +744,7 @@ def _object_summary(
     record: OMMRecord,
     tca_utc: datetime,
     max_element_age_days: float,
+    maneuver_jump: ManeuverJump | None = None,
 ) -> ObjectSummary:
     age_days = record.element_age_days(tca_utc)
     return ObjectSummary(
@@ -744,6 +754,13 @@ def _object_summary(
         EPOCH=record.EPOCH,
         ELEMENT_AGE_DAYS=age_days,
         STALE_WARNING=abs(age_days) > max_element_age_days,
+        FRESHNESS_TIER=classify_freshness(age_days),
+        ESTIMATED_INTRACK_DRIFT_KM=estimate_intrack_drift_km(age_days),
+        MANEUVER_FLAG=maneuver_jump is not None,
+        MANEUVER_DELTA_A_KM=maneuver_jump.DELTA_A_KM if maneuver_jump is not None else None,
+        MANEUVER_DELTA_N_REV_DAY=(
+            maneuver_jump.DELTA_N_REV_DAY if maneuver_jump is not None else None
+        ),
     )
 
 
@@ -755,14 +772,37 @@ def build_conjunction_candidates(
     catalog_sha256: str,
     creation_date: datetime | None = None,
     propagator_name: str = "SGP4_WGS72",
+    maneuver_jumps: Mapping[str, ManeuverJump] | None = None,
 ) -> list[ConjunctionCandidate]:
     """Convert refined PairEncounter records into validated ConjunctionCandidate models."""
     created_utc = creation_date.astimezone(UTC) if creation_date is not None else datetime.now(UTC)
     cfg_sha = config.config_sha256()
+    jumps = maneuver_jumps or {}
     candidates: list[ConjunctionCandidate] = []
     for enc in encounters:
-        obj1 = _object_summary(records[enc.idx_a], enc.tca_utc, config.max_element_age_days)
-        obj2 = _object_summary(records[enc.idx_b], enc.tca_utc, config.max_element_age_days)
+        rec1 = records[enc.idx_a]
+        rec2 = records[enc.idx_b]
+        obj1 = _object_summary(
+            rec1,
+            enc.tca_utc,
+            config.max_element_age_days,
+            maneuver_jump=jumps.get(rec1.NORAD_CAT_ID),
+        )
+        obj2 = _object_summary(
+            rec2,
+            enc.tca_utc,
+            config.max_element_age_days,
+            maneuver_jump=jumps.get(rec2.NORAD_CAT_ID),
+        )
+        combined_drift = (
+            combine_intrack_drift_km(
+                obj1.ESTIMATED_INTRACK_DRIFT_KM,
+                obj2.ESTIMATED_INTRACK_DRIFT_KM,
+            )
+            if obj1.ESTIMATED_INTRACK_DRIFT_KM is not None
+            and obj2.ESTIMATED_INTRACK_DRIFT_KM is not None
+            else None
+        )
         candidates.append(
             ConjunctionCandidate(
                 CREATION_DATE=created_utc,
@@ -776,6 +816,8 @@ def build_conjunction_candidates(
                 RELATIVE_POSITION_TEME_KM=enc.rel_pos_teme_km,
                 RELATIVE_VELOCITY_TEME_KMS=enc.rel_vel_teme_kms,
                 RELATIVE_POSITION_RIC_KM=enc.rel_pos_ric_km,
+                COMBINED_INTRACK_DRIFT_KM=combined_drift,
+                MANEUVER_WARNING=obj1.MANEUVER_FLAG or obj2.MANEUVER_FLAG,
                 OBJECT1=obj1,
                 OBJECT2=obj2,
             )

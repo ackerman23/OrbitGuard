@@ -41,18 +41,29 @@ CSV_COLUMNS: tuple[str, ...] = (
     "REL_POS_RIC_R_KM",
     "REL_POS_RIC_I_KM",
     "REL_POS_RIC_C_KM",
+    "COMBINED_INTRACK_DRIFT_LOW_KM",
+    "COMBINED_INTRACK_DRIFT_HIGH_KM",
+    "MANEUVER_WARNING",
     "OBJECT1_DESIGNATOR",
     "OBJECT1_NAME",
     "OBJECT1_INTERNATIONAL_DESIGNATOR",
     "OBJECT1_EPOCH",
     "OBJECT1_ELEMENT_AGE_DAYS",
     "OBJECT1_STALE_WARNING",
+    "OBJECT1_FRESHNESS_TIER",
+    "OBJECT1_INTRACK_DRIFT_LOW_KM",
+    "OBJECT1_INTRACK_DRIFT_HIGH_KM",
+    "OBJECT1_MANEUVER_FLAG",
     "OBJECT2_DESIGNATOR",
     "OBJECT2_NAME",
     "OBJECT2_INTERNATIONAL_DESIGNATOR",
     "OBJECT2_EPOCH",
     "OBJECT2_ELEMENT_AGE_DAYS",
     "OBJECT2_STALE_WARNING",
+    "OBJECT2_FRESHNESS_TIER",
+    "OBJECT2_INTRACK_DRIFT_LOW_KM",
+    "OBJECT2_INTRACK_DRIFT_HIGH_KM",
+    "OBJECT2_MANEUVER_FLAG",
 )
 
 
@@ -93,6 +104,8 @@ class RunSummary(BaseModel):
     COARSE_CANDIDATE_INTERVALS: int = Field(ge=0)
     REFINED_ENCOUNTERS: int = Field(ge=0)
     STALE_CANDIDATE_COUNT: int = Field(ge=0)
+    MANEUVER_FLAGGED_OBJECTS: int = Field(default=0, ge=0)
+    MANEUVER_CANDIDATE_COUNT: int = Field(default=0, ge=0)
     ERRORED_GRID_STATES: int = Field(ge=0)
     GRID_PROPAGATIONS: int = Field(ge=0)
     REFINEMENT_PAIR_CALLS: int = Field(ge=0)
@@ -142,10 +155,12 @@ def build_run_summary(
     candidates: Sequence[ConjunctionCandidate] = (),
     creation_date: datetime | None = None,
     propagator_name: str = "SGP4_WGS72",
+    maneuver_flagged_objects: int = 0,
 ) -> RunSummary:
     """Build a validated RunSummary from ScreeningStats, ScreeningConfig, and candidates."""
     created_utc = _normalize_utc(creation_date) if creation_date is not None else datetime.now(UTC)
     stale_count = sum(1 for c in candidates if c.OBJECT1.STALE_WARNING or c.OBJECT2.STALE_WARNING)
+    maneuver_cand_count = sum(1 for c in candidates if c.MANEUVER_WARNING)
     return RunSummary(
         ORBITGUARD_VERSION=__version__,
         CREATION_DATE=created_utc,
@@ -166,6 +181,8 @@ def build_run_summary(
         COARSE_CANDIDATE_INTERVALS=stats.coarse_candidate_intervals,
         REFINED_ENCOUNTERS=stats.refined_encounters,
         STALE_CANDIDATE_COUNT=stale_count,
+        MANEUVER_FLAGGED_OBJECTS=maneuver_flagged_objects,
+        MANEUVER_CANDIDATE_COUNT=maneuver_cand_count,
         ERRORED_GRID_STATES=stats.errored_grid_states,
         GRID_PROPAGATIONS=stats.grid_propagations,
         REFINEMENT_PAIR_CALLS=stats.refinement_pair_calls,
@@ -183,6 +200,7 @@ def build_screening_report(
     catalog_sha256: str,
     creation_date: datetime | None = None,
     propagator_name: str = "SGP4_WGS72",
+    maneuver_flagged_objects: int = 0,
 ) -> ScreeningReport:
     """Assemble a deterministically ordered ScreeningReport ready for JSON export."""
     ordered = sort_candidates(candidates)
@@ -193,6 +211,7 @@ def build_screening_report(
         candidates=ordered,
         creation_date=creation_date,
         propagator_name=propagator_name,
+        maneuver_flagged_objects=maneuver_flagged_objects,
     )
     return ScreeningReport(SUMMARY=summary, CANDIDATES=ordered)
 
@@ -203,8 +222,11 @@ def candidate_to_csv_row(candidate: ConjunctionCandidate) -> dict[str, object]:
     pos_teme = data["RELATIVE_POSITION_TEME_KM"]
     vel_teme = data["RELATIVE_VELOCITY_TEME_KMS"]
     pos_ric = data["RELATIVE_POSITION_RIC_KM"]
+    combined_drift = data["COMBINED_INTRACK_DRIFT_KM"]
     obj1 = data["OBJECT1"]
     obj2 = data["OBJECT2"]
+    obj1_drift = obj1["ESTIMATED_INTRACK_DRIFT_KM"]
+    obj2_drift = obj2["ESTIMATED_INTRACK_DRIFT_KM"]
 
     return {
         "SCHEMA_VERSION": data["SCHEMA_VERSION"],
@@ -228,18 +250,29 @@ def candidate_to_csv_row(candidate: ConjunctionCandidate) -> dict[str, object]:
         "REL_POS_RIC_R_KM": pos_ric[0],
         "REL_POS_RIC_I_KM": pos_ric[1],
         "REL_POS_RIC_C_KM": pos_ric[2],
+        "COMBINED_INTRACK_DRIFT_LOW_KM": combined_drift[0] if combined_drift else "",
+        "COMBINED_INTRACK_DRIFT_HIGH_KM": combined_drift[1] if combined_drift else "",
+        "MANEUVER_WARNING": data["MANEUVER_WARNING"],
         "OBJECT1_DESIGNATOR": obj1["OBJECT_DESIGNATOR"],
         "OBJECT1_NAME": obj1["OBJECT_NAME"],
         "OBJECT1_INTERNATIONAL_DESIGNATOR": obj1["INTERNATIONAL_DESIGNATOR"],
         "OBJECT1_EPOCH": obj1["EPOCH"],
         "OBJECT1_ELEMENT_AGE_DAYS": obj1["ELEMENT_AGE_DAYS"],
         "OBJECT1_STALE_WARNING": obj1["STALE_WARNING"],
+        "OBJECT1_FRESHNESS_TIER": obj1["FRESHNESS_TIER"],
+        "OBJECT1_INTRACK_DRIFT_LOW_KM": obj1_drift[0] if obj1_drift else "",
+        "OBJECT1_INTRACK_DRIFT_HIGH_KM": obj1_drift[1] if obj1_drift else "",
+        "OBJECT1_MANEUVER_FLAG": obj1["MANEUVER_FLAG"],
         "OBJECT2_DESIGNATOR": obj2["OBJECT_DESIGNATOR"],
         "OBJECT2_NAME": obj2["OBJECT_NAME"],
         "OBJECT2_INTERNATIONAL_DESIGNATOR": obj2["INTERNATIONAL_DESIGNATOR"],
         "OBJECT2_EPOCH": obj2["EPOCH"],
         "OBJECT2_ELEMENT_AGE_DAYS": obj2["ELEMENT_AGE_DAYS"],
         "OBJECT2_STALE_WARNING": obj2["STALE_WARNING"],
+        "OBJECT2_FRESHNESS_TIER": obj2["FRESHNESS_TIER"],
+        "OBJECT2_INTRACK_DRIFT_LOW_KM": obj2_drift[0] if obj2_drift else "",
+        "OBJECT2_INTRACK_DRIFT_HIGH_KM": obj2_drift[1] if obj2_drift else "",
+        "OBJECT2_MANEUVER_FLAG": obj2["MANEUVER_FLAG"],
     }
 
 
@@ -308,7 +341,14 @@ def format_run_summary(summary: RunSummary) -> str:
         (
             f"Screening:    {summary.COARSE_CANDIDATE_INTERVALS} coarse brackets -> "
             f"{summary.REFINED_ENCOUNTERS} candidates "
-            f"({summary.STALE_CANDIDATE_COUNT} with stale elements)"
+            f"({summary.STALE_CANDIDATE_COUNT} stale, "
+            f"{summary.MANEUVER_CANDIDATE_COUNT} maneuver-flagged)"
+            if (summary.MANEUVER_FLAGGED_OBJECTS > 0 or summary.MANEUVER_CANDIDATE_COUNT > 0)
+            else (
+                f"Screening:    {summary.COARSE_CANDIDATE_INTERVALS} coarse brackets -> "
+                f"{summary.REFINED_ENCOUNTERS} candidates "
+                f"({summary.STALE_CANDIDATE_COUNT} with stale elements)"
+            )
         ),
         (
             f"Propagations: {summary.TOTAL_PROPAGATIONS} total "

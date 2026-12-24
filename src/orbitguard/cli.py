@@ -13,9 +13,12 @@ from pydantic import ValidationError
 
 from orbitguard.catalog import (
     DEFAULT_CACHE_TTL_HOURS,
+    DEFAULT_MANEUVER_DELTA_A_KM,
+    DEFAULT_MANEUVER_DELTA_N_REV_DAY,
     CatalogFetchError,
     CatalogFormat,
     SnapshotLoadError,
+    detect_maneuver_jumps,
     fetch_snapshot,
     load_snapshot,
 )
@@ -260,6 +263,31 @@ def screen(
         float,
         typer.Option("--max-age-days", help="Element age threshold in days for STALE_WARNING."),
     ] = 7.0,
+    previous_snapshot: Annotated[
+        Path | None,
+        typer.Option(
+            "--previous-snapshot",
+            "-p",
+            help=(
+                "Optional prior snapshot/OMM file for snapshot-to-snapshot maneuver-jump "
+                "detection (|Δa| / |Δn| check)."
+            ),
+        ),
+    ] = None,
+    maneuver_delta_a_km: Annotated[
+        float,
+        typer.Option(
+            "--maneuver-delta-a-km",
+            help="Semi-major axis jump threshold in km for maneuver detection.",
+        ),
+    ] = DEFAULT_MANEUVER_DELTA_A_KM,
+    maneuver_delta_n: Annotated[
+        float,
+        typer.Option(
+            "--maneuver-delta-n",
+            help="Mean-motion jump threshold in rev/day for maneuver detection.",
+        ),
+    ] = DEFAULT_MANEUVER_DELTA_N_REV_DAY,
     out_json: Annotated[
         Path | None,
         typer.Option("--out-json", help="Output path for CDM-inspired JSON screening report."),
@@ -354,6 +382,28 @@ def screen(
         typer.echo(f"Error: catalog at {source_path} contains 0 valid OMM records.", err=True)
         raise typer.Exit(code=1)
 
+    maneuver_jumps = {}
+    if previous_snapshot is not None:
+        try:
+            prev_loaded = load_snapshot(
+                previous_snapshot,
+                ref_time=config.t_start,
+                max_element_age_days=config.max_element_age_days,
+                verify_checksum=not no_verify_checksum,
+            )
+            maneuver_jumps = detect_maneuver_jumps(
+                prev_loaded.records,
+                loaded.records,
+                delta_a_threshold_km=maneuver_delta_a_km,
+                delta_n_threshold_rev_day=maneuver_delta_n,
+            )
+        except (CatalogFetchError, SnapshotLoadError) as exc:
+            typer.echo(f"Error loading previous snapshot {previous_snapshot}: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+
     propagator = SGP4Propagator.from_omm_records(loaded.records)
     screening_result = screen_catalog(propagator, config, records=loaded.records)
     creation_utc = datetime.now(UTC)
@@ -363,6 +413,7 @@ def screen(
         config,
         catalog_sha256=loaded.raw_sha256,
         creation_date=creation_utc,
+        maneuver_jumps=maneuver_jumps,
     )
     report = build_screening_report(
         candidates,
@@ -370,6 +421,7 @@ def screen(
         config,
         catalog_sha256=loaded.raw_sha256,
         creation_date=creation_utc,
+        maneuver_flagged_objects=len(maneuver_jumps),
     )
 
     if out_json is not None:

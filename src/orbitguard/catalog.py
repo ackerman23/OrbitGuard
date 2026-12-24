@@ -7,7 +7,7 @@ import hashlib
 import io
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,13 +18,15 @@ import requests_cache
 from pydantic import ValidationError
 
 from orbitguard import __version__
-from orbitguard.models import OMMRecord, SnapshotManifest
+from orbitguard.models import ManeuverJump, OMMRecord, SnapshotManifest
 
 logger = logging.getLogger(__name__)
 
 CELESTRAK_GP_BASE_URL = "https://celestrak.org/NORAD/elements/gp.php"
 DEFAULT_CACHE_TTL_HOURS = 2.0
 DEFAULT_USER_AGENT = f"OrbitGuard/{__version__} (+https://github.com/ackerman23/OrbitGuard)"
+DEFAULT_MANEUVER_DELTA_A_KM = 0.5
+DEFAULT_MANEUVER_DELTA_N_REV_DAY = 0.001
 
 CatalogFormat = Literal["json", "csv"]
 
@@ -321,3 +323,88 @@ def load_snapshot(
         ref_time=ref_time,
         max_element_age_days=max_element_age_days,
     )
+
+
+def _index_latest_by_norad(records: Sequence[OMMRecord]) -> dict[str, OMMRecord]:
+    """Index OMM records by NORAD_CAT_ID, retaining the newest EPOCH on duplicates."""
+    indexed: dict[str, OMMRecord] = {}
+    for rec in records:
+        existing = indexed.get(rec.NORAD_CAT_ID)
+        if existing is None or rec.EPOCH > existing.EPOCH:
+            indexed[rec.NORAD_CAT_ID] = rec
+    return indexed
+
+
+def detect_maneuver_jumps(
+    previous_records: Sequence[OMMRecord],
+    current_records: Sequence[OMMRecord],
+    *,
+    delta_a_threshold_km: float = DEFAULT_MANEUVER_DELTA_A_KM,
+    delta_n_threshold_rev_day: float = DEFAULT_MANEUVER_DELTA_N_REV_DAY,
+    min_epoch_gap_s: float = 60.0,
+) -> dict[str, ManeuverJump]:
+    """Detect orbital-element jumps (|Δa| or |Δn|) between consecutive GP snapshots.
+
+    Compares objects present in both ``previous_records`` and ``current_records`` whose
+    element epoch advanced by at least ``min_epoch_gap_s`` seconds. Returns a mapping
+    from ``NORAD_CAT_ID`` to ``ManeuverJump`` for every satellite exceeding either
+    threshold.
+    """
+    if delta_a_threshold_km <= 0.0:
+        msg = f"delta_a_threshold_km must be strictly positive, got {delta_a_threshold_km}"
+        raise ValueError(msg)
+    if delta_n_threshold_rev_day <= 0.0:
+        msg = (
+            f"delta_n_threshold_rev_day must be strictly positive, got {delta_n_threshold_rev_day}"
+        )
+        raise ValueError(msg)
+    if min_epoch_gap_s < 0.0:
+        msg = f"min_epoch_gap_s must be non-negative, got {min_epoch_gap_s}"
+        raise ValueError(msg)
+
+    prev_by_id = _index_latest_by_norad(previous_records)
+    curr_by_id = _index_latest_by_norad(current_records)
+
+    jumps: dict[str, ManeuverJump] = {}
+    for norad_id, curr in curr_by_id.items():
+        prev = prev_by_id.get(norad_id)
+        if prev is None:
+            continue
+        gap_s = (curr.EPOCH - prev.EPOCH).total_seconds()
+        if gap_s <= 0.0 or gap_s < min_epoch_gap_s:
+            continue
+
+        a_prev = prev.semi_major_axis_km()
+        a_curr = curr.semi_major_axis_km()
+        delta_a_km = a_curr - a_prev
+        delta_n_rev_day = curr.MEAN_MOTION - prev.MEAN_MOTION
+
+        triggers: list[Literal["DELTA_A", "DELTA_N"]] = []
+        if abs(delta_a_km) >= delta_a_threshold_km:
+            triggers.append("DELTA_A")
+        if abs(delta_n_rev_day) >= delta_n_threshold_rev_day:
+            triggers.append("DELTA_N")
+
+        if triggers:
+            jumps[norad_id] = ManeuverJump(
+                NORAD_CAT_ID=norad_id,
+                OBJECT_NAME=curr.OBJECT_NAME,
+                PREV_EPOCH=prev.EPOCH,
+                CURR_EPOCH=curr.EPOCH,
+                EPOCH_GAP_HOURS=gap_s / 3600.0,
+                PREV_SEMI_MAJOR_AXIS_KM=a_prev,
+                CURR_SEMI_MAJOR_AXIS_KM=a_curr,
+                DELTA_A_KM=delta_a_km,
+                DELTA_N_REV_DAY=delta_n_rev_day,
+                TRIGGERED_BY=tuple(triggers),
+            )
+
+    if jumps:
+        logger.warning(
+            "Detected %d maneuver-jump candidate(s) across snapshots "
+            "(|dA|>=%.3f km or |dN|>=%.5f rev/day)",
+            len(jumps),
+            delta_a_threshold_km,
+            delta_n_threshold_rev_day,
+        )
+    return jumps

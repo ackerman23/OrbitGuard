@@ -4,7 +4,7 @@ import { EARTH_RADIUS_KM, initSatrec } from "../lib/orbitMath";
 
 interface WorkerSat {
   obj: CatalogObject;
-  satrec: satellite.SatRec;
+  satrec: satellite.SatRec | null;
   id: string;
 }
 
@@ -94,7 +94,8 @@ function screenCustomTle(
   // Coarse pre-filter by altitude band (Hoots-style apsis overlap + margin)
   const marginKm = thresholdKm + 120;
   const eligible = satList.filter(
-    (s) =>
+    (s): s is WorkerSat & { satrec: satellite.SatRec } =>
+      s.satrec !== null &&
       s.id !== noradStr &&
       s.obj.APOGEE_KM + marginKm >= perigeeKm &&
       s.obj.PERIGEE_KM - marginKm <= apogeeKm,
@@ -245,13 +246,11 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
 
   if (msg.type === "init") {
-    satList = [];
+    satList = new Array<WorkerSat>(msg.objects.length);
     activeMask = null;
-    for (const obj of msg.objects) {
-      const satrec = initSatrec(obj);
-      if (satrec) {
-        satList.push({ obj, satrec, id: obj.NORAD_CAT_ID_STR });
-      }
+    for (let i = 0; i < msg.objects.length; i++) {
+      const obj = msg.objects[i];
+      satList[i] = { obj, satrec: initSatrec(obj), id: obj.NORAD_CAT_ID_STR };
     }
     self.postMessage({ type: "ready", count: satList.length });
     return;
@@ -277,7 +276,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
 
     for (let i = 0; i < count; i++) {
       const sat = satList[i];
-      if ((mask && mask[i] === 0) || (hiddenSet && hiddenSet.has(sat.id))) {
+      if (!sat.satrec || (mask && mask[i] === 0) || (hiddenSet && hiddenSet.has(sat.id))) {
         positions[i * 3] = 1e6;
         positions[i * 3 + 1] = 1e6;
         positions[i * 3 + 2] = 1e6;

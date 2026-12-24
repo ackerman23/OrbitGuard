@@ -315,7 +315,7 @@ export function OrbitalGlobe({
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
-    const camera = new THREE.PerspectiveCamera(39, width / height, 0.01, 140);
+    const camera = new THREE.PerspectiveCamera(39, width / height, 0.01, 260);
     const initGmst = computeGmst(simTimeRef.current);
     const initSunDir = computeSunDirection(simTimeRef.current, frameRef.current, initGmst);
     const initCamDir = initSunDir
@@ -349,7 +349,7 @@ export function OrbitalGlobe({
     controls.enableDamping = !prefersReducedMotion;
     controls.dampingFactor = 0.06;
     controls.minDistance = 0.14;
-    controls.maxDistance = 18;
+    controls.maxDistance = 42;
     controls.enablePan = false;
 
     const celestialGroup = new THREE.Group();
@@ -619,14 +619,14 @@ export function OrbitalGlobe({
         vertexColors: true,
         size:
           kind === "station"
-            ? 0.088
+            ? 0.092
             : kind === "payload"
               ? denseFleet
-                ? 0.042
-                : 0.064
+                ? 0.052
+                : 0.068
               : denseFleet
-                ? 0.038
-                : 0.056,
+                ? 0.046
+                : 0.058,
         sizeAttenuation: true,
         transparent: true,
         alphaTest: 0.12,

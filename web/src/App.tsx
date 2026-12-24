@@ -136,17 +136,18 @@ export function App() {
     let cancelled = false;
     async function loadBundle() {
       try {
-        const [catRes, conjRes, metaRes] = await Promise.all([
-          fetch("./data/catalog.json"),
-          fetch("./data/conjunctions.json"),
-          fetch("./data/meta.json"),
+        const metaRes = await fetch("./data/meta.json", { cache: "no-cache" });
+        const metaData = metaRes.ok ? ((await metaRes.json()) as WebBundleMeta) : null;
+        const ver = metaData?.catalog_sha256 ? `?v=${metaData.catalog_sha256.slice(0, 10)}` : "";
+        const [catRes, conjRes] = await Promise.all([
+          fetch(`./data/catalog.json${ver}`),
+          fetch(`./data/conjunctions.json${ver}`),
         ]);
         if (!catRes.ok) {
           throw new Error(`Could not load catalog.json (HTTP ${catRes.status})`);
         }
         const catData = (await catRes.json()) as WebCatalogBundle;
         const conjData = conjRes.ok ? ((await conjRes.json()) as ConjunctionReportBundle) : null;
-        const metaData = metaRes.ok ? ((await metaRes.json()) as WebBundleMeta) : null;
         if (cancelled) return;
 
         setCatalog(catData);
@@ -195,7 +196,8 @@ export function App() {
             try {
               const results = await Promise.allSettled(
                 shardList.map(async (entry) => {
-                  const res = await fetch(`./data/${entry.path}`);
+                  const shardVer = entry.sha256 ? `?v=${entry.sha256.slice(0, 10)}` : ver;
+                  const res = await fetch(`./data/${entry.path}${shardVer}`);
                   if (!res.ok) return [] as CatalogObject[];
                   const payload = (await res.json()) as ColumnarShardPayload;
                   return unpackColumnarShard(payload);
@@ -543,8 +545,10 @@ export function App() {
 
         <div className="topbar-summary">
           <span className="summary-item">
-            <strong className="mono">{isLoading ? "…" : (catalog?.record_count ?? "—")}</strong>{" "}
-            tracked
+            <strong className="mono">
+              {isLoading ? "…" : (catalog?.record_count ?? "—").toLocaleString()}
+            </strong>{" "}
+            {shardsLoading ? "loading fleet…" : "tracked"}
           </span>
           <span className="summary-divider" aria-hidden="true" />
           <span className="summary-item">

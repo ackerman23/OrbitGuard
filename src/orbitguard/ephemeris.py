@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,6 +13,17 @@ from pydantic import ValidationError
 from orbitguard.models import CovarianceMatrix, EphemerisSegment, EphemerisState
 
 logger = logging.getLogger(__name__)
+
+SUPPORTED_EPHEMERIS_SUFFIXES: frozenset[str] = frozenset({".oem", ".ocm", ".txt", ".e"})
+
+
+@dataclass(frozen=True, slots=True)
+class EphemerisLoadResult:
+    """Loaded CCSDS OEM/OCM ephemeris segments with deterministic SHA-256 provenance."""
+
+    segments: list[EphemerisSegment]
+    raw_sha256: str
+    source_files: tuple[Path, ...]
 
 
 class EphemerisParseError(ValueError):
@@ -529,3 +542,55 @@ def load_ephemeris_file(path: Path | str) -> list[EphemerisSegment]:
         msg = f"Ephemeris file does not exist: {target}"
         raise EphemerisParseError(msg)
     return parse_ephemeris_text(target.read_text(encoding="utf-8-sig"))
+
+
+def load_ephemeris_path(path: Path | str) -> EphemerisLoadResult:
+    """Load a single CCSDS OEM/OCM file or a directory of OEM/OCM files with SHA-256 hash."""
+    target = Path(path)
+    if not target.exists():
+        msg = f"Ephemeris path does not exist: {target}"
+        raise EphemerisParseError(msg)
+
+    if target.is_file():
+        raw_bytes = target.read_bytes()
+        segments = parse_ephemeris_text(raw_bytes.decode("utf-8-sig"))
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        return EphemerisLoadResult(
+            segments=segments,
+            raw_sha256=digest,
+            source_files=(target,),
+        )
+
+    if target.is_dir():
+        files = sorted(
+            p
+            for p in target.iterdir()
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EPHEMERIS_SUFFIXES
+        )
+        if not files:
+            exts = ", ".join(sorted(SUPPORTED_EPHEMERIS_SUFFIXES))
+            msg = f"No ephemeris files ({exts}) found in directory: {target}"
+            raise EphemerisParseError(msg)
+
+        all_segments: list[EphemerisSegment] = []
+        hasher = hashlib.sha256()
+        for file_path in files:
+            raw_bytes = file_path.read_bytes()
+            file_sha = hashlib.sha256(raw_bytes).hexdigest()
+            hasher.update(f"{file_path.name}:{file_sha}\n".encode())
+            all_segments.extend(parse_ephemeris_text(raw_bytes.decode("utf-8-sig")))
+
+        logger.info(
+            "Loaded %d ephemeris segment(s) from %d file(s) in %s",
+            len(all_segments),
+            len(files),
+            target,
+        )
+        return EphemerisLoadResult(
+            segments=all_segments,
+            raw_sha256=hasher.hexdigest(),
+            source_files=tuple(files),
+        )
+
+    msg = f"Unsupported ephemeris path (not a file or directory): {target}"
+    raise EphemerisParseError(msg)

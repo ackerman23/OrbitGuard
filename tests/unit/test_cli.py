@@ -191,10 +191,11 @@ def test_screen_detects_crossing_pair_from_direct_omm_json(tmp_path: Path) -> No
 
 
 def test_screen_error_handling_and_exit_codes(tmp_path: Path) -> None:
-    # Neither --snapshot nor --group
+    # Neither --snapshot, --group, nor --ephemeris
     res_none = runner.invoke(cli_module.app, ["screen"])
     assert res_none.exit_code == 2
-    assert "provide either --snapshot" in res_none.output
+    assert "provide --snapshot" in res_none.output
+    assert "--ephemeris" in res_none.output
 
     # Both --snapshot and --group
     res_both = runner.invoke(

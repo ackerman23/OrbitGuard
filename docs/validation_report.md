@@ -146,23 +146,57 @@ Initial profiling on `N = 200 / 7 d` measured `239.06 s` due to unconditional `s
 
 ---
 
-## 7. Reproducing All Results Offline
+## 7. High-Accuracy Ephemeris Validation (CCSDS OEM/OCM, `OG-24`–`OG-25`)
+
+**Test modules:**
+- [`tests/unit/test_ephemeris.py`](../tests/unit/test_ephemeris.py) — CCSDS OEM/OCM parser, `EphemerisPropagator` Hermite/Lagrange accuracy, `EME2000 → TEME` rotation, and mixed OEM+SGP4 screening
+- [`tests/validation/test_ephemeris_validation.py`](../tests/validation/test_ephemeris_validation.py) — frozen operator-format fixtures (`NASA-JSC` ISS OEM, `SPACEX` Starlink OEM, `NOAA-TRACSS` OCM) and CLI `--ephemeris` verification
+
+### SGP4 (GP / OMM) vs. Operator Ephemeris (CCSDS OEM / OCM)
+
+| Property | Public GP (OMM + SGP4) | Operator Ephemeris (CCSDS OEM / OCM) |
+|---|---|---|
+| **Typical LEO Position Error** | ~1–3 km/day (mostly in-track; graded via `FRESH`/`MODERATE`/`AGING`/`STALE` & empirical drift band) | Tens of meters (Special Perturbations + GPS + planned maneuvers) |
+| **Interpolation Error (60 s table)** | N/A (analytical model) | **`<= 1e-5 km`** (Hermite / Lagrange degree 7; verified offline on off-grid 7 s queries) |
+| **Maneuver Awareness** | Post-hoc snapshot-to-snapshot jump detection (`--previous-snapshot`, $\|\Delta a\| / \|\Delta n\|$) | Planned burns baked directly into the ephemeris table |
+| **Covariance Blocks** | Not included in public GP | Parsed & symmetry-validated 6×6 `CovarianceMatrix` blocks (`COVARIANCE_START` / `COV_START`) |
+| **Screening Pipeline** | `SGP4Propagator` | `EphemerisPropagator` or `CompositePropagator` (OEM/OCM primary + SGP4 background) with **zero changes to `screening.py`** |
+
+### Frozen Operator Ephemeris Fixture Results (`tests/fixtures/operator_ephemerides/`)
+
+- **Directory contents:** `nasa_iss_sample.oem` (OEM 2.0, `EME2000`), `spacex_starlink_sample.oem` (OEM 2.0, `TEME`), and `noaa_tracss_sample.ocm` (OCM 3.0, `EPOCH_TZERO` relative timestamps, `TEME`), each with a validated 6×6 covariance block.
+- **Pure ephemeris screening (`--ephemeris`):** Across coarse steps `dt = 15 s, 30 s, 60 s`, Stage 0 Hoots prunes the 2 ISS vs. 550 km shell pairs and Stage 2 `brentq` recovers the exact `STARLINK-30124` vs. `TRACSS-DEMO-1` close approach (`TCA = T0 + 900.0 s` within `<= 1e-3 s`, `d_min = 0.85 km` within `<= 1e-4 km`) with identical SHA-256 provenance.
+- **Mixed ephemeris + SGP4 screening (`--ephemeris ... --snapshot ...`):** Combines `EphemerisPropagator` and `SGP4Propagator` via `CompositePropagator` (`PROPAGATOR = COMPOSITE_EPHEMERIS_SGP4`) with a composite SHA-256 provenance hash covering both inputs.
+
+---
+
+## 8. Reproducing All Results Offline
 
 ```bash
-# 1. Full offline test suite (all 92 unit + Tier-1/2/3 validation tests)
+# 1. Full offline test suite (unit + Tier-1/2/3 + ephemeris validation tests)
 uv run pytest --disable-socket -v
 
 # 2. Individual validation tiers
 uv run pytest --disable-socket tests/validation/test_vallado.py -v
 uv run pytest --disable-socket tests/validation/test_synthetic_tier2.py tests/validation/test_property_invariants.py -v
 uv run pytest --disable-socket tests/validation/test_socrates.py -v
+uv run pytest --disable-socket tests/validation/test_ephemeris_validation.py -v
 
 # 3. Tier-3 SOCRATES reconciliation CLI
 uv run orbitguard validate-socrates \
   --socrates tests/fixtures/socrates_30sat_fixture.csv \
   --snapshot tests/fixtures/omm_30sat_snapshot
 
-# 4. Isolated laptop-scale benchmarks
+# 4. Operator ephemeris CLI screening (standalone or mixed with SGP4 background)
+uv run orbitguard screen \
+  --ephemeris tests/fixtures/operator_ephemerides \
+  --start 2026-12-10T12:00:00Z \
+  --hours 0.5 \
+  --step 30 \
+  --threshold 5.0 \
+  --out-json out/ephemeris_report.json
+
+# 5. Isolated laptop-scale benchmarks
 uv run python scripts/benchmark_scale.py --scenario 200:24 --scenario 200:168 --scenario 1000:24 --isolate
 uv run python scripts/benchmark_scale.py --scenario 1000:168 --chunk-hours 24 --isolate
 ```

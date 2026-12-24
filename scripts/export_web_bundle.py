@@ -144,19 +144,70 @@ def _serialize_catalog_entry(
     return entry
 
 
+SHARD_COLUMNS: tuple[str, ...] = (
+    "OBJECT_NAME",
+    "OBJECT_ID",
+    "EPOCH",
+    "MEAN_MOTION",
+    "ECCENTRICITY",
+    "INCLINATION",
+    "RA_OF_ASC_NODE",
+    "ARG_OF_PERICENTER",
+    "MEAN_ANOMALY",
+    "EPHEMERIS_TYPE",
+    "CLASSIFICATION_TYPE",
+    "NORAD_CAT_ID",
+    "NORAD_CAT_ID_STR",
+    "ELEMENT_SET_NO",
+    "REV_AT_EPOCH",
+    "BSTAR",
+    "MEAN_MOTION_DOT",
+    "MEAN_MOTION_DDOT",
+    "GROUPS",
+    "PERIGEE_KM",
+    "APOGEE_KM",
+    "REGIME",
+    "ELEMENT_AGE_DAYS",
+    "STALE_WARNING",
+)
+
+
+def _serialize_columnar_shard(
+    regime: str,
+    entries: Sequence[dict[str, object]],
+    *,
+    generated_iso: str,
+) -> bytes:
+    """Serialize a regime shard as columnar parallel arrays (~55-65% smaller than row JSON)."""
+    columns: dict[str, list[object]] = {
+        col: [entry[col] for entry in entries] for col in SHARD_COLUMNS
+    }
+    payload: dict[str, object] = {
+        "schema_version": "orbitguard-web-shard-v1",
+        "regime": regime,
+        "generated_utc": generated_iso,
+        "count": len(entries),
+        "columns": columns,
+    }
+    return (json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
 def _write_bundle_atomically(out_dir: Path, raw_files: dict[str, bytes]) -> None:
     """Write all pre-serialized bundle JSON files to a temp dir and atomically replace targets."""
     out_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix=".orbitguard-bundle-", dir=out_dir))
     try:
         staged_paths: dict[str, Path] = {}
-        for filename, payload_bytes in raw_files.items():
-            staged = staging_dir / filename
+        for rel_path, payload_bytes in raw_files.items():
+            staged = staging_dir / rel_path
+            staged.parent.mkdir(parents=True, exist_ok=True)
             staged.write_bytes(payload_bytes)
-            staged_paths[filename] = staged
+            staged_paths[rel_path] = staged
 
-        for filename, staged in staged_paths.items():
-            os.replace(staged, out_dir / filename)
+        for rel_path, staged in staged_paths.items():
+            target = out_dir / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, target)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
@@ -166,6 +217,7 @@ def export_web_bundle(
     out_dir: Path,
     snapshot: Path | None = None,
     groups: Sequence[str] = DEFAULT_GROUPS,
+    background_groups: Sequence[str] = (),
     t_start: datetime | None = None,
     hours: float = 24.0,
     coarse_step_s: float = 30.0,
@@ -202,7 +254,11 @@ def export_web_bundle(
             if not groups:
                 msg = "At least one CelesTrak group must be provided when --snapshot is omitted."
                 raise ValueError(msg)
-            for grp in groups:
+            all_fetch_groups: list[str] = []
+            for grp in [*groups, *background_groups]:
+                if grp not in all_fetch_groups:
+                    all_fetch_groups.append(grp)
+            for grp in all_fetch_groups:
                 snap_dir, _ = fetch_snapshot(
                     group=grp,
                     fmt="json",
@@ -226,6 +282,15 @@ def export_web_bundle(
             msg = "Catalog contains 0 valid OMM records after loading."
             raise SnapshotLoadError(msg)
 
+        priority_group_set = set(groups) if background_groups else None
+        priority_indices: list[int] | None = None
+        if priority_group_set is not None:
+            priority_indices = [
+                idx
+                for idx, rec in enumerate(records)
+                if any(g in priority_group_set for g in groups_by_id[rec.NORAD_CAT_ID])
+            ]
+
         catalog_sha256 = raw_sha256 if snapshot is not None else _canonical_catalog_sha256(records)
         config = ScreeningConfig(
             t_start=start_utc,
@@ -242,6 +307,7 @@ def export_web_bundle(
             propagator,
             config,
             records=records,
+            primary_indices=priority_indices,
             chunk_hours=chunk_hours,
         )
         creation_utc = datetime.now(UTC)
@@ -275,6 +341,24 @@ def export_web_bundle(
         stale_count = sum(1 for obj in objects if bool(obj["STALE_WARNING"]))
         generated_iso = creation_utc.isoformat()
 
+        # Split priority objects (fast initial catalog.json) vs background columnar regime shards
+        priority_index_set = set(priority_indices) if priority_indices is not None else None
+        if priority_index_set is not None:
+            priority_objects = [obj for idx, obj in enumerate(objects) if idx in priority_index_set]
+            bg_by_regime: dict[str, list[dict[str, object]]] = {
+                "LEO": [],
+                "MEO": [],
+                "GEO": [],
+                "HEO": [],
+            }
+            for idx, obj in enumerate(objects):
+                if idx not in priority_index_set:
+                    regime = str(obj["REGIME"])
+                    bg_by_regime.setdefault(regime, []).append(obj)
+        else:
+            priority_objects = objects
+            bg_by_regime = {}
+
         catalog_payload: dict[str, object] = {
             "schema_version": "orbitguard-web-catalog-v1",
             "orbitguard_version": __version__,
@@ -282,9 +366,10 @@ def export_web_bundle(
             "generated_utc": generated_iso,
             "source_groups": source_labels,
             "catalog_sha256": catalog_sha256,
-            "record_count": len(objects),
+            "record_count": len(priority_objects),
+            "total_catalog_count": len(objects),
             "stale_count": stale_count,
-            "objects": objects,
+            "objects": priority_objects,
         }
         conjunctions_payload: dict[str, object] = report.model_dump(mode="json")
 
@@ -294,8 +379,46 @@ def export_web_bundle(
         conj_bytes = (
             json.dumps(conjunctions_payload, separators=(",", ":"), allow_nan=False) + "\n"
         ).encode("utf-8")
+
+        raw_files: dict[str, bytes] = {
+            "catalog.json": catalog_bytes,
+            "conjunctions.json": conj_bytes,
+        }
+        bundle_files_meta: dict[str, dict[str, object]] = {
+            "catalog.json": {
+                "bytes": len(catalog_bytes),
+                "sha256": hashlib.sha256(catalog_bytes).hexdigest(),
+            },
+            "conjunctions.json": {
+                "bytes": len(conj_bytes),
+                "sha256": hashlib.sha256(conj_bytes).hexdigest(),
+            },
+        }
+        shards_meta: list[dict[str, object]] = []
+        for regime in ("MEO", "GEO", "HEO", "LEO"):
+            entries = bg_by_regime.get(regime, [])
+            if not entries:
+                continue
+            rel_path = f"shards/{regime.lower()}.json"
+            shard_bytes = _serialize_columnar_shard(regime, entries, generated_iso=generated_iso)
+            shard_sha = hashlib.sha256(shard_bytes).hexdigest()
+            raw_files[rel_path] = shard_bytes
+            bundle_files_meta[rel_path] = {
+                "bytes": len(shard_bytes),
+                "sha256": shard_sha,
+            }
+            shards_meta.append(
+                {
+                    "regime": regime,
+                    "path": rel_path,
+                    "count": len(entries),
+                    "bytes": len(shard_bytes),
+                    "sha256": shard_sha,
+                }
+            )
+
         meta_payload: dict[str, object] = {
-            "schema_version": "orbitguard-web-meta-v1",
+            "schema_version": "orbitguard-web-meta-v2",
             "orbitguard_version": __version__,
             "operational_status": "NON_OPERATIONAL_SCREENING_CANDIDATE",
             "last_updated_utc": generated_iso,
@@ -305,33 +428,20 @@ def export_web_bundle(
             "threshold_km": threshold_km,
             "source_groups": source_labels,
             "object_count": len(objects),
+            "priority_object_count": len(priority_objects),
             "stale_count": stale_count,
             "candidate_count": len(report.CANDIDATES),
             "catalog_sha256": catalog_sha256,
             "config_sha256": config.config_sha256(),
-            "bundle_files": {
-                "catalog.json": {
-                    "bytes": len(catalog_bytes),
-                    "sha256": hashlib.sha256(catalog_bytes).hexdigest(),
-                },
-                "conjunctions.json": {
-                    "bytes": len(conj_bytes),
-                    "sha256": hashlib.sha256(conj_bytes).hexdigest(),
-                },
-            },
+            "shards": shards_meta,
+            "bundle_files": bundle_files_meta,
         }
         meta_bytes = (
             json.dumps(meta_payload, separators=(",", ":"), allow_nan=False) + "\n"
         ).encode("utf-8")
+        raw_files["meta.json"] = meta_bytes
 
-        _write_bundle_atomically(
-            out_dir,
-            {
-                "catalog.json": catalog_bytes,
-                "conjunctions.json": conj_bytes,
-                "meta.json": meta_bytes,
-            },
-        )
+        _write_bundle_atomically(out_dir, raw_files)
         return ExportResult(
             out_dir=out_dir,
             used_existing_fallback=False,
@@ -385,7 +495,14 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="groups",
         action="append",
         default=None,
-        help="CelesTrak group to fetch (repeatable; default: stations, visual, last-30-days).",
+        help="Priority CelesTrak group(s) (repeatable; default: stations, visual, last-30-days).",
+    )
+    parser.add_argument(
+        "--background-group",
+        dest="background_groups",
+        action="append",
+        default=None,
+        help="Optional background CelesTrak group(s) exported as columnar regime shards.",
     )
     parser.add_argument(
         "--start",
@@ -449,6 +566,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
     else:
         groups = DEFAULT_GROUPS
+    background_groups: Sequence[str] = (
+        [part.strip() for raw in args.background_groups for part in raw.split(",") if part.strip()]
+        if args.background_groups
+        else ()
+    )
     t_start = _parse_utc(args.start) if args.start else None
 
     try:
@@ -456,6 +578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=args.out_dir,
             snapshot=args.snapshot,
             groups=groups,
+            background_groups=background_groups,
             t_start=t_start,
             hours=args.hours,
             coarse_step_s=args.step,

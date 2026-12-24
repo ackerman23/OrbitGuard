@@ -500,38 +500,58 @@ def _query_epoch_pairs(
     epoch_idx: int,
     r_coarse_km: float,
     hoots_bounds: tuple[FloatArray, FloatArray, float] | None,
+    primary_mask: NDArray[np.bool_] | None = None,
 ) -> IntPArray:
-    """Run Stage 1 cKDTree.query_pairs at epoch_idx, skipping errored/NaN states."""
+    """Run Stage 1 cKDTree spatial query at epoch_idx, skipping errored/NaN states."""
     err_k = grid.errors[:, epoch_idx]
-    if np.any(err_k != 0):
+    has_errors = bool(np.any(err_k != 0))
+    if has_errors:
         valid_idx = np.flatnonzero(err_k == 0)
         if len(valid_idx) < 2:
             return np.empty((0, 2), dtype=np.intp)
+        positions = grid.r[valid_idx, epoch_idx, :]
+    else:
+        valid_idx = np.arange(grid.r.shape[0], dtype=np.intp)
+        positions = grid.r[:, epoch_idx, :]
+
+    tree = cKDTree(positions)
+    if primary_mask is not None:
+        valid_primaries = np.flatnonzero(primary_mask[valid_idx])
+        if len(valid_primaries) == 0:
+            return np.empty((0, 2), dtype=np.intp)
+        neighbors_list = tree.query_ball_point(positions[valid_primaries], r=r_coarse_km)
+        pair_a: list[int] = []
+        pair_b: list[int] = []
+        for p_local, nbs in zip(valid_primaries, neighbors_list, strict=True):
+            g_p = int(valid_idx[p_local])
+            for nb_local in nbs:
+                g_nb = int(valid_idx[nb_local])
+                if g_p == g_nb:
+                    continue
+                if g_p < g_nb:
+                    pair_a.append(g_p)
+                    pair_b.append(g_nb)
+                else:
+                    pair_a.append(g_nb)
+                    pair_b.append(g_p)
+        if not pair_a:
+            return np.empty((0, 2), dtype=np.intp)
+        pairs: IntPArray = np.unique(
+            np.column_stack((np.asarray(pair_a, dtype=np.intp), np.asarray(pair_b, dtype=np.intp))),
+            axis=0,
+        )
+    else:
         local_pairs = np.asarray(
-            cKDTree(grid.r[valid_idx, epoch_idx, :]).query_pairs(
-                r=r_coarse_km,
-                output_type="ndarray",
-            ),
+            tree.query_pairs(r=r_coarse_km, output_type="ndarray"),
             dtype=np.intp,
         )
         if len(local_pairs) == 0:
             return np.empty((0, 2), dtype=np.intp)
-        pairs: IntPArray = valid_idx[local_pairs]
-    else:
-        pairs = np.asarray(
-            cKDTree(grid.r[:, epoch_idx, :]).query_pairs(
-                r=r_coarse_km,
-                output_type="ndarray",
-            ),
-            dtype=np.intp,
-        )
-        if len(pairs) == 0:
-            return np.empty((0, 2), dtype=np.intp)
+        raw_pairs = valid_idx[local_pairs] if has_errors else local_pairs
+        lo = np.minimum(raw_pairs[:, 0], raw_pairs[:, 1])
+        hi = np.maximum(raw_pairs[:, 0], raw_pairs[:, 1])
+        pairs = np.column_stack((lo, hi))
 
-    # Canonicalize so idx_a < idx_b and apply O(N)-memory Stage 0 Hoots shell check.
-    lo = np.minimum(pairs[:, 0], pairs[:, 1])
-    hi = np.maximum(pairs[:, 0], pairs[:, 1])
-    pairs = np.column_stack((lo, hi))
     if hoots_bounds is not None:
         r_p, r_a, margin_km = hoots_bounds
         keep = (
@@ -540,6 +560,23 @@ def _query_epoch_pairs(
         ) <= margin_km
         pairs = pairs[keep]
     return pairs
+
+
+def _resolve_chunk_hours(
+    n_obj: int,
+    coarse_step_s: float,
+    chunk_hours: float | None,
+    *,
+    target_grid_bytes: int = 240_000_000,
+) -> float | None:
+    """Return explicit chunk_hours, or auto-chunk large catalogs to bound GridState RAM."""
+    if chunk_hours is not None:
+        return chunk_hours
+    if n_obj < 2000:
+        return None
+    # GridState uses ~52 bytes per (object, epoch) in float64 r/v + int32 errors.
+    max_epochs = max(2, target_grid_bytes // max(1, 52 * n_obj))
+    return max(0.5, (max_epochs * coarse_step_s) / 3600.0)
 
 
 def _chunk_slices(n_epochs: int, max_steps_per_chunk: int) -> list[tuple[int, int]]:
@@ -562,14 +599,17 @@ def screen_catalog(
     config: ScreeningConfig,
     records: Sequence[OMMRecord] | None = None,
     *,
+    primary_indices: Sequence[int] | None = None,
     xtol: float = 1e-4,
     dedup_tol_s: float = 1e-2,
     chunk_hours: float | None = None,
 ) -> ScreeningResult:
-    """Screen all object pairs in propagator using Stage 0 Hoots, Stage 1 cKDTree, Stage 2 TCA.
+    """Screen object pairs in propagator using Stage 0 Hoots, Stage 1 cKDTree, Stage 2 TCA.
 
-    Pass ``chunk_hours`` (e.g. ``24.0``) to propagate and screen the window in overlapping
-    time chunks, bounding peak grid memory for large catalogs (N >= 1,000 over 7 days).
+    Pass ``primary_indices`` to run 1-to-many / M-to-N screening (only pairs involving at
+    least one primary object are evaluated against the full catalog). Pass ``chunk_hours``
+    (e.g. ``24.0``) to propagate and screen in overlapping time chunks; catalogs with
+    ``N >= 2,000`` auto-chunk to keep grid RAM under ~240 MB.
     """
     t_wall_start = time.perf_counter()
     n_obj = propagator.num_objects
@@ -579,6 +619,15 @@ def screen_catalog(
     if chunk_hours is not None and chunk_hours <= 0.0:
         msg = f"chunk_hours must be strictly positive, got {chunk_hours}"
         raise ValueError(msg)
+
+    primary_mask: NDArray[np.bool_] | None = None
+    if primary_indices is not None:
+        primary_mask = np.zeros(n_obj, dtype=bool)
+        for p_idx in primary_indices:
+            if p_idx < 0 or p_idx >= n_obj:
+                msg = f"primary_indices entry {p_idx} out of bounds for {n_obj} objects"
+                raise ValueError(msg)
+            primary_mask[p_idx] = True
 
     offsets_s = build_time_grid(config)
     n_epochs = len(offsets_s)
@@ -619,8 +668,9 @@ def screen_catalog(
             ),
         )
 
-    if chunk_hours is not None:
-        max_steps = max(1, round((chunk_hours * 3600.0) / config.coarse_step_s))
+    effective_chunk_hours = _resolve_chunk_hours(n_obj, config.coarse_step_s, chunk_hours)
+    if effective_chunk_hours is not None:
+        max_steps = max(1, round((effective_chunk_hours * 3600.0) / config.coarse_step_s))
         chunks = _chunk_slices(n_epochs, max_steps)
     else:
         chunks = [(0, n_epochs)]
@@ -645,7 +695,7 @@ def screen_catalog(
         pairs_last = np.empty((0, 2), dtype=np.intp)
 
         for k in range(chunk_len):
-            pairs_k = _query_epoch_pairs(grid, k, r_coarse, hoots_bounds)
+            pairs_k = _query_epoch_pairs(grid, k, r_coarse, hoots_bounds, primary_mask)
             if chunk_idx == 0 and k == 0:
                 pairs_first = pairs_k
             if chunk_idx == len(chunks) - 1 and k == chunk_len - 1:

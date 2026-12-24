@@ -31,8 +31,10 @@ import {
 import { TimeDock } from "./components/TimeDock";
 import { SimClockStore } from "./lib/clockStore";
 import { computeHorizonHalfAngleRad, EARTH_RADIUS_KM } from "./lib/orbitMath";
+import { unpackColumnarShard } from "./lib/shardLoader";
 import type {
   CatalogObject,
+  ColumnarShardPayload,
   ConjunctionCandidate,
   ConjunctionReportBundle,
   HoveredSatInfo,
@@ -69,6 +71,8 @@ function encodePassParam(c: ConjunctionCandidate): string {
 
 export function App() {
   const [catalog, setCatalog] = useState<WebCatalogBundle | null>(null);
+  const [priorityCount, setPriorityCount] = useState<number>(0);
+  const [shardsLoading, setShardsLoading] = useState(false);
   const [conjReport, setConjReport] = useState<ConjunctionReportBundle | null>(null);
   const [meta, setMeta] = useState<WebBundleMeta | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -82,6 +86,8 @@ export function App() {
   const [conjSort, setConjSort] = useState<ConjSort>("miss");
   const [hideDocked, setHideDocked] = useState(true);
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("all");
+  const [hideMegaConstellations, setHideMegaConstellations] = useState(false);
+  const [maxDisplayed, setMaxDisplayed] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const deferredSearch = useDeferredValue(searchQuery);
 
@@ -144,6 +150,7 @@ export function App() {
         if (cancelled) return;
 
         setCatalog(catData);
+        setPriorityCount(catData.objects.length);
         setConjReport(conjData);
         setMeta(metaData);
 
@@ -160,6 +167,7 @@ export function App() {
         const params = new URLSearchParams(window.location.search);
         const passParam = params.get("pass");
         const satParam = params.get("sat");
+        let satMatchedInPriority = false;
         if (passParam && conjData) {
           const matched = conjData.CANDIDATES.find((c) => encodePassParam(c) === passParam);
           if (matched) {
@@ -173,9 +181,59 @@ export function App() {
         } else if (satParam) {
           const matchedSat = catData.objects.find((o) => o.NORAD_CAT_ID_STR === satParam);
           if (matchedSat) {
+            satMatchedInPriority = true;
             setSelectedSat(matchedSat);
             setFlyNonce((n) => n + 1);
           }
+        }
+
+        // Stream background columnar regime shards (MEO, GEO, HEO, LEO) after first paint
+        const shardList = metaData?.shards ?? [];
+        if (shardList.length > 0 && !cancelled) {
+          setShardsLoading(true);
+          void (async () => {
+            try {
+              const results = await Promise.allSettled(
+                shardList.map(async (entry) => {
+                  const res = await fetch(`./data/${entry.path}`);
+                  if (!res.ok) return [] as CatalogObject[];
+                  const payload = (await res.json()) as ColumnarShardPayload;
+                  return unpackColumnarShard(payload);
+                }),
+              );
+              if (cancelled) return;
+              const seen = new Set(catData.objects.map((o) => o.NORAD_CAT_ID_STR));
+              const merged = [...catData.objects];
+              for (const r of results) {
+                if (r.status === "fulfilled") {
+                  for (const obj of r.value) {
+                    if (!seen.has(obj.NORAD_CAT_ID_STR)) {
+                      seen.add(obj.NORAD_CAT_ID_STR);
+                      merged.push(obj);
+                    }
+                  }
+                }
+              }
+              setCatalog((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      record_count: merged.length,
+                      objects: merged,
+                    }
+                  : prev,
+              );
+              if (satParam && !satMatchedInPriority) {
+                const lateSat = merged.find((o) => o.NORAD_CAT_ID_STR === satParam);
+                if (lateSat) {
+                  setSelectedSat(lateSat);
+                  setFlyNonce((n) => n + 1);
+                }
+              }
+            } finally {
+              if (!cancelled) setShardsLoading(false);
+            }
+          })();
         }
       } catch (err) {
         if (!cancelled) {
@@ -328,32 +386,70 @@ export function App() {
   const filteredCatalog = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
     return (catalog?.objects ?? []).filter((obj) => {
+      const upperName = obj.OBJECT_NAME.toUpperCase();
+      if (
+        hideMegaConstellations &&
+        (upperName.includes("STARLINK") || upperName.includes("ONEWEB"))
+      ) {
+        return false;
+      }
       if (q) {
         const hitName = obj.OBJECT_NAME.toLowerCase().includes(q);
         const hitId = obj.NORAD_CAT_ID_STR.includes(q);
         if (!hitName && !hitId) return false;
       }
+      if (catalogFilter === "priority") {
+        return (
+          obj.GROUPS.includes("stations") ||
+          obj.GROUPS.includes("visual") ||
+          obj.GROUPS.includes("last-30-days")
+        );
+      }
       if (catalogFilter === "stations") {
         return (
           obj.GROUPS.includes("stations") ||
-          obj.OBJECT_NAME.toUpperCase().includes("ISS") ||
-          obj.OBJECT_NAME.toUpperCase().includes("CSS")
+          upperName.includes("ISS") ||
+          upperName.includes("CSS") ||
+          upperName.includes("TIANGONG")
         );
       }
       if (catalogFilter === "recent") return obj.GROUPS.includes("last-30-days");
       if (catalogFilter === "leo") return obj.REGIME === "LEO";
-      if (catalogFilter === "high") return obj.REGIME !== "LEO";
+      if (catalogFilter === "meo") return obj.REGIME === "MEO";
+      if (catalogFilter === "geo") return obj.REGIME === "GEO";
+      if (catalogFilter === "heo") return obj.REGIME === "HEO";
+      if (catalogFilter === "starlink") return upperName.includes("STARLINK");
+      if (catalogFilter === "oneweb") return upperName.includes("ONEWEB");
+      if (catalogFilter === "debris") {
+        return (
+          upperName.includes("DEB") ||
+          upperName.includes("R/B") ||
+          upperName.includes("ROCKET")
+        );
+      }
       if (catalogFilter === "stale") return obj.STALE_WARNING;
       return true;
     });
-  }, [catalog, deferredSearch, catalogFilter]);
+  }, [catalog, deferredSearch, catalogFilter, hideMegaConstellations]);
+
+  const displayedCatalogCount =
+    maxDisplayed === null
+      ? filteredCatalog.length
+      : Math.min(maxDisplayed, filteredCatalog.length);
 
   const visibleIds = useMemo(() => {
-    if (sidebarTab !== "catalog" || (catalogFilter === "all" && deferredSearch.trim() === "")) {
+    const hasFilter =
+      catalogFilter !== "all" ||
+      deferredSearch.trim() !== "" ||
+      hideMegaConstellations ||
+      maxDisplayed !== null;
+    if (!hasFilter) {
       return null;
     }
-    return new Set(filteredCatalog.map((o) => o.NORAD_CAT_ID_STR));
-  }, [sidebarTab, catalogFilter, deferredSearch, filteredCatalog]);
+    const cap = maxDisplayed === null ? filteredCatalog.length : maxDisplayed;
+    const subset = filteredCatalog.slice(0, cap);
+    return new Set(subset.map((o) => o.NORAD_CAT_ID_STR));
+  }, [catalogFilter, deferredSearch, hideMegaConstellations, maxDisplayed, filteredCatalog]);
 
   const handleSelectConjunction = (c: ConjunctionCandidate, triggerEl?: HTMLElement | null) => {
     if (triggerEl) lastTriggerRef.current = triggerEl;
@@ -537,6 +633,7 @@ export function App() {
         {sidebarOpen ? (
           <Sidebar
             isLoading={isLoading}
+            shardsLoading={shardsLoading}
             tab={sidebarTab}
             onTabChange={setSidebarTab}
             conjunctions={filteredConjunctions}
@@ -549,6 +646,13 @@ export function App() {
             selectedConjunction={selectedConj}
             onSelectConjunction={handleSelectConjunction}
             catalogObjects={filteredCatalog}
+            totalCatalogCount={catalog?.objects.length ?? 0}
+            priorityCount={priorityCount}
+            displayedCount={displayedCatalogCount}
+            maxDisplayed={maxDisplayed}
+            onMaxDisplayedChange={setMaxDisplayed}
+            hideMegaConstellations={hideMegaConstellations}
+            onToggleHideMegaConstellations={() => setHideMegaConstellations((v) => !v)}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             searchInputRef={searchInputRef}

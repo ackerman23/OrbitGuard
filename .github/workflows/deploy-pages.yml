@@ -8,14 +8,18 @@ on:
       - "scripts/export_web_bundle.py"
       - ".github/workflows/deploy-pages.yml"
   schedule:
-    # Refresh live CelesTrak catalog and redeploy every 6 hours UTC
-    - cron: "0 */6 * * *"
+    # Refresh live CelesTrak catalog (priority + 10k+ active shards) every 2 hours UTC
+    - cron: "17 */2 * * *"
   workflow_dispatch:
     inputs:
       groups:
-        description: "Comma-separated CelesTrak groups (default: stations,visual,last-30-days)"
+        description: "Comma-separated priority CelesTrak groups (default: stations,visual,last-30-days)"
         required: false
         default: "stations,visual,last-30-days"
+      background_groups:
+        description: "Comma-separated background active groups exported as regime shards (default: active)"
+        required: false
+        default: "active"
       hours:
         description: "Screening window duration in hours"
         required: false
@@ -52,21 +56,23 @@ jobs:
       - name: Restore last live Pages bundle for fail-safe fallback
         continue-on-error: true
         run: |
-          mkdir -p web/public/data
+          mkdir -p web/public/data/shards
           BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/data"
-          for f in catalog.json conjunctions.json meta.json; do
+          for f in catalog.json conjunctions.json meta.json shards/leo.json shards/meo.json shards/geo.json shards/heo.json; do
             curl -fsSL --max-time 15 "$BASE_URL/$f" -o "web/public/data/$f.live" && mv "web/public/data/$f.live" "web/public/data/$f" || rm -f "web/public/data/$f.live"
           done
 
       - name: Refresh CelesTrak catalog & run OrbitGuard screening
         env:
           INPUT_GROUPS: ${{ github.event.inputs.groups || 'stations,visual,last-30-days' }}
+          INPUT_BG_GROUPS: ${{ github.event.inputs.background_groups || 'active' }}
           INPUT_HOURS: ${{ github.event.inputs.hours || '24' }}
           INPUT_THRESHOLD: ${{ github.event.inputs.threshold_km || '5.0' }}
         run: |
           uv run python scripts/export_web_bundle.py \
             --out-dir web/public/data \
             --group "$INPUT_GROUPS" \
+            --background-group "$INPUT_BG_GROUPS" \
             --hours "$INPUT_HOURS" \
             --threshold "$INPUT_THRESHOLD" \
             --keep-existing-on-error

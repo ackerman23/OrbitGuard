@@ -2,7 +2,7 @@
 
 I built ORBITGUARD as a fast, verifiable Python engine for screening satellite close approaches from public CelesTrak GP (OMM) catalogs and SGP4, with a live 3D globe in the browser.
 
-**Live 3D Globe (auto-refreshed every 6 hours):** https://ackerman23.github.io/OrbitGuard/
+**Live 3D Globe (auto-refreshed every 2 hours):** https://ackerman23.github.io/OrbitGuard/
 
 ![ORBITGUARD Live 3D Orbital Globe Web UI](docs/assets/web_globe_ui.png)
 
@@ -187,7 +187,7 @@ A few choices I kept strict throughout:
 
 The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog at 60 FPS with NASA Black Marble night city lights blended across the live UTC solar terminator and loads `conjunctions.json` directly. Click any satellite to inspect its 1-orbit ECEF ground track and live horizon visibility footprint ($\arccos(R_E / (R_E + h))$), load a CCSDS OEM ephemeris via **OEM overlay** to compare SGP4 GP against Special Perturbations live on the globe, or click any conjunction pass to fly the camera in, open the interactive **3D RIC / B-plane** view with an adjustable $3\sigma$ uncertainty ellipsoid, replay `TCA ± 45 s` in slow motion, or scrub the miss-distance curve.
 
-- **Zero backend server & zero visitor hits on CelesTrak:** GitHub Actions refreshes `stations` + `visual` + `last-30-days` every 6 hours and deploys static files to GitHub Pages.
+- **Zero backend server & zero visitor hits on CelesTrak:** GitHub Actions refreshes priority groups (`stations`, `visual`, `last-30-days`) plus the full 10,000+ `active` catalog (as background columnar regime shards) every **2 hours** and deploys static files to GitHub Pages (with Cloudflare Pages `_headers` ready to go).
 - **Pure Python PyPI builds:** `web/` is excluded from both the wheel and `sdist` in `pyproject.toml`, so `pip install orbitguard` stays 100% pure Python.
 - **Run locally:** `npm --prefix web install && npm --prefix web run dev` (or refresh live data first with `uv run python scripts/export_web_bundle.py --out-dir web/public/data`).
 
@@ -201,8 +201,10 @@ Work is tracked across Milestones `M0`–`M10` ([Issues](https://github.com/acke
 - **v1.1 Live 3D Orbital Observatory (`M6`, `#49`–`#50`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages with a 6-hourly GitHub Actions refresh.
 - **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`, shipped):** GP freshness grading, empirical drift bands, snapshot maneuver-jump detection (`--previous-snapshot`), CCSDS OEM/OCM parser, `EphemerisPropagator`, `CompositePropagator`, and CLI `--ephemeris` mode.
 - **v2.0 Collision Probability (`M8`, `#44`–`#45`, shipped):** Pure-Python 2D B-plane collision probability ($P_c$ + Alfano $P_{c,\max}$) in `risk.py`, validated offline against NASA CARA / Alfano benchmark regimes and surfaced across JSON/CSV, Plotly HTML, and the 3D web inspector.
-- **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`):** NASA Black Marble night city lights, ground tracks & coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, and 10k+ tiered catalog scaling.
+- **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`, shipped):** NASA Black Marble night city lights, 1-orbit ground tracks & horizon coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, 10k+ active regime shards with density slider & constellation filters, WebP textures, baked skydome, and 2-hour live refresh.
 - **PyPI Distribution (`M10`, `#57`):** Automated OIDC Trusted Publishing for `pip install orbitguard`.
+- **v2.2 Ground Visibility, Satellite Dossier & Sky Analytics (`M11`, `#66`–`#68`):** City/ground-station pass predictor (AOS/MAX/LOS, visibility, Doppler, CSV/iCal), on-demand Satellite Dossier (SATCAT + mission metadata), altitude congestion histogram, and re-entry watchlist.
+- **v2.3 Professional Conjunction Ops & Fleet Tools (`M12`, `#69`–`#71`):** Client-side CCSDS CDM drag-and-drop inspector, impulsive $\Delta v$ maneuver trade-space calculator, and 1-to-many custom fleet screening.
 
 See [docs/roadmap.md](docs/roadmap.md) for the full roadmap, future 3D observatory features, 10k+ scalability plans, and PyPI distribution notes.
 

@@ -360,3 +360,39 @@ def test_screen_catalog_chunk_hours_matches_unchunked_bit_for_bit() -> None:
 
     with pytest.raises(ValueError, match="chunk_hours"):
         screen_catalog(prop, cfg, records=records, chunk_hours=0.0)
+
+
+def test_screen_catalog_primary_indices_one_to_many() -> None:
+    """1-to-many screening returns the exact subset of encounters involving primary_indices."""
+    r_meet = np.array([R_EARTH_WGS72 + 500.0, 0.0, 0.0], dtype=np.float64)
+    v_a = np.array([0.0, 7.6, 0.0], dtype=np.float64)
+    v_b = np.array([0.0, -7.6, 0.0], dtype=np.float64)
+    miss = np.array([1.5, 0.0, 0.0], dtype=np.float64)
+    far = np.array([0.0, 0.0, 2000.0], dtype=np.float64)
+    t_hit = 60.0
+
+    # Pair (0, 1) meets at t=60s; Pair (2, 3) meets at t=60s far away.
+    prop = AnalyticalPropagator(
+        [
+            LinearOrbit(r0_km=r_meet - v_a * t_hit, v0_kms=v_a),
+            LinearOrbit(r0_km=r_meet + miss - v_b * t_hit, v0_kms=v_b),
+            LinearOrbit(r0_km=r_meet + far - v_a * t_hit, v0_kms=v_a),
+            LinearOrbit(r0_km=r_meet + far + miss - v_b * t_hit, v0_kms=v_b),
+        ]
+    )
+    cfg = ScreeningConfig(
+        t_start=T0,
+        t_end=T0 + timedelta(seconds=120.0),
+        coarse_step_s=30.0,
+        threshold_km=5.0,
+    )
+    all_vs_all = screen_catalog(prop, cfg)
+    assert len(all_vs_all.encounters) == 2
+
+    only_obj0 = screen_catalog(prop, cfg, primary_indices=[0])
+    assert len(only_obj0.encounters) == 1
+    assert (only_obj0.encounters[0].idx_a, only_obj0.encounters[0].idx_b) == (0, 1)
+    assert only_obj0.encounters[0].miss_distance_km == pytest.approx(1.5, abs=1e-6)
+
+    with pytest.raises(ValueError, match="out of bounds"):
+        screen_catalog(prop, cfg, primary_indices=[99])

@@ -26,6 +26,8 @@ interface ConjunctionInspectorProps {
   objectsById: Map<string, CatalogObject>;
   clockStore: SimClockStore;
   followFocus: boolean;
+  ricViewOpen: boolean;
+  onToggleRicView: () => void;
   onToggleFollow: () => void;
   onCopyLink: () => void;
   onReplay: () => void;
@@ -39,6 +41,8 @@ export function ConjunctionInspector({
   objectsById,
   clockStore,
   followFocus,
+  ricViewOpen,
+  onToggleRicView,
   onToggleFollow,
   onCopyLink,
   onReplay,
@@ -156,6 +160,17 @@ export function ConjunctionInspector({
           <button type="button" className="btn-subtle has-icon-left" onClick={onJumpToTca}>
             <IconCrosshair />
             <span>Jump to TCA</span>
+          </button>
+        </div>
+        <div className="action-bar" style={{ marginTop: 8 }}>
+          <button
+            type="button"
+            className={ricViewOpen ? "btn-primary" : "btn-subtle"}
+            style={{ width: "100%", justifyContent: "center" }}
+            aria-pressed={ricViewOpen}
+            onClick={onToggleRicView}
+          >
+            {ricViewOpen ? "Return to 3D Earth Globe" : "Open 3D RIC / B-plane view"}
           </button>
         </div>
 

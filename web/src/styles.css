@@ -1508,3 +1508,201 @@ button:focus-visible,
     transition: none !important;
   }
 }
+
+/* 3D RIC B-plane & Uncertainty Ellipsoid Stage */
+.ric-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.ric-hud-top {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.ric-hud-top > * {
+  pointer-events: auto;
+}
+
+.ric-axis-legend {
+  display: inline-flex;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(11, 17, 29, 0.82);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  backdrop-filter: blur(8px);
+}
+
+.ric-controls-card {
+  position: absolute;
+  bottom: 74px;
+  left: 14px;
+  width: 244px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(11, 17, 29, 0.88);
+  border: 1px solid var(--border-subtle);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 6;
+}
+
+.ric-controls-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ric-toggle-row {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.ric-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.ric-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: #c084fc;
+}
+
+.ric-toggles {
+  display: flex;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.ric-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.ric-pc-readout {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ric-pc-val {
+  font-size: 14px;
+  font-weight: 600;
+  color: #e879f9;
+}
+
+/* GP vs OEM Divergence Floating HUD */
+.oem-hud {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(11, 17, 29, 0.88);
+  border: 1px solid rgba(192, 132, 252, 0.4);
+  backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  z-index: 6;
+  max-width: 340px;
+}
+
+.oem-hud-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.oem-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #c084fc;
+  flex-shrink: 0;
+}
+
+.oem-hud-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin-right: auto;
+}
+
+.oem-hud-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.oem-total {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f43f5e;
+}
+
+.oem-ric {
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.link-inline {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent-sky);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+
+.modal-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.file-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+
+.modal-select {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-control);
+  border-radius: 7px;
+  color: var(--ink-primary);
+  padding: 7px 10px;
+  font-size: 12.5px;
+}

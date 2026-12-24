@@ -185,7 +185,7 @@ A few choices I kept strict throughout:
 
 ## Live 3D Web UI (GitHub Pages)
 
-The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog at 60 FPS with NASA Black Marble night city lights blended across the live UTC solar terminator and loads `conjunctions.json` directly. Click any satellite to inspect its 1-orbit ECEF ground track and live horizon visibility footprint ($\arccos(R_E / (R_E + h))$), or click any conjunction pass to fly the camera in, replay `TCA ± 45 s` in slow motion, inspect RIC offsets, or scrub the miss-distance curve.
+The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog at 60 FPS with NASA Black Marble night city lights blended across the live UTC solar terminator and loads `conjunctions.json` directly. Click any satellite to inspect its 1-orbit ECEF ground track and live horizon visibility footprint ($\arccos(R_E / (R_E + h))$), load a CCSDS OEM ephemeris via **OEM overlay** to compare SGP4 GP against Special Perturbations live on the globe, or click any conjunction pass to fly the camera in, open the interactive **3D RIC / B-plane** view with an adjustable $3\sigma$ uncertainty ellipsoid, replay `TCA ± 45 s` in slow motion, or scrub the miss-distance curve.
 
 - **Zero backend server & zero visitor hits on CelesTrak:** GitHub Actions refreshes `stations` + `visual` + `last-30-days` every 6 hours and deploys static files to GitHub Pages.
 - **Pure Python PyPI builds:** `web/` is excluded from both the wheel and `sdist` in `pyproject.toml`, so `pip install orbitguard` stays 100% pure Python.
@@ -210,8 +210,10 @@ See [docs/roadmap.md](docs/roadmap.md) for the full roadmap, future 3D observato
 
 ## Documentation
 
-- [Validation & Benchmark Report](docs/validation_report.md) — Measured Tier-1, Tier-2, Tier-3, and laptop benchmark numbers
-- [Roadmap & Future Plans](docs/roadmap.md) — Open `v1.5`/`v2.0` milestones, future 3D observatory upgrades, 10k+ scale plans, and PyPI packaging
-- [Project Specification](description.md) — Scope, prior art, requirements, output schema, and Definition of Done
-- [System & Architecture Diagrams](orbitguard_diagrams.md) — Data pipeline, module DAG, 3-stage screening flow, and validation tiers
-- [Documentation Index](docs/README.md) — Math notes, stack choices, references, and the milestone plan (`docs/plan/`)
+- [Documentation Index](docs/README.md) — Full guide to the math, architecture, references, and planning archive
+- [Calculations & Math Reference](docs/calculations_and_math.md) — All formulas (Hoots, $R_{\text{coarse}}$, `brentq`, RIC, OEM/OCM interpolation, Foster/Alfano $P_c$, horizon footprint) with paper citations
+- [Validation & Benchmark Report](docs/validation_report.md) — Measured Tier 1–4 validation results (Vallado, Synthetic, SOCRATES Plus, NASA CARA $P_c$) and laptop benchmarks
+- [Engineering & Stack Architecture](docs/engineering_and_stack.md) — The 9-module Python DAG, `Propagator` protocol, and static Three.js web architecture
+- [Sources & References](docs/sources_and_references.md) — CelesTrak, CCSDS standards, NASA CARA, and academic papers
+- [Roadmap](docs/roadmap.md) — Shipped milestones (`v1.0`–`v2.0` + `OG-30`/`OG-31`) and upcoming work (`10k+` scale, PyPI)
+- [System Diagrams](orbitguard_diagrams.md) — Mermaid diagrams of the module DAG, screening pipeline, and validation tiers

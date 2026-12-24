@@ -17,6 +17,7 @@ import {
   IconResetView,
   IconSidebar,
 } from "./components/Icons";
+import { OemOverlayModal } from "./components/OemOverlayModal";
 import { ReplayHud } from "./components/ReplayHud";
 import { SceneErrorBoundary } from "./components/SceneErrorBoundary";
 import { ScreenTleModal } from "./components/ScreenTleModal";
@@ -36,12 +37,15 @@ import type {
   ConjunctionReportBundle,
   HoveredSatInfo,
   LiveTelemetry,
+  OemDivergenceTelemetry,
+  OemOverlayState,
   OrbitFrame,
   WebBundleMeta,
   WebCatalogBundle,
 } from "./types";
 
 const OrbitalGlobe = lazy(() => import("./scene/OrbitalGlobe"));
+const RicEncounterView = lazy(() => import("./scene/RicEncounterView"));
 
 function formatSyncShort(iso: string): string {
   const d = new Date(iso);
@@ -84,6 +88,10 @@ export function App() {
   const [statusInfoOpen, setStatusInfoOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(true);
   const [screenTleOpen, setScreenTleOpen] = useState(false);
+  const [oemModalOpen, setOemModalOpen] = useState(false);
+  const [oemOverlay, setOemOverlay] = useState<OemOverlayState | null>(null);
+  const [oemDivergence, setOemDivergence] = useState<OemDivergenceTelemetry | null>(null);
+  const [ricViewOpen, setRicViewOpen] = useState(false);
   const [satCopied, setSatCopied] = useState(false);
 
   const [frame, setFrame] = useState<OrbitFrame>("ecef");
@@ -460,6 +468,17 @@ export function App() {
         <div className="topbar-right">
           <button
             type="button"
+            className={oemOverlay ? "btn-ghost has-icon-left active-toggle" : "btn-ghost has-icon-left"}
+            aria-label="GP vs OEM ephemeris overlay"
+            title="Compare CelesTrak GP against an operator CCSDS OEM ephemeris"
+            onClick={() => setOemModalOpen(true)}
+            disabled={isLoading || !catalog}
+          >
+            <IconFocus />
+            <span>OEM overlay</span>
+          </button>
+          <button
+            type="button"
             className="btn-ghost has-icon-left"
             aria-label="Screen custom TLE"
             title="Screen a custom TLE"
@@ -544,27 +563,88 @@ export function App() {
           <SceneErrorBoundary>
             <Suspense
               fallback={
-                <div className="scene-fallback" aria-label="Loading 3D globe">
-                  Loading 3D orbital globe…
+                <div className="scene-fallback" aria-label="Loading 3D view">
+                  Loading 3D orbital view…
                 </div>
               }
             >
-              <OrbitalGlobe
-                objects={catalog?.objects ?? []}
-                visibleIds={visibleIds}
-                simTimeRef={simTimeRef}
-                frame={frame}
-                followFocus={followFocus}
-                selectedId={selectedSat?.NORAD_CAT_ID_STR ?? null}
-                selectedConjunction={selectedConj}
-                flyNonce={flyNonce}
-                resetViewNonce={resetViewNonce}
-                onSelectObject={(obj) => handleSelectSatellite(obj)}
-                onHoverObject={setHoveredSat}
-                onTelemetryUpdate={setTelemetry}
-              />
+              {ricViewOpen && selectedConj ? (
+                <RicEncounterView
+                  candidate={selectedConj}
+                  objectsById={objectsById}
+                  simTimeRef={simTimeRef}
+                  onBackToGlobe={() => setRicViewOpen(false)}
+                />
+              ) : (
+                <OrbitalGlobe
+                  objects={catalog?.objects ?? []}
+                  visibleIds={visibleIds}
+                  simTimeRef={simTimeRef}
+                  frame={frame}
+                  followFocus={followFocus}
+                  selectedId={selectedSat?.NORAD_CAT_ID_STR ?? null}
+                  selectedConjunction={selectedConj}
+                  oemOverlay={oemOverlay}
+                  flyNonce={flyNonce}
+                  resetViewNonce={resetViewNonce}
+                  onSelectObject={(obj) => handleSelectSatellite(obj)}
+                  onHoverObject={setHoveredSat}
+                  onTelemetryUpdate={setTelemetry}
+                  onOemDivergenceUpdate={setOemDivergence}
+                />
+              )}
             </Suspense>
           </SceneErrorBoundary>
+
+          {!ricViewOpen && oemOverlay ? (
+            <div className="oem-hud" role="status" aria-label="GP vs OEM divergence">
+              <div className="oem-hud-head">
+                <span className="oem-dot" aria-hidden="true" />
+                <span className="oem-hud-title">
+                  GP vs. OEM &middot; {oemOverlay.matchedSatName}
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 22, height: 22 }}
+                  onClick={() => {
+                    setOemOverlay(null);
+                    setOemDivergence(null);
+                  }}
+                  aria-label="Clear OEM overlay"
+                  title="Clear OEM overlay"
+                >
+                  <IconClose size={11} />
+                </button>
+              </div>
+              {oemDivergence && oemDivergence.inWindow ? (
+                <div className="oem-hud-metrics mono">
+                  <span className="oem-total">
+                    &Delta;r {oemDivergence.totalKm.toFixed(3)} km
+                  </span>
+                  <span className="oem-ric">
+                    R {oemDivergence.radialKm >= 0 ? "+" : ""}
+                    {oemDivergence.radialKm.toFixed(2)} &middot; I{" "}
+                    {oemDivergence.inTrackKm >= 0 ? "+" : ""}
+                    {oemDivergence.inTrackKm.toFixed(2)} &middot; C{" "}
+                    {oemDivergence.crossTrackKm >= 0 ? "+" : ""}
+                    {oemDivergence.crossTrackKm.toFixed(2)} km
+                  </span>
+                </div>
+              ) : (
+                <div className="oem-hud-metrics field-sub">
+                  Clock outside OEM span &mdash;{" "}
+                  <button
+                    type="button"
+                    className="link-inline"
+                    onClick={() => jumpClock(new Date(oemOverlay.oem.startTimeMs))}
+                  >
+                    jump to OEM start
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : null}
 
           {selectedConj ? (
             <ReplayHud
@@ -661,6 +741,8 @@ export function App() {
             objectsById={objectsById}
             clockStore={clockStore}
             followFocus={followFocus}
+            ricViewOpen={ricViewOpen}
+            onToggleRicView={() => setRicViewOpen((v) => !v)}
             onToggleFollow={() => {
               setFollowFocus((f) => !f);
               setFlyNonce((n) => n + 1);
@@ -681,7 +763,10 @@ export function App() {
               jumpClock(new Date(new Date(selectedConj.TCA).getTime() + dtSeconds * 1000));
               setIsPlaying(false);
             }}
-            onClose={closeInspector}
+            onClose={() => {
+              setRicViewOpen(false);
+              closeInspector();
+            }}
           />
         ) : selectedSat ? (
           <aside
@@ -812,6 +897,30 @@ export function App() {
           objects={catalog.objects}
           onClose={() => setScreenTleOpen(false)}
           onSelectResult={(c) => handleSelectConjunction(c)}
+        />
+      ) : null}
+
+      {oemModalOpen && catalog ? (
+        <OemOverlayModal
+          objects={catalog.objects}
+          activeOverlay={oemOverlay}
+          simTime={simTimeRef.current}
+          onApplyOverlay={(overlay, jumpDate) => {
+            setOemOverlay(overlay);
+            setRicViewOpen(false);
+            const matched = objectsById.get(overlay.matchedSatId) ?? null;
+            if (matched) {
+              setSelectedConj(null);
+              setSelectedSat(matched);
+            }
+            jumpClock(jumpDate);
+            setFlyNonce((n) => n + 1);
+          }}
+          onClearOverlay={() => {
+            setOemOverlay(null);
+            setOemDivergence(null);
+          }}
+          onClose={() => setOemModalOpen(false)}
         />
       ) : null}
     </div>

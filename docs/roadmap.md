@@ -18,7 +18,28 @@ What's shipped and what I'm building next.
 
 ---
 
-## Up Next
+## Up Next (Ordered by Dependency & Critical Path)
 
-- **Phase 1 — Surpass Open-Source Peers:** Full 2D $P_c$ suite (Chan/Elrod/Hall/Serra + Casali cross-correlation), `pyerfa` IAU-2000A/2006 + IERS EOP frame/time stack, full CCSDS CDM/ODM KVN+XML read/write with SANA `ndmxml` XSD validation, ergonomic top-level Python SDK (`orbitguard.api`), BYO-cred Space-Track/TraCSS connectors, debris-inclusive live screening, and optional `orbitguard[server]` (`FastAPI` + Docker).
-- **Phase 2 — Category-Defining Moat:** Open 5-Pillar Conjunction Benchmark Suite (real archived SOCRATES Plus, NASA CARA vectors, ESA Kelvins Zenodo CDMs, 17k–100k scaling, Playwright Web FPS), single-source-of-truth Rust (`pyo3` + `wasm32`) core, 3D $P_c$/$N_c$ & covariance realism diagnostics, multi-CDM evolution tracking & alerting, impulsive CAM optimizer with secondary re-screening, `orbitguard-action` + DuckDB archive, and `orbitguard[mcp]`.
+All earlier milestones (`M0`–`M12`, issues `#1`–`#79`) are shipped and closed. Open work is sequenced across `M13`–`M15` (`#80`–`#95`) in exact execution order:
+
+### `M13` — Phase 1: Surpass All Open-Source Peers (`v3.0`)
+1. **[`#86` (`OG-46`)](https://github.com/ackerman23/OrbitGuard/issues/86)** — CI/security hardening, Python↔TS schema codegen & expanded provenance manifest *(foundation: protects every PR below)*
+2. **[`#80` (`OG-40`)](https://github.com/ackerman23/OrbitGuard/issues/80)** — Full 2D $P_c$ suite (Chan/Elrod/Hall/Serra), covariance frame rotation & Casali cross-correlation
+3. **[`#81` (`OG-41`)](https://github.com/ackerman23/OrbitGuard/issues/81)** — IAU-2000A/2006 CIO frame & time stack (`pyerfa` + cached IERS EOP)
+4. **[`#82` (`OG-42`)](https://github.com/ackerman23/OrbitGuard/issues/82)** — Full CCSDS CDM (`508.0-B-1`) & ODM (`502.0-B-3`) KVN+XML read/write + SANA XSD validation *(after `#81`)*
+5. **[`#83` (`OG-43`)](https://github.com/ackerman23/OrbitGuard/issues/83)** — Hoots 3-filter, anisotropic RIC/Mahalanobis volumes, 17k→50k Python scale & debris-inclusive live screening *(after `#80`)*
+6. **[`#85` (`OG-45`)](https://github.com/ackerman23/OrbitGuard/issues/85)** — Ergonomic Python SDK (`orbitguard.api`), lean extras, FastAPI server/Docker & BYO Space-Track/TraCSS connectors *(after `#82`, `#86`)*
+7. **[`#84` (`OG-44`)](https://github.com/ackerman23/OrbitGuard/issues/84)** — End-to-end packed SoA columnar Web pipeline & GPU color-ID picking *(parallelizable after `#86`)*
+
+### `M14` — Phase 2: Category-Defining Moat & 5-Pillar Benchmarks (`v3.5`)
+8. **[`#87` (`OG-47`)](https://github.com/ackerman23/OrbitGuard/issues/87)** — Open 5-Pillar Conjunction Benchmark Suite & verifiable public leaderboard *(first in `M14`: locks real baselines before Rust rewrite)*
+9. **[`#88` (`OG-48`)](https://github.com/ackerman23/OrbitGuard/issues/88)** — Single-source-of-truth Rust core (`pyo3` + `wasm32`) for SGP4, spatial-hash screening & B-plane $P_c$ *(after `#87`)*
+10. **[`#89` (`OG-49`)](https://github.com/ackerman23/OrbitGuard/issues/89)** — 3D $P_c$/$N_c$ (`Pc3D_Hall`/Coppola), importance-sampled Monte Carlo & covariance realism suite *(after `#80`, `#81`, `#88`)*
+11. **[`#91` (`OG-51`)](https://github.com/ackerman23/OrbitGuard/issues/91)** — Multi-CDM sequence evolution tracker, stable event IDs & deduplicated alerting *(after `#82`, `#85`)*
+12. **[`#90` (`OG-50`)](https://github.com/ackerman23/OrbitGuard/issues/90)** — End-to-end "Should I Burn?" workflow & impulsive CAM optimizer with secondary re-screening *(after `#80`, `#83`/`#88`, `#91`)*
+13. **[`#92` (`OG-52`)](https://github.com/ackerman23/OrbitGuard/issues/92)** — Zero-upload fleet ops (`orbitguard-action`, DuckDB/Parquet archive) + MCP server & Jupyter `anywidget` *(after `#84`, `#85`, `#91`)*
+
+### `M15` — Phase 3: Commercial-Parity Moonshots (`v4.0+`, Gated)
+14. **[`#93` (`OG-53`)](https://github.com/ackerman23/OrbitGuard/issues/93)** — High-fidelity numerical (SP) propagator bridge (Orekit/Rust) & STM covariance *(after `#81`, `#82`)*
+15. **[`#94` (`OG-54`)](https://github.com/ackerman23/OrbitGuard/issues/94)** — Continuous low-thrust & differential-drag CAM + WebGPU 100k compute engine *(after `#88`, `#90`, `#93`)*
+16. **[`#95` (`OG-55`)](https://github.com/ackerman23/OrbitGuard/issues/95)** — ML CDM evolution forecasting (PyTorch) & OD/UCT/breakup screening bridge *(after `#87`, `#91`, `#93`)*

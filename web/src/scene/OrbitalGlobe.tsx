@@ -9,7 +9,14 @@ import type {
   LiveTelemetry,
   OrbitFrame,
 } from "../types";
-import { computeGmst, initSatrec, propagateScenePosition, sampleOrbitTrack } from "../lib/orbitMath";
+import {
+  computeGmst,
+  computeHorizonHalfAngleRad,
+  initSatrec,
+  propagateScenePosition,
+  sampleGroundTrack,
+  sampleOrbitTrack,
+} from "../lib/orbitMath";
 import {
   classifyObject,
   createMarkerTexture,
@@ -56,6 +63,15 @@ const _right = new THREE.Vector3();
 const _orthoForward = new THREE.Vector3();
 const _basis = new THREE.Matrix4();
 const _worldUp = new THREE.Vector3(0, 1, 0);
+const _worldX = new THREE.Vector3(1, 0, 0);
+const _fpNadir = new THREE.Vector3();
+const _fpU = new THREE.Vector3();
+const _fpV = new THREE.Vector3();
+const _fpDir = new THREE.Vector3();
+
+const FOOTPRINT_SEGMENTS = 72;
+const FOOTPRINT_RINGS = 12;
+const FOOTPRINT_CAP_TRIS = FOOTPRINT_SEGMENTS * (1 + (FOOTPRINT_RINGS - 1) * 2);
 
 /** Approximate sub-solar direction in ECEF-aligned Three.js coordinates (+Y = North). */
 function computeSunDirection(date: Date, frame: OrbitFrame, gmst: number): THREE.Vector3 {
@@ -433,6 +449,8 @@ export function OrbitalGlobe({
     dayTex.anisotropy = 8;
 
     const normalTex = loader.load("./textures/earth_normal.jpg");
+    const nightTex = loader.load("./textures/earth_night.webp");
+    nightTex.anisotropy = 8;
     const cloudsTex = loader.load("./textures/earth_clouds.png");
     cloudsTex.colorSpace = THREE.SRGBColorSpace;
 
@@ -445,6 +463,45 @@ export function OrbitalGlobe({
       metalness: 0.0,
     });
     earthGroup.add(new THREE.Mesh(earthGeo, earthMat));
+
+    // NASA Black Marble city lights blended smoothly across the solar terminator
+    const nightGeo = new THREE.SphereGeometry(1.0012, 72, 54);
+    const nightMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uNightMap: { value: nightTex },
+        uSunDir: { value: initSunDir.clone() },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vWorldNormal;
+        void main() {
+          vUv = uv;
+          vWorldNormal = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uNightMap;
+        uniform vec3 uSunDir;
+        varying vec2 vUv;
+        varying vec3 vWorldNormal;
+
+        void main() {
+          float sunDot = dot(normalize(vWorldNormal), normalize(uSunDir));
+          float nightMask = smoothstep(0.12, -0.24, sunDot);
+          if (nightMask <= 0.001) discard;
+
+          vec3 raw = texture2D(uNightMap, vUv).rgb;
+          vec3 lights = max(raw - vec3(0.085, 0.085, 0.145), 0.0);
+          vec3 warmLights = pow(lights, vec3(1.12)) * vec3(1.55, 1.22, 0.80);
+          gl_FragColor = vec4(warmLights * nightMask, 1.0);
+        }
+      `,
+    });
+    earthGroup.add(new THREE.Mesh(nightGeo, nightMat));
 
     const cloudsGeo = new THREE.SphereGeometry(1.007, 64, 48);
     const cloudsMat = new THREE.MeshPhongMaterial({
@@ -658,6 +715,73 @@ export function OrbitalGlobe({
     subSatMarker.visible = false;
     scene.add(subSatMarker);
 
+    // Earth-fixed surface overlay group (rotates with GMST in ECI mode so ECEF tracks stay locked to continents)
+    const surfaceOverlayGroup = new THREE.Group();
+    scene.add(surfaceOverlayGroup);
+
+    // 1-orbit ECEF ground track projected onto Earth's surface (r = 1.003)
+    const groundTrackGeo = new THREE.BufferGeometry();
+    const groundTrackMat = new THREE.LineDashedMaterial({
+      color: "#22d3ee",
+      transparent: true,
+      opacity: 0.65,
+      dashSize: 0.022,
+      gapSize: 0.012,
+    });
+    const groundTrackLine = new THREE.Line(groundTrackGeo, groundTrackMat);
+    groundTrackLine.visible = false;
+    surfaceOverlayGroup.add(groundTrackLine);
+
+    // Live horizon visibility footprint ring, translucent surface cap, and subtle coverage cone
+    const footprintRingGeo = new THREE.BufferGeometry();
+    footprintRingGeo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(new Float32Array(FOOTPRINT_SEGMENTS * 3), 3),
+    );
+    const footprintRingMat = new THREE.LineBasicMaterial({
+      color: "#38bdf8",
+      transparent: true,
+      opacity: 0.85,
+    });
+    const footprintRingLine = new THREE.LineLoop(footprintRingGeo, footprintRingMat);
+    footprintRingLine.visible = false;
+    footprintRingLine.frustumCulled = false;
+    scene.add(footprintRingLine);
+
+    const footprintCapGeo = new THREE.BufferGeometry();
+    footprintCapGeo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(new Float32Array(FOOTPRINT_CAP_TRIS * 3 * 3), 3),
+    );
+    const footprintCapMat = new THREE.MeshBasicMaterial({
+      color: "#38bdf8",
+      transparent: true,
+      opacity: 0.11,
+      depthWrite: false,
+      side: THREE.FrontSide,
+    });
+    const footprintCapMesh = new THREE.Mesh(footprintCapGeo, footprintCapMat);
+    footprintCapMesh.visible = false;
+    footprintCapMesh.frustumCulled = false;
+    scene.add(footprintCapMesh);
+
+    const coverageConeGeo = new THREE.BufferGeometry();
+    coverageConeGeo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(new Float32Array(FOOTPRINT_SEGMENTS * 3 * 3), 3),
+    );
+    const coverageConeMat = new THREE.MeshBasicMaterial({
+      color: "#38bdf8",
+      transparent: true,
+      opacity: 0.055,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const coverageConeMesh = new THREE.Mesh(coverageConeGeo, coverageConeMat);
+    coverageConeMesh.visible = false;
+    coverageConeMesh.frustumCulled = false;
+    scene.add(coverageConeMesh);
+
     // TCA encounter marker
     const tcaGeo = new THREE.SphereGeometry(0.016, 14, 14);
     const tcaMat = new THREE.MeshBasicMaterial({
@@ -773,6 +897,7 @@ export function OrbitalGlobe({
 
     let lastOrbitKeyA = "";
     let lastOrbitKeyB = "";
+    let lastGroundTrackKey = "";
     let lastTcaKey = "";
     let lastTelemetryPush = 0;
     let lastSunKey = "";
@@ -793,9 +918,11 @@ export function OrbitalGlobe({
 
       if (curFrame === "eci") {
         earthGroup.rotation.y = Math.PI + gmst;
+        surfaceOverlayGroup.rotation.y = gmst;
         celestialGroup.rotation.y = 0;
       } else {
         earthGroup.rotation.y = Math.PI;
+        surfaceOverlayGroup.rotation.y = 0;
         celestialGroup.rotation.y = -gmst;
       }
 
@@ -807,6 +934,7 @@ export function OrbitalGlobe({
         sun.position.copy(sunDir.clone().multiplyScalar(12));
         nightFill.position.copy(sunDir.clone().multiplyScalar(-10));
         skyMat.uniforms.uSunDir.value.copy(sunDir);
+        nightMat.uniforms.uSunDir.value.copy(sunDir);
       }
 
       const activeConj = selectedConjRef.current;
@@ -944,9 +1072,10 @@ export function OrbitalGlobe({
         sepLine.visible = false;
       }
 
-      // Single-satellite nadir drop-line + sub-satellite surface marker
+      // Single-satellite nadir drop-line, sub-satellite marker & horizon coverage footprint
       if (!activeConj && focusStateA) {
-        nadirSurface.set(focusStateA.x, focusStateA.y, focusStateA.z).normalize().multiplyScalar(1.004);
+        _fpNadir.set(focusStateA.x, focusStateA.y, focusStateA.z).normalize();
+        nadirSurface.copy(_fpNadir).multiplyScalar(1.004);
         const attr = nadirGeo.attributes.position as THREE.BufferAttribute;
         attr.setXYZ(0, focusStateA.x, focusStateA.y, focusStateA.z);
         attr.setXYZ(1, nadirSurface.x, nadirSurface.y, nadirSurface.z);
@@ -954,9 +1083,148 @@ export function OrbitalGlobe({
         nadirLine.visible = true;
         subSatMarker.position.copy(nadirSurface);
         subSatMarker.visible = true;
+
+        const lambda = computeHorizonHalfAngleRad(focusStateA.altitudeKm);
+        if (lambda > 0.005) {
+          const refVec = Math.abs(_fpNadir.y) < 0.99 ? _worldUp : _worldX;
+          _fpU.crossVectors(refVec, _fpNadir).normalize();
+          _fpV.crossVectors(_fpNadir, _fpU).normalize();
+
+          const cosL = Math.cos(lambda);
+          const sinL = Math.sin(lambda);
+          const ringR = 1.0036;
+          const capR = 1.0032;
+          const ringArr = (footprintRingGeo.attributes.position as THREE.BufferAttribute)
+            .array as Float32Array;
+          const capArr = (footprintCapGeo.attributes.position as THREE.BufferAttribute)
+            .array as Float32Array;
+          const coneArr = (coverageConeGeo.attributes.position as THREE.BufferAttribute)
+            .array as Float32Array;
+
+          const cx = _fpNadir.x * capR;
+          const cy = _fpNadir.y * capR;
+          const cz = _fpNadir.z * capR;
+
+          for (let i = 0; i < FOOTPRINT_SEGMENTS; i++) {
+            const theta = (i / FOOTPRINT_SEGMENTS) * Math.PI * 2;
+            const cT = Math.cos(theta);
+            const sT = Math.sin(theta);
+            _fpDir.set(
+              _fpNadir.x * cosL + sinL * (cT * _fpU.x + sT * _fpV.x),
+              _fpNadir.y * cosL + sinL * (cT * _fpU.y + sT * _fpV.y),
+              _fpNadir.z * cosL + sinL * (cT * _fpU.z + sT * _fpV.z),
+            );
+            ringArr[i * 3] = _fpDir.x * ringR;
+            ringArr[i * 3 + 1] = _fpDir.y * ringR;
+            ringArr[i * 3 + 2] = _fpDir.z * ringR;
+          }
+
+          // Multi-ring geodesic spherical cap so the footprint hugs Earth's curvature at LEO, MEO, and GEO
+          let capOffset = 0;
+          for (let r = 1; r <= FOOTPRINT_RINGS; r++) {
+            const phiOuter = (r / FOOTPRINT_RINGS) * lambda;
+            const cosOut = Math.cos(phiOuter);
+            const sinOut = Math.sin(phiOuter);
+            const phiInner = ((r - 1) / FOOTPRINT_RINGS) * lambda;
+            const cosIn = Math.cos(phiInner);
+            const sinIn = Math.sin(phiInner);
+
+            for (let i = 0; i < FOOTPRINT_SEGMENTS; i++) {
+              const next = (i + 1) % FOOTPRINT_SEGMENTS;
+              const t1 = (i / FOOTPRINT_SEGMENTS) * Math.PI * 2;
+              const t2 = (next / FOOTPRINT_SEGMENTS) * Math.PI * 2;
+              const c1 = Math.cos(t1);
+              const s1 = Math.sin(t1);
+              const c2 = Math.cos(t2);
+              const s2 = Math.sin(t2);
+
+              const ox1 = capR * (_fpNadir.x * cosOut + sinOut * (c1 * _fpU.x + s1 * _fpV.x));
+              const oy1 = capR * (_fpNadir.y * cosOut + sinOut * (c1 * _fpU.y + s1 * _fpV.y));
+              const oz1 = capR * (_fpNadir.z * cosOut + sinOut * (c1 * _fpU.z + s1 * _fpV.z));
+              const ox2 = capR * (_fpNadir.x * cosOut + sinOut * (c2 * _fpU.x + s2 * _fpV.x));
+              const oy2 = capR * (_fpNadir.y * cosOut + sinOut * (c2 * _fpU.y + s2 * _fpV.y));
+              const oz2 = capR * (_fpNadir.z * cosOut + sinOut * (c2 * _fpU.z + s2 * _fpV.z));
+
+              if (r === 1) {
+                capArr[capOffset++] = cx;
+                capArr[capOffset++] = cy;
+                capArr[capOffset++] = cz;
+                capArr[capOffset++] = ox1;
+                capArr[capOffset++] = oy1;
+                capArr[capOffset++] = oz1;
+                capArr[capOffset++] = ox2;
+                capArr[capOffset++] = oy2;
+                capArr[capOffset++] = oz2;
+              } else {
+                const ix1 = capR * (_fpNadir.x * cosIn + sinIn * (c1 * _fpU.x + s1 * _fpV.x));
+                const iy1 = capR * (_fpNadir.y * cosIn + sinIn * (c1 * _fpU.y + s1 * _fpV.y));
+                const iz1 = capR * (_fpNadir.z * cosIn + sinIn * (c1 * _fpU.z + s1 * _fpV.z));
+                const ix2 = capR * (_fpNadir.x * cosIn + sinIn * (c2 * _fpU.x + s2 * _fpV.x));
+                const iy2 = capR * (_fpNadir.y * cosIn + sinIn * (c2 * _fpU.y + s2 * _fpV.y));
+                const iz2 = capR * (_fpNadir.z * cosIn + sinIn * (c2 * _fpU.z + s2 * _fpV.z));
+
+                capArr[capOffset++] = ix1;
+                capArr[capOffset++] = iy1;
+                capArr[capOffset++] = iz1;
+                capArr[capOffset++] = ox1;
+                capArr[capOffset++] = oy1;
+                capArr[capOffset++] = oz1;
+                capArr[capOffset++] = ox2;
+                capArr[capOffset++] = oy2;
+                capArr[capOffset++] = oz2;
+
+                capArr[capOffset++] = ix1;
+                capArr[capOffset++] = iy1;
+                capArr[capOffset++] = iz1;
+                capArr[capOffset++] = ox2;
+                capArr[capOffset++] = oy2;
+                capArr[capOffset++] = oz2;
+                capArr[capOffset++] = ix2;
+                capArr[capOffset++] = iy2;
+                capArr[capOffset++] = iz2;
+              }
+            }
+          }
+
+          for (let i = 0; i < FOOTPRINT_SEGMENTS; i++) {
+            const next = (i + 1) % FOOTPRINT_SEGMENTS;
+            const x1 = ringArr[i * 3];
+            const y1 = ringArr[i * 3 + 1];
+            const z1 = ringArr[i * 3 + 2];
+            const x2 = ringArr[next * 3];
+            const y2 = ringArr[next * 3 + 1];
+            const z2 = ringArr[next * 3 + 2];
+
+            const base = i * 9;
+            // Slant-range coverage cone from spacecraft apex to horizon circle
+            coneArr[base] = focusStateA.x;
+            coneArr[base + 1] = focusStateA.y;
+            coneArr[base + 2] = focusStateA.z;
+            coneArr[base + 3] = x1;
+            coneArr[base + 4] = y1;
+            coneArr[base + 5] = z1;
+            coneArr[base + 6] = x2;
+            coneArr[base + 7] = y2;
+            coneArr[base + 8] = z2;
+          }
+
+          (footprintRingGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+          (footprintCapGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+          (coverageConeGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+          footprintRingLine.visible = true;
+          footprintCapMesh.visible = true;
+          coverageConeMesh.visible = true;
+        } else {
+          footprintRingLine.visible = false;
+          footprintCapMesh.visible = false;
+          coverageConeMesh.visible = false;
+        }
       } else {
         nadirLine.visible = false;
         subSatMarker.visible = false;
+        footprintRingLine.visible = false;
+        footprintCapMesh.visible = false;
+        coverageConeMesh.visible = false;
       }
 
       const orbitBucket = Math.floor(simDate.getTime() / 30_000);
@@ -978,6 +1246,28 @@ export function OrbitalGlobe({
       } else if (orbitLineA.visible) {
         orbitLineA.visible = false;
         lastOrbitKeyA = "";
+      }
+
+      // 1-orbit ECEF ground track for single selected satellite
+      if (!activeConj && primarySat) {
+        const gtKey = `${primarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}`;
+        if (gtKey !== lastGroundTrackKey) {
+          lastGroundTrackKey = gtKey;
+          const gtPts = sampleGroundTrack(
+            primarySat.satrec,
+            primarySat.obj.MEAN_MOTION,
+            simDate,
+            180,
+            1.003,
+          );
+          groundTrackGeo.setAttribute("position", new THREE.BufferAttribute(gtPts, 3));
+          groundTrackGeo.computeBoundingSphere();
+          groundTrackLine.computeLineDistances();
+          groundTrackLine.visible = gtPts.length > 0;
+        }
+      } else if (groundTrackLine.visible) {
+        groundTrackLine.visible = false;
+        lastGroundTrackKey = "";
       }
 
       if (secondarySat) {
@@ -1108,6 +1398,9 @@ export function OrbitalGlobe({
       earthMat.dispose();
       dayTex.dispose();
       normalTex.dispose();
+      nightGeo.dispose();
+      nightMat.dispose();
+      nightTex.dispose();
       cloudsGeo.dispose();
       cloudsMat.dispose();
       cloudsTex.dispose();
@@ -1136,6 +1429,14 @@ export function OrbitalGlobe({
       nadirMat.dispose();
       subSatGeo.dispose();
       subSatMat.dispose();
+      groundTrackGeo.dispose();
+      groundTrackMat.dispose();
+      footprintRingGeo.dispose();
+      footprintRingMat.dispose();
+      footprintCapGeo.dispose();
+      footprintCapMat.dispose();
+      coverageConeGeo.dispose();
+      coverageConeMat.dispose();
       tcaGeo.dispose();
       tcaMat.dispose();
       renderer.dispose();

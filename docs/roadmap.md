@@ -16,7 +16,7 @@ What's shipped and what I'm building next.
 ## Up Next
 
 ### Milestone M9 — `v2.1`: 3D Observatory Visuals & 10,000+ Scale
-- **[#54 (`OG-30`)](https://github.com/ackerman23/OrbitGuard/issues/54)** — NASA Black Marble night city lights blended across the solar terminator, plus 1-orbit ground track and horizon footprint circle when a satellite is selected.
+- ~~**[#54 (`OG-30`)](https://github.com/ackerman23/OrbitGuard/issues/54)**~~ *(shipped)* — NASA Black Marble night city lights blended across the solar terminator, plus 1-orbit ECEF ground track and live horizon visibility footprint / coverage cone when a satellite is selected.
 - **[#55 (`OG-31`)](https://github.com/ackerman23/OrbitGuard/issues/55)** — Toggleable 3D RIC B-plane view, 3-sigma uncertainty / drift ellipsoid, and GP vs. operator OEM position divergence overlay.
 - **[#56 (`OG-32`)](https://github.com/ackerman23/OrbitGuard/issues/56)** — Scale the web data pipeline and assets to 10,000+ satellites (regime-sharded binary/columnar OMM payloads, WebP/KTX2 Earth textures, baked skydome, Cloudflare Pages).
 

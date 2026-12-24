@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
+import type { AltitudeBandId } from "../lib/skyAnalytics";
 import { IconCheck, IconSearch } from "./Icons";
+import { SkyAnalyticsPanel } from "./SkyAnalyticsPanel";
 
-export type SidebarTab = "conjunctions" | "catalog";
+export type SidebarTab = "conjunctions" | "catalog" | "sky";
 export type ConjFilter = "all" | "close" | "fast" | "stale";
 export type ConjSort = "miss" | "tca" | "speed";
 export type CatalogFilter =
@@ -10,6 +12,7 @@ export type CatalogFilter =
   | "priority"
   | "stations"
   | "recent"
+  | "reentry"
   | "leo"
   | "meo"
   | "geo"
@@ -34,6 +37,7 @@ interface SidebarProps {
   selectedConjunction: ConjunctionCandidate | null;
   onSelectConjunction: (c: ConjunctionCandidate, triggerEl?: HTMLElement | null) => void;
   catalogObjects: CatalogObject[];
+  allCatalogObjects: CatalogObject[];
   totalCatalogCount: number;
   priorityCount: number;
   displayedCount: number;
@@ -41,6 +45,9 @@ interface SidebarProps {
   onMaxDisplayedChange: (limit: number | null) => void;
   hideMegaConstellations: boolean;
   onToggleHideMegaConstellations: () => void;
+  activeAltitudeBand: AltitudeBandId | null;
+  onSelectAltitudeBand: (band: AltitudeBandId | null) => void;
+  onShowRecentLaunches: () => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
@@ -78,6 +85,7 @@ export function Sidebar({
   selectedConjunction,
   onSelectConjunction,
   catalogObjects,
+  allCatalogObjects,
   totalCatalogCount,
   priorityCount,
   displayedCount,
@@ -85,6 +93,9 @@ export function Sidebar({
   onMaxDisplayedChange,
   hideMegaConstellations,
   onToggleHideMegaConstellations,
+  activeAltitudeBand,
+  onSelectAltitudeBand,
+  onShowRecentLaunches,
   searchQuery,
   onSearchChange,
   searchInputRef,
@@ -156,6 +167,18 @@ export function Sidebar({
           >
             <span>Catalog</span>
             <span className="mono tab-count">{isLoading ? "…" : catalogObjects.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-sky"
+            aria-controls="panel-sky"
+            aria-selected={tab === "sky"}
+            className={tab === "sky" ? "seg-tab active" : "seg-tab"}
+            onClick={() => onTabChange("sky")}
+          >
+            <span>Sky</span>
+            {activeAltitudeBand ? <span className="tab-dot" aria-hidden="true" /> : null}
           </button>
         </div>
       </div>
@@ -300,6 +323,21 @@ export function Sidebar({
             )}
           </div>
         </div>
+      ) : tab === "sky" ? (
+        <div
+          id="panel-sky"
+          role="tabpanel"
+          aria-labelledby="tab-sky"
+          className="tabpanel-body sky-scroll"
+        >
+          <SkyAnalyticsPanel
+            objects={allCatalogObjects}
+            activeAltitudeBand={activeAltitudeBand}
+            onSelectAltitudeBand={onSelectAltitudeBand}
+            onShowRecentLaunches={onShowRecentLaunches}
+            onSelectSatellite={onSelectSatellite}
+          />
+        </div>
       ) : (
         <div
           id="panel-catalog"
@@ -333,7 +371,8 @@ export function Sidebar({
                   ["starlink", "Starlink"],
                   ["oneweb", "OneWeb"],
                   ["debris", "Debris"],
-                  ["recent", "Recent"],
+                  ["recent", "Just launched"],
+                  ["reentry", "Re-entry"],
                   ["stale", "Stale"],
                 ] as const
               ).map(([key, label]) => (

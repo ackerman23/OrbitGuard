@@ -9,6 +9,7 @@ import {
 } from "react";
 import { ConjunctionInspector } from "./components/ConjunctionInspector";
 import {
+  IconChevron,
   IconClose,
   IconCopy,
   IconCrosshair,
@@ -36,6 +37,11 @@ import { SimClockStore } from "./lib/clockStore";
 import { computeHorizonHalfAngleRad, EARTH_RADIUS_KM } from "./lib/orbitMath";
 import { unpackColumnarShard } from "./lib/shardLoader";
 import { CITY_PRESETS } from "./lib/passUtils";
+import {
+  classifyAltitudeBand,
+  isReentryWatchObject,
+  type AltitudeBandId,
+} from "./lib/skyAnalytics";
 import type {
   CatalogObject,
   ColumnarShardPayload,
@@ -92,12 +98,14 @@ export function App() {
   const [conjSort, setConjSort] = useState<ConjSort>("miss");
   const [hideDocked, setHideDocked] = useState(true);
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>("all");
+  const [altitudeBand, setAltitudeBand] = useState<AltitudeBandId | null>(null);
   const [hideMegaConstellations, setHideMegaConstellations] = useState(false);
   const [maxDisplayed, setMaxDisplayed] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const deferredSearch = useDeferredValue(searchQuery);
 
   const [statusInfoOpen, setStatusInfoOpen] = useState(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(true);
   const [screenTleOpen, setScreenTleOpen] = useState(false);
   const [oemModalOpen, setOemModalOpen] = useState(false);
@@ -339,6 +347,10 @@ export function App() {
           setPassModalOpen(false);
           return;
         }
+        if (toolsMenuOpen) {
+          setToolsMenuOpen(false);
+          return;
+        }
         if (screenTleOpen) {
           setScreenTleOpen(false);
           return;
@@ -382,6 +394,7 @@ export function App() {
     selectedSat,
     sidebarOpen,
     statusInfoOpen,
+    toolsMenuOpen,
     screenTleOpen,
     passModalOpen,
     pickingGroundStation,
@@ -426,6 +439,9 @@ export function App() {
         const hitId = obj.NORAD_CAT_ID_STR.includes(q);
         if (!hitName && !hitId) return false;
       }
+      if (altitudeBand !== null && classifyAltitudeBand(obj) !== altitudeBand) {
+        return false;
+      }
       if (catalogFilter === "priority") {
         return (
           obj.GROUPS.includes("stations") ||
@@ -442,6 +458,7 @@ export function App() {
         );
       }
       if (catalogFilter === "recent") return obj.GROUPS.includes("last-30-days");
+      if (catalogFilter === "reentry") return isReentryWatchObject(obj);
       if (catalogFilter === "leo") return obj.REGIME === "LEO";
       if (catalogFilter === "meo") return obj.REGIME === "MEO";
       if (catalogFilter === "geo") return obj.REGIME === "GEO";
@@ -458,7 +475,7 @@ export function App() {
       if (catalogFilter === "stale") return obj.STALE_WARNING;
       return true;
     });
-  }, [catalog, deferredSearch, catalogFilter, hideMegaConstellations]);
+  }, [catalog, deferredSearch, catalogFilter, altitudeBand, hideMegaConstellations]);
 
   const displayedCatalogCount =
     maxDisplayed === null
@@ -468,6 +485,7 @@ export function App() {
   const visibleIds = useMemo(() => {
     const hasFilter =
       catalogFilter !== "all" ||
+      altitudeBand !== null ||
       deferredSearch.trim() !== "" ||
       hideMegaConstellations ||
       maxDisplayed !== null;
@@ -477,7 +495,14 @@ export function App() {
     const cap = maxDisplayed === null ? filteredCatalog.length : maxDisplayed;
     const subset = filteredCatalog.slice(0, cap);
     return new Set(subset.map((o) => o.NORAD_CAT_ID_STR));
-  }, [catalogFilter, deferredSearch, hideMegaConstellations, maxDisplayed, filteredCatalog]);
+  }, [
+    catalogFilter,
+    altitudeBand,
+    deferredSearch,
+    hideMegaConstellations,
+    maxDisplayed,
+    filteredCatalog,
+  ]);
 
   const handleSelectConjunction = (c: ConjunctionCandidate, triggerEl?: HTMLElement | null) => {
     if (triggerEl) lastTriggerRef.current = triggerEl;
@@ -592,44 +617,82 @@ export function App() {
         </div>
 
         <div className="topbar-right">
-          <button
-            type="button"
-            className={
-              groundStation ? "btn-ghost has-icon-left active-toggle" : "btn-ghost has-icon-left"
-            }
-            aria-label="City and ground-station pass predictor"
-            title="Predict satellite passes over any city or ground station"
-            onClick={() => {
-              if (!groundStation) setGroundStation(CITY_PRESETS[0]);
-              setPassModalOpen(true);
-            }}
-            disabled={isLoading || !catalog}
-          >
-            <IconPin />
-            <span>Passes</span>
-          </button>
-          <button
-            type="button"
-            className={oemOverlay ? "btn-ghost has-icon-left active-toggle" : "btn-ghost has-icon-left"}
-            aria-label="GP vs OEM ephemeris overlay"
-            title="Compare CelesTrak GP against an operator CCSDS OEM ephemeris"
-            onClick={() => setOemModalOpen(true)}
-            disabled={isLoading || !catalog}
-          >
-            <IconFocus />
-            <span>OEM overlay</span>
-          </button>
-          <button
-            type="button"
-            className="btn-ghost has-icon-left"
-            aria-label="Screen custom TLE"
-            title="Screen a custom TLE"
-            onClick={() => setScreenTleOpen(true)}
-            disabled={isLoading || !catalog}
-          >
-            <IconCrosshair />
-            <span>Screen TLE</span>
-          </button>
+          <div className="tools-menu-wrap">
+            <button
+              type="button"
+              className={
+                groundStation || oemOverlay || toolsMenuOpen
+                  ? "btn-ghost has-icon-right active-toggle"
+                  : "btn-ghost has-icon-right"
+              }
+              aria-expanded={toolsMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setToolsMenuOpen((v) => !v)}
+              disabled={isLoading || !catalog}
+            >
+              {groundStation || oemOverlay ? (
+                <span className="tool-active-dot" aria-hidden="true" />
+              ) : null}
+              <span>Tools</span>
+              <IconChevron size={12} />
+            </button>
+            {toolsMenuOpen ? (
+              <div className="tools-menu" role="menu" aria-label="Orbital analysis tools">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tools-menu-item"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    if (!groundStation) setGroundStation(CITY_PRESETS[0]);
+                    setPassModalOpen(true);
+                  }}
+                >
+                  <IconPin />
+                  <div>
+                    <div className="tools-item-title">
+                      Pass Predictor
+                      {groundStation ? <span className="tools-item-tag">Active</span> : null}
+                    </div>
+                    <div className="field-sub">City AOS/MAX/LOS, visibility &amp; Doppler</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tools-menu-item"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setScreenTleOpen(true);
+                  }}
+                >
+                  <IconCrosshair />
+                  <div>
+                    <div className="tools-item-title">Screen Custom TLE</div>
+                    <div className="field-sub">1-vs-catalog SGP4 screening in browser</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tools-menu-item"
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    setOemModalOpen(true);
+                  }}
+                >
+                  <IconFocus />
+                  <div>
+                    <div className="tools-item-title">
+                      GP vs. OEM Overlay
+                      {oemOverlay ? <span className="tools-item-tag">Active</span> : null}
+                    </div>
+                    <div className="field-sub">Compare GP against CCSDS OEM ephemeris</div>
+                  </div>
+                </button>
+              </div>
+            ) : null}
+          </div>
           <button
             type="button"
             className="btn-ghost has-icon-left"
@@ -692,6 +755,7 @@ export function App() {
             selectedConjunction={selectedConj}
             onSelectConjunction={handleSelectConjunction}
             catalogObjects={filteredCatalog}
+            allCatalogObjects={catalog?.objects ?? []}
             totalCatalogCount={catalog?.objects.length ?? 0}
             priorityCount={priorityCount}
             displayedCount={displayedCatalogCount}
@@ -699,6 +763,13 @@ export function App() {
             onMaxDisplayedChange={setMaxDisplayed}
             hideMegaConstellations={hideMegaConstellations}
             onToggleHideMegaConstellations={() => setHideMegaConstellations((v) => !v)}
+            activeAltitudeBand={altitudeBand}
+            onSelectAltitudeBand={setAltitudeBand}
+            onShowRecentLaunches={() => {
+              setAltitudeBand(null);
+              setCatalogFilter("recent");
+              setSidebarTab("catalog");
+            }}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             searchInputRef={searchInputRef}

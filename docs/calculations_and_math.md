@@ -1,6 +1,6 @@
-# ORBITGUARD v1.0 — Calculations & Mathematical Reference
+# Calculations & Mathematical Reference
 
-This document specifies every mathematical model, physical constant, numerical algorithm, and scaling calculation used in ORBITGUARD v1.0. It is aligned with [description.md](../description.md).
+This is the math behind ORBITGUARD (`v1.0` through `v2.1`): every physical constant, screening bound, root-finder, ephemeris interpolator, collision-probability integral, and 3D globe geometry formula I implemented, along with the papers and standards each formula comes from.
 
 **Unit conventions used throughout:**
 - Length / position: kilometres ($\text{km}$)
@@ -20,247 +20,205 @@ $$\mathbf{r}_{\text{rel}}(t) = \mathbf{r}_B(t) - \mathbf{r}_A(t), \qquad \mathbf
 
 $$d(t) = \|\mathbf{r}_{\text{rel}}(t)\|_2, \qquad v_{\text{rel}}(t) = \|\mathbf{v}_{\text{rel}}(t)\|_2$$
 
-### Why TEME Subtraction Is Valid Without Frame Conversion
-1. **Euclidean invariance:** At any fixed instant $t$, TEME is an orthogonal Cartesian frame. Transforming to an inertial frame such as GCRS/J2000 applies a proper rotation matrix $Q(t) \in SO(3)$ identically to both objects, which preserves vector norms and dot products:
+### Why I kept SGP4 screening in TEME without converting to GCRS
+1. **Euclidean invariance:** At any fixed instant $t$, TEME is an orthogonal Cartesian frame. Rotating both vectors into GCRS/J2000 applies the same proper rotation matrix $Q(t) \in SO(3)$ to both objects, which leaves norms and dot products unchanged:
 
    $$\|Q(t)\mathbf{r}_B(t) - Q(t)\mathbf{r}_A(t)\|_2 = \|\mathbf{r}_B(t) - \mathbf{r}_A(t)\|_2$$
 
-2. **Negligible frame rotation rate:** Because TEME slowly precesses with the Earth's equator ($\approx 50.29\text{ arcsec/yr}$), transforming velocity to a strictly inertial frame adds a transport term $\boldsymbol{\omega}_{\text{TEME}} \times \mathbf{r}_{\text{rel}}$. Evaluating its magnitude:
+2. **Negligible frame rotation rate:** TEME precesses slowly with Earth's equator ($\approx 50.29\text{ arcsec/yr}$). Moving velocity into a strictly inertial frame adds a transport term $\boldsymbol{\omega}_{\text{TEME}} \times \mathbf{r}_{\text{rel}}$:
 
    $$\omega_{\text{TEME}} \approx \frac{50.29 \times \pi / (180 \times 3600)}{365.25 \times 86400} \approx 7.73 \times 10^{-12}\text{ rad/s}$$
 
-   For a $10\text{ km}$ separation:
+   At a $10\text{ km}$ separation, $\|\boldsymbol{\omega}_{\text{TEME}} \times \mathbf{r}_{\text{rel}}\| \le 7.7 \times 10^{-11}\text{ km/s}$, which is eleven orders of magnitude below LEO orbital speeds ($\sim 7.6\text{ km/s}$).
 
-   $$\|\boldsymbol{\omega}_{\text{TEME}} \times \mathbf{r}_{\text{rel}}\| \le 7.73 \times 10^{-12} \times 10 \approx 7.7 \times 10^{-11}\text{ km/s} \sim 10^{-10}\text{ km/s}$$
+> **Rule:** Never subtract TEME vectors evaluated at different epochs ($t_1 \neq t_2$), and never mix TEME states with `EME2000`/`J2000` OEM ephemerides without rotating them into a common frame first (see Section 9).
 
-   This is eleven orders of magnitude below LEO orbital speeds ($\sim 7.6\text{ km/s}$) and completely negligible.
-
-> **Constraint:** Never subtract TEME vectors evaluated at *different* epochs ($t_1 \neq t_2$), and never mix TEME states with GCRS/ITRF ephemerides without an explicit frame transformation.
+*Reference:* Vallado et al. (2006), [AIAA 2006-6753](https://celestrak.org/publications/AIAA/2006-6753/).
 
 ---
 
 ## 2. SGP4 Constants, Time Precision & Error Budget
 
 ### 2.1 Gravity Model: WGS-72 vs. WGS-84
-NORAD General Perturbations (GP / OMM) element sets are fitted using **WGS-72** constants (Vallado et al., AIAA 2006-6753). ORBITGUARD v1.0 locks `WGS72` explicitly in `SGP4Propagator`:
+NORAD General Perturbations (GP / OMM) element sets are fitted using **WGS-72** constants. I locked `WGS72` explicitly in `SGP4Propagator` because mixing WGS-84 constants with WGS-72 GP elements introduces hundreds of metres of secular $J_2$ drift over multi-day windows and breaks Vallado's $10^{-6}\text{ km}$ ($1\text{ mm}$) verification check.
 
-| Parameter | WGS-72 (**Locked in v1.0**) | WGS-84 (Do not mix with NORAD GP) |
+| Parameter | WGS-72 (**Locked in ORBITGUARD**) | WGS-84 (Do not mix with NORAD GP) |
 |---|---:|---:|
 | Gravitational parameter $\mu$ | $398600.8\text{ km}^3/\text{s}^2$ | $398600.5\text{ km}^3/\text{s}^2$ |
 | Earth equatorial radius $R_E$ | $6378.135\text{ km}$ | $6378.137\text{ km}$ |
 | Zonal harmonic $J_2$ | $1.082616 \times 10^{-3}$ | $1.08262998905 \times 10^{-3}$ |
 
-Mixing WGS-84 constants with WGS-72 GP elements introduces hundreds of metres of secular $J_2$ drift over multi-day windows and fails Vallado's $10^{-6}\text{ km}$ ($1\text{ mm}$) Tier-1 verification criterion.
-
 ### 2.2 Split Julian Date `(jd, fr)` Precision Floor
-`python-sgp4` accepts target epochs as a split Julian Date `(jd, fr)` in UTC-aligned chronological time (converted at boundaries via `sgp4.conveniences.jday_datetime`, and stepped inside inner loops via `fr0 + dt / 86400.0`).
-
-Because Julian Date values around 2026 are $\approx 2.46 \times 10^6$ (~21 bits of an IEEE 754 `float64` 53-bit significand), combined `(jd, fr)` arithmetic inside SGP4 has a time resolution floor of **$\approx 20.1\text{ }\mu\text{s}$**:
-- At $v_{\text{rel}} = 15\text{ km/s}$, a $20.1\text{ }\mu\text{s}$ time quantum shifts relative position by $15\text{ km/s} \times 20.1 \times 10^{-6}\text{ s} \approx 0.30\text{ m}$ along the relative velocity vector.
-- At TCA, $\mathbf{r}_{\text{rel}} \perp \mathbf{v}_{\text{rel}}$, so the resulting error in **miss distance** $d_{\min}$ is second-order in $\delta t$:
+`python-sgp4` takes split Julian Dates `(jd, fr)`. Around 2026, $\text{JD} \approx 2.46 \times 10^6$ consumes ~21 bits of an IEEE 754 `float64` 53-bit significand, leaving an internal time resolution floor of **$\approx 20.1\text{ }\mu\text{s}$**.
+- At $v_{\text{rel}} = 15\text{ km/s}$, a $20.1\text{ }\mu\text{s}$ time step shifts relative position by $\approx 0.30\text{ m}$ along the velocity vector.
+- At TCA, $\mathbf{r}_{\text{rel}} \perp \mathbf{v}_{\text{rel}}$, so miss-distance error is second-order in $\delta t$:
 
   $$d(t^* + \delta t) = \sqrt{d_{\min}^2 + v_{\text{rel}}^2 (\delta t)^2} \approx d_{\min} + \frac{v_{\text{rel}}^2 (\delta t)^2}{2\,d_{\min}}$$
 
-  For $d_{\min} = 1.0\text{ km}$, $v_{\text{rel}} = 15\text{ km/s}$, and the solver tolerance **`xtol = 1e-4` s** ($0.1\text{ ms}$, safely $5\times$ above the $20.1\text{ }\mu\text{s}$ floor to prevent root-finder chatter):
-
-  $$\Delta d_{\min} \approx \frac{15^2 \times (10^{-4})^2}{2 \times 1.0} = 1.125 \times 10^{-6}\text{ km} \approx 1.1\text{ mm}$$
+  With `xtol = 1e-4` s ($0.1\text{ ms}$, safely $5\times$ above the $20.1\text{ }\mu\text{s}$ floor so `brentq` never chatters), a $1.0\text{ km}$ miss at $15\text{ km/s}$ has $\Delta d_{\min} \approx 1.1\text{ mm}$.
 
 ### 2.3 SGP4 Error Codes (`e != 0`)
-Every call to `SatrecArray.sgp4(jd, fr)` returns an integer error array `e`:
+`SatrecArray.sgp4(jd, fr)` returns an integer error code per satellite-epoch (`0` = OK, `1`–`5` = invalid/sub-orbital elements, `6` = decayed). Whenever `e != 0`, `propagator.py` masks out the state so `NaN` values never reach `cKDTree` or `brentq`.
 
-| Code | Meaning in Vallado SGP4 | ORBITGUARD Handling |
-|---:|---|---|
-| `0` | Normal propagation | Retain state |
-| `1` | Mean elements invalid ($e \ge 1.0$ or $e < -0.001$ or $a < 0.95\text{ }R_E$) | Log warning, exclude state |
-| `2` | Mean motion $n < 0$ | Log warning, exclude state |
-| `3` | Perturbed elements invalid ($e < 0$ or $e > 1$) | Log warning, exclude state |
-| `4` | Semi-latus rectum $p < 0$ | Log warning, exclude state |
-| `5` | Epoch elements are sub-orbital | Log warning, exclude state |
-| `6` | Satellite has decayed ($r < R_E$) | Log warning, exclude affected epochs |
-
-Non-zero error codes produce `NaN` positions/velocities in `python-sgp4`; `propagator.py` inspects `e != 0` on every propagation call so `NaN` values never enter `cKDTree` or `brentq`.
-
-### 2.4 SGP4 Physical Error Budget (Why v1.0 Is Non-Operational)
-Public GP elements propagated with SGP4 exhibit:
-- **~1 km** baseline position error at epoch,
-- **~1–3 km/day** error growth in benign LEO/MEO regimes, predominantly in-track (Vallado et al. 2006; Kelso 2007, AAS 07-127), and
-- **Several to tens of km/day** in low LEO ($< 500\text{ km}$) during geomagnetic storms due to unmodelled atmospheric drag.
-
-Because GP records carry no covariance matrix, a $5\text{ km}$ screening threshold is a **coarse candidate filter** (matching CelesTrak SOCRATES), not a collision-risk boundary. Records with $|\text{TCA} - \text{EPOCH}| > 7\text{ days}$ are flagged with `STALE_WARNING = true`.
+*References:* Vallado et al. (2006), [AIAA 2006-6753](https://celestrak.org/publications/AIAA/2006-6753/); [`python-sgp4` docs](https://pypi.org/project/sgp4/).
 
 ---
 
 ## 3. Stage 0 — Hoots Apogee/Perigee Shell Filter
 
-Before spatial screening, pairs whose altitude shells cannot intersect are eliminated in $O(N^2)$ scalar arithmetic (Hoots, Crawford & Roehrich, 1984).
+Before building any spatial index, I filter out pairs whose altitude shells cannot possibly get within the screening threshold (Hoots, Crawford & Roehrich, 1984).
 
 From each OMM record's `MEAN_MOTION` $n_{\text{rev}}$ ($\text{rev/day}$) and `ECCENTRICITY` $e$:
 
-$$n = n_{\text{rev}} \cdot \frac{2\pi}{86400}\quad [\text{rad/s}]$$
-
-$$a = \left(\frac{\mu_{\text{WGS72}}}{n^2}\right)^{1/3}\quad [\text{km}]$$
+$$n = n_{\text{rev}} \cdot \frac{2\pi}{86400}\quad [\text{rad/s}], \qquad a = \left(\frac{\mu_{\text{WGS72}}}{n^2}\right)^{1/3}\quad [\text{km}]$$
 
 $$r_p = a(1 - e), \qquad r_a = a(1 + e)\quad [\text{km}]$$
 
-A pair $(A, B)$ is **pruned** if their radial bands are separated by more than the screening threshold plus a conservative perturbation margin:
+A pair $(A, B)$ is **pruned** if their radial bands are separated by more than $D_{\text{thresh}}$ plus a $50\text{ km}$ perturbation margin (which conservatively covers 7-day $J_2$ radial oscillations):
 
-$$\max(r_{p,A},\, r_{p,B}) - \min(r_{a,A},\, r_{a,B}) > D_{\text{thresh}} + \Delta r_{\text{pert}}$$
+$$\max(r_{p,A},\, r_{p,B}) - \min(r_{a,A},\, r_{a,B}) > D_{\text{thresh}} + \Delta r_{\text{pert}}, \qquad \Delta r_{\text{pert}} = 50\text{ km}$$
 
-where $\Delta r_{\text{pert}} = \mathbf{50\text{ km}}$ conservatively bounds 7-day $J_2$ short-period and secular radius oscillations ($J_2$ radial excursions in LEO are typically $\sim 10\text{–}25\text{ km}$).
+In `screening.py`, I compute the per-object $(r_p, r_a)$ bounds in $O(N)$ and count surviving pairs in $O(N \log N)$ via sorted binary search (`count_hoots_surviving_pairs`), avoiding any $O(N^2)$ boolean matrix allocation.
 
-### Worked Numerical Check
-- **Object A (ISS-like):** $n_{\text{rev}} = 15.50\text{ rev/day}$, $e = 0.0005$
-  - $n = 15.50 \times 2\pi / 86400 = 1.12720 \times 10^{-3}\text{ rad/s}$
-  - $a = (398600.8 / (1.12720 \times 10^{-3})^2)^{1/3} = 6794.82\text{ km}$ (altitude $\approx 416.7\text{ km}$)
-  - $r_{p,A} = 6791.42\text{ km}$, $r_{a,A} = 6798.22\text{ km}$
-- **Object B (600 km circular):** $r_{p,B} = r_{a,B} = 6978.14\text{ km}$
-- **Filter test** ($D_{\text{thresh}} = 5\text{ km}$, $\Delta r_{\text{pert}} = 50\text{ km}$):
-
-  $$\max(6791.42, 6978.14) - \min(6798.22, 6978.14) = 6978.14 - 6798.22 = 179.92\text{ km} > 55\text{ km} \implies \text{pruned}$$
+*Reference:* Hoots, F. R., Crawford, L. L., & Roehrich, R. L. (1984), *"An Analytic Method to Determine Future Close Approaches Between Satellites,"* Celestial Mechanics 33(2), 143–158 ([DOI: 10.1007/BF01234152](https://doi.org/10.1007/BF01234152)).
 
 ---
 
 ## 4. Stage 1 — Non-Skipping Coarse Radius $R_{\text{coarse}}$
 
-All $N$ satellites are propagated once onto a common coarse time grid $t_0, t_1, \dots, t_{T-1}$ with uniform step $\Delta t$ (default $\Delta t = 30\text{ s}$).
+Two circular LEO satellites at $500\text{ km}$ move at $v = \sqrt{\mu_{\text{WGS72}}/r} \approx 7.61\text{ km/s}$. Head-on, $v_{\text{rel}} \approx 15.2\text{ km/s}$, so they cross a $5\text{ km}$ sphere ($10\text{ km}$ chord) in **$0.66\text{ s}$** while moving **$912\text{ km}$** in a $60\text{ s}$ step. Naive fixed-step checks miss over 98% of fast passes.
 
-### 4.1 Why Fixed-Threshold Sampling Misses >98% of Fast Encounters
-Consider two circular LEO satellites at $500\text{ km}$ altitude ($r = 6378.135 + 500 = 6878.135\text{ km}$):
-- Orbital speed:
+### Curvature Sagitta Bound
+Any true TCA $t^* \in [t_k, t_{k+1}]$ is within $\Delta t / 2$ of at least one grid endpoint. Near close approach, differential gravity is bounded by the tidal gradient $a_{\text{rel}} \approx (2\mu / r^3)\,d$. For LEO ($r = 6878\text{ km}$, $d = 450\text{ km}$), $a_{\text{rel}} \approx 1.10 \times 10^{-3}\text{ km/s}^2$, giving a maximum straight-line deviation (sagitta) of:
 
-  $$v = \sqrt{\frac{\mu_{\text{WGS72}}}{r}} = \sqrt{\frac{398600.8}{6878.135}} \approx \mathbf{7.61\text{ km/s}}$$
+$$\delta_{\text{sag}} = \frac{1}{8}\,a_{\text{rel}}\,\Delta t^2 \approx 0.12\text{ km}\;(\Delta t = 30\text{ s}), \qquad 0.50\text{ km}\;(\Delta t = 60\text{ s})$$
 
-- Head-on crossing (e.g., opposing sun-synchronous orbits):
-
-  $$v_{\text{rel}} \approx 2v \approx \mathbf{15.2\text{ km/s}}$$
-
-- Maximum dwell time inside a $5\text{ km}$ sphere ($10\text{ km}$ diameter chord):
-
-  $$t_{\text{dwell}} = \frac{10\text{ km}}{15.2\text{ km/s}} \approx \mathbf{0.66\text{ s}}$$
-- Relative displacement during a single coarse step:
-  - At $\Delta t = 60\text{ s}$: $15.2 \times 60 = \mathbf{912\text{ km}}$ (half-step $= 456\text{ km}$)
-  - At $\Delta t = 30\text{ s}$: $15.2 \times 30 = \mathbf{456\text{ km}}$ (half-step $= 228\text{ km}$)
-
-Testing $d(t_k) \le 5\text{ km}$ at $60\text{ s}$ samples only covers $0.66 / 60 \approx 1.1\%$ of the interval, missing $>98\%$ of fast encounters.
-
-### 4.2 Curvature Sagitta Bound
-Any true TCA $t^* \in [t_k, t_{k+1}]$ is within $\Delta t / 2$ of at least one endpoint ($t_k$ or $t_{k+1}$). Near close approach, both satellites experience nearly identical Earth gravity; the *differential* gravitational acceleration at separation $d$ is bounded by the tidal gradient:
-
-$$a_{\text{rel}} \approx \frac{2\mu}{r^3}\,d$$
-
-For LEO ($r = 6878.135\text{ km}$) at the half-step separation $d = 450\text{ km}$:
-
-$$a_{\text{rel}} \approx \frac{2 \times 398600.8}{6878.135^3} \times 450 \approx 2.45 \times 10^{-6} \times 450 \approx 1.10 \times 10^{-3}\text{ km/s}^2$$
-
-The maximum quadratic deviation (sagitta) from straight-line relative motion over $\Delta t$ is:
-
-$$\delta_{\text{sag}} = \frac{1}{8}\,a_{\text{rel}}\,\Delta t^2$$
-
-- At $\Delta t = 30\text{ s}$: $\delta_{\text{sag}} = \frac{1}{8}(1.10 \times 10^{-3})(30^2) \approx \mathbf{0.12\text{ km}}$
-- At $\Delta t = 60\text{ s}$: $\delta_{\text{sag}} = \frac{1}{8}(1.10 \times 10^{-3})(60^2) \approx \mathbf{0.50\text{ km}}$
-
-### 4.3 Non-Skipping `cKDTree` Query Radius
-At each epoch $t_k$, `screening.py` builds `scipy.spatial.cKDTree(R[:, k, :])` and runs `query_pairs(r=R_coarse, output_type="ndarray")` using:
+### `cKDTree` Query Radius
+At each grid epoch $t_k$, `screening.py` queries `scipy.spatial.cKDTree` with:
 
 $$R_{\text{coarse}} = D_{\text{thresh}} + v_{\text{rel,max}}\frac{\Delta t}{2} + \delta_{\text{curv}}$$
 
-Using $D_{\text{thresh}} = 5\text{ km}$ and a conservative curvature/perturbation buffer $\delta_{\text{curv}} = 15\text{ km}$ (30× larger than the $0.50\text{ km}$ sagitta):
+With $D_{\text{thresh}} = 5\text{ km}$ and $\delta_{\text{curv}} = 15\text{ km}$ ($30\times$ larger than the $0.50\text{ km}$ sagitta):
 
-| Orbital Regime | $v_{\text{rel,max}}$ ($\text{km/s}$) | $R_{\text{coarse}}$ at $\Delta t = 30\text{ s}$ | $R_{\text{coarse}}$ at $\Delta t = 60\text{ s}$ |
+| Regime | $v_{\text{rel,max}}$ ($\text{km/s}$) | $R_{\text{coarse}}$ at $\Delta t = 30\text{ s}$ | $R_{\text{coarse}}$ at $\Delta t = 60\text{ s}$ |
 |---|---:|---:|---:|
 | **LEO** (default) | $16.0$ | **$260\text{ km}$** | **$500\text{ km}$** |
 | **Eccentric / GTO** | $22.0$ | **$350\text{ km}$** | **$680\text{ km}$** |
 
-Because every $t^* \in [t_k, t_{k+1}]$ satisfies $\min(|t^* - t_k|, |t^* - t_{k+1}|) \le \Delta t / 2$, any pair passing within $D_{\text{thresh}}$ during $[t_k, t_{k+1}]$ is mathematically guaranteed to be within $R_{\text{coarse}}$ at $t_k$, $t_{k+1}$, or both. Pairs already pruned in Stage 0 are discarded immediately.
-
 ---
 
-## 5. Stage 2 — TCA Root-Finding, Fallback, Boundaries & Deduplication
+## 5. Stage 2 — Range-Rate Root-Finding (`brentq`) & Deduplication
 
-### 5.1 Range-Rate Root Formulation
-Consider the squared separation $D(t) = \|\mathbf{r}_{\text{rel}}(t)\|_2^2 = \mathbf{r}_{\text{rel}}(t) \cdot \mathbf{r}_{\text{rel}}(t)$. Differentiating with respect to time:
+Differentiating squared separation $D(t) = \mathbf{r}_{\text{rel}}(t) \cdot \mathbf{r}_{\text{rel}}(t)$ gives:
 
 $$\frac{dD}{dt} = 2\,\mathbf{r}_{\text{rel}}(t) \cdot \mathbf{v}_{\text{rel}}(t)$$
 
-Define the range-rate numerator:
+Defining the range-rate numerator $f(t) = \mathbf{r}_{\text{rel}}(t) \cdot \mathbf{v}_{\text{rel}}(t)$, a local minimum on $(t_k, t_{k+1})$ occurs where $f(t^*) = 0$ with $f(t_k) < 0$ (closing) and $f(t_{k+1}) > 0$ (opening).
 
-$$f(t) = \mathbf{r}_{\text{rel}}(t) \cdot \mathbf{v}_{\text{rel}}(t)\quad [\text{km}^2/\text{s}]$$
-
-An interior local minimum of $d(t)$ on $(t_k, t_{k+1})$ occurs where $f(t^*) = 0$ with $f$ transitioning from negative (closing) to positive (opening):
-
-$$f(t_k) < 0 \quad \text{and} \quad f(t_{k+1}) > 0$$
-
-### 5.2 Why `brentq` on $f(t) = 0$ Beats Minimizing $d(t)$ Directly
-1. **No cusp at $d = 0$:** For an exact collision ($d(t^*) = 0$, common in synthetic tests), $d(t) = \sqrt{D(t)}$ has a non-differentiable V-shaped kink, whereas $f(t) = \mathbf{r}_{\text{rel}} \cdot \mathbf{v}_{\text{rel}}$ is smooth through zero.
-2. **Full time precision:** Near a smooth minimum, $d(t) \approx d_{\min} + \frac{1}{2} d''(t^*)(t - t^*)^2$ flattens out, limiting scalar minimization to $|t - t^*| \sim \sqrt{\epsilon_{\text{mach}}} \approx 10^{-8}$ of the bracket width. Root-finding $f(t) = 0$ has non-zero slope $f'(t^*) \approx v_{\text{rel}}^2 > 0$, converging superlinearly to `xtol = 1e-4` s in ~6–10 live `propagate_pair` calls.
-3. **Zero extra cost:** SGP4 already computes $\mathbf{v}_A(t)$ and $\mathbf{v}_B(t)$ alongside positions.
-
-### 5.3 Fallback, Boundary Checks & Multi-Encounter Deduplication
-1. **Bounded $d^2(t)$ fallback:** If a flagged interval $[t_k, t_{k+1}]$ does not show $f(t_k) < 0 < f(t_{k+1})$ (e.g., multiple extrema within an unusually wide step or numerical sign ambiguity) while $\min(d(t_k), d(t_{k+1})) \le R_{\text{coarse}}$, refine $D(t) = \mathbf{r}_{\text{rel}}(t)\cdot\mathbf{r}_{\text{rel}}(t)$ using `scipy.optimize.minimize_scalar(..., bounds=(t_k, t_{k+1}), method="bounded", options={"xatol": 1e-4})`.
-2. **Window boundary checks:**
-   - At $t_{\text{start}} = t_0$: if $f(t_0) > 0$ (already receding) and $d(t_0) \le D_{\text{thresh}}$, record $t_0$ as a boundary candidate.
-   - At $t_{\text{end}} = t_{T-1}$: if $f(t_{T-1}) < 0$ (still approaching) and $d(t_{T-1}) \le D_{\text{thresh}}$, record $t_{T-1}$ as a boundary candidate.
-3. **Deduplication:** Two objects in co-altitude orbits can experience up to ~30 distinct encounters per day (twice per $\sim 95\text{ min}$ orbit). Adjacent coarse intervals can both produce the same TCA if $t^*$ lands directly on a grid point $t_k$. Merge candidates for the same pair $(i, j)$ when $|\text{TCA}_1 - \text{TCA}_2| \le \mathbf{10^{-2}\text{ s}}$ (retaining the smaller $d_{\min}$), preserving all distinct multi-orbit encounters.
-4. **Threshold filter:** Retain only refined candidates with $d(\text{TCA}) \le D_{\text{thresh}}$.
+**Why I solve $f(t) = 0$ instead of minimizing $d(t)$:**
+1. $d(t) = \sqrt{D(t)}$ has a non-differentiable cusp at $d = 0$, while $f(t)$ passes smoothly through zero.
+2. Near a smooth minimum, $d(t)$ flattens out (limiting scalar minimization to $\sim\sqrt{\epsilon_{\text{mach}}}$), whereas $f'(t^*) \approx v_{\text{rel}}^2 > 0$ lets `scipy.optimize.brentq` converge to `xtol = 1e-4` s in ~6–10 live `propagate_pair` calls.
+3. If an interval has no sign change, I fall back to bounded `minimize_scalar` on $D(t)$. Window boundaries ($t_0$, $t_{T-1}$) are checked explicitly, and duplicate hits on adjacent coarse intervals within $10^{-2}\text{ s}$ are merged without collapsing separate orbits.
 
 ---
 
-## 6. Primary-Frame RIC (Radial / In-Track / Cross-Track) Decomposition
+## 6. Primary-Frame RIC Decomposition
 
-At TCA, ORBITGUARD expresses $\mathbf{r}_{\text{rel}}(\text{TCA}) = \mathbf{r}_B - \mathbf{r}_A$ in the primary object's ($A$'s) local orbital **RIC** (also called RTN or RSW) frame:
+At TCA, I project $\mathbf{r}_{\text{rel}} = \mathbf{r}_B - \mathbf{r}_A$ into Object 1's local orbital **RIC** (Radial, In-track, Cross-track; also called RTN or RSW) frame:
 
 $$\hat{\mathbf{R}} = \frac{\mathbf{r}_A}{\|\mathbf{r}_A\|_2}, \qquad \hat{\mathbf{C}} = \frac{\mathbf{r}_A \times \mathbf{v}_A}{\|\mathbf{r}_A \times \mathbf{v}_A\|_2}, \qquad \hat{\mathbf{I}} = \hat{\mathbf{C}} \times \hat{\mathbf{R}}$$
 
-The right-handed orthonormal triad $\{\hat{\mathbf{R}}, \hat{\mathbf{I}}, \hat{\mathbf{C}}\}$ defines the rotation matrix:
+$$Q_{\text{TEME}\to\text{RIC}} = \begin{bmatrix} \hat{\mathbf{R}}^\top \\ \hat{\mathbf{I}}^\top \\ \hat{\mathbf{C}}^\top \end{bmatrix}, \qquad \mathbf{r}_{\text{rel,RIC}} = Q_{\text{TEME}\to\text{RIC}}\,\mathbf{r}_{\text{rel,TEME}}$$
 
-$$Q_{\text{TEME}\to\text{RIC}} = \begin{bmatrix} \hat{\mathbf{R}}^\top \\ \hat{\mathbf{I}}^\top \\ \hat{\mathbf{C}}^\top \end{bmatrix}, \qquad \mathbf{r}_{\text{rel,RIC}} = \begin{bmatrix} r_R \\ r_I \\ r_C \end{bmatrix} = Q_{\text{TEME}\to\text{RIC}}\,\mathbf{r}_{\text{rel,TEME}}$$
+Because $Q$ is orthogonal, $\|\mathbf{r}_{\text{rel,RIC}}\|_2 = \|\mathbf{r}_{\text{rel,TEME}}\|_2$. In LEO SGP4 propagation, drag uncertainty grows primarily along-track, so an in-track miss is far more sensitive to element age than a purely radial miss of the same magnitude.
 
-### Norm-Preservation & Worked Check (from `description.md` Sec. 6)
-Because $Q_{\text{TEME}\to\text{RIC}}$ is orthogonal, $\|\mathbf{r}_{\text{rel,RIC}}\|_2 = \|\mathbf{r}_{\text{rel,TEME}}\|_2$ identically:
-- TEME vector $[0.912,\,-1.420,\,0.735]\text{ km}$:
-
-  $$\sqrt{0.912^2 + (-1.420)^2 + 0.735^2} = \sqrt{3.3884} = 1.841\text{ km}$$
-
-- RIC vector $[0.104,\,1.812,\,-0.314]\text{ km}$:
-
-  $$\sqrt{0.104^2 + 1.812^2 + (-0.314)^2} = \sqrt{3.3928} = 1.842\text{ km}$$
-
-### Physical Interpretation
-In SGP4 propagation of LEO objects, unmodelled atmospheric drag and mean-motion errors accumulate quadratically in along-track phase, making **in-track ($I$) uncertainty roughly $10\times$ larger than radial ($R$) or cross-track ($C$) uncertainty**. In the example above, $98\%$ of the $1.842\text{ km}$ miss distance is in-track ($I = 1.812\text{ km}$) while radial separation is only $0.104\text{ km}$—indicating a far greater sensitivity to timing/drag drift than a $1.842\text{ km}$ purely radial separation.
+*Reference:* CCSDS 508.0-B-1 (2013), [Conjunction Data Message Blue Book](https://public.ccsds.org/Pubs/508x0b1e2c2.pdf).
 
 ---
 
-## 7. Computational & Memory Scaling Arithmetic
+## 7. GP Freshness Tiers, Drift Bands & Maneuver-Jump Detection (`v1.5`)
 
-### 7.1 Pair Counts
-Unique unordered pairs for $N$ catalog objects:
+Public GP elements have no covariance and drift roughly **1–3 km/day** in-track in benign LEO (Kelso, 2007). In `models.py` and `catalog.py`:
 
-$$N_{\text{pairs}} = \frac{N(N - 1)}{2}$$
+1. **Freshness tiers** based on $|\Delta t_{\text{age}}| = |\text{TCA} - \text{EPOCH}|$:
+   - `FRESH`: $< 0.5\text{ d}$ ($< 12\text{ h}$)
+   - `MODERATE`: $0.5\text{–}3.0\text{ d}$
+   - `AGING`: $3.0\text{–}7.0\text{ d}$
+   - `STALE`: $> 7.0\text{ d}$ (`STALE_WARNING = true`)
+2. **Empirical in-track drift band** per object and combined pair (root-sum-square):
 
-| $N$ (objects) | $2$ | $25$ | $50$ | $100$ | $200$ | $1{,}000$ | $5{,}000$ |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| $N_{\text{pairs}}$ | $1$ | $300$ | $1{,}225$ | $4{,}950$ | $19{,}900$ | $499{,}500$ | $12{,}497{,}500$ |
+   $$\Delta I_{\text{low},k} = 1.0\,|\Delta t_{\text{age},k}|,\qquad \Delta I_{\text{high},k} = 3.0\,|\Delta t_{\text{age},k}|\quad [\text{km}]$$
 
-### 7.2 Memory Footprint & Avoiding the 4D Broadcast Trap
-Storing propagated `float64` (`8 B`) position and velocity arrays `R, V` of shape `(N, T, 3)` requires:
+   $$\Delta I_{\text{pair}} = \left[\sqrt{\Delta I_{\text{low},1}^2 + \Delta I_{\text{low},2}^2},\; \sqrt{\Delta I_{\text{high},1}^2 + \Delta I_{\text{high},2}^2}\right]$$
+
+3. **Snapshot-to-snapshot maneuver-jump detector (`--previous-snapshot`):** Compares semi-major axis $a$ and mean motion $n_{\text{rev}}$ between two catalog snapshots for the same NORAD ID and flags a potential burn when $|\Delta a| > 0.5\text{ km}$ or $|\Delta n_{\text{rev}}| > 0.002\text{ rev/day}$ (configurable via CLI).
+
+*Reference:* Kelso, T. S. (2007), *"Validation of SGP4 and IS-GPS-200D Against GPS Precision Ephemerides,"* [AAS 07-127](https://celestrak.org/publications/AAS/07-127/).
+
+---
+
+## 8. CCSDS OEM/OCM Ephemeris Interpolation & Frame Alignment (`v1.5`)
+
+To screen operator Special Perturbations ephemerides (`EphemerisPropagator` and `CompositePropagator` in `propagator.py`, plus `web/src/lib/oemParser.ts` in the browser):
+
+- **State interpolation:** Local cubic Hermite interpolation (using both tabulated position $\mathbf{r}_k$ and velocity $\mathbf{v}_k$ on each interval $[t_k, t_{k+1}]$) or high-order barycentric Lagrange interpolation for position-only tables. For any timestamp outside $[t_{\text{start}}, t_{\text{stop}}]$, the propagator returns error code `101` and `NaN` rather than extrapolating.
+- **Frame alignment (`EME2000`/`J2000` $\to$ `TEME`):** When mixing an `EME2000` operator OEM with a CelesTrak `TEME` GP object in `CompositePropagator`, `ephemeris.py` rotates `EME2000` states into `TEME` using the IAU-76/FK5 precession-nutation rotation matrix (equinox-based).
+
+*References:* CCSDS 502.0-B-3 (2023), [Orbit Data Messages Blue Book](https://public.ccsds.org/Pubs/502x0b3e2tc11.pdf); Vallado (2013), *Fundamentals of Astrodynamics and Applications*, 4th ed., Ch. 3.
+
+---
+
+## 9. 2D Short-Term Encounter B-Plane & Collision Probability $P_c$ (`v2.0`)
+
+Implemented in the strictly isolated module `src/orbitguard/risk.py` (zero `sgp4`, HTTP, or UI imports) and interactively in `web/src/scene/RicEncounterView.tsx`.
+
+### 9.1 B-Plane Projection
+Under the standard short-term high-speed encounter assumptions (rectilinear relative motion during the brief passage, constant combined covariance $C = C_1 + C_2$), the 3D collision integral reduces to a 2D integral in the **encounter B-plane** perpendicular to $\mathbf{v}_{\text{rel}}$:
+
+$$\hat{\mathbf{k}} = \frac{\mathbf{v}_{\text{rel}}}{\|\mathbf{v}_{\text{rel}}\|_2}, \qquad \hat{\mathbf{e}}_1 = \frac{\mathbf{r}_{\text{rel}} - (\mathbf{r}_{\text{rel}}\cdot\hat{\mathbf{k}})\hat{\mathbf{k}}}{\|\mathbf{r}_{\text{rel}} - (\mathbf{r}_{\text{rel}}\cdot\hat{\mathbf{k}})\hat{\mathbf{k}}\|_2}, \qquad \hat{\mathbf{e}}_2 = \hat{\mathbf{k}} \times \hat{\mathbf{e}}_1$$
+
+With projection matrix $P = [\hat{\mathbf{e}}_1,\;\hat{\mathbf{e}}_2]^\top \in \mathbb{R}^{2\times 3}$:
+
+$$\mathbf{b} = P\,\mathbf{r}_{\text{rel}} \in \mathbb{R}^2, \qquad C_B = P\,(C_1 + C_2)\,P^\top \in \mathbb{R}^{2\times 2}$$
+
+### 9.2 Cancellation-Free 2D Foster / Alfano Integral
+Diagonalizing $C_B = U\,\text{diag}(\sigma_x^2, \sigma_y^2)\,U^\top$ rotates the miss vector into principal axes $(x_m, y_m) = U^\top \mathbf{b}$. Integrating the 2D Gaussian over the circular Hard-Body Radius (HBR) disk $x^2 + y^2 \le R_{\text{HBR}}^2$ reduces analytically along the $y$-axis via the error function:
+
+$$P_c = \frac{1}{\sqrt{2\pi}\,\sigma_x} \int_{-R_{\text{HBR}}}^{R_{\text{HBR}}} \exp\!\left(-\frac{(x - x_m)^2}{2\sigma_x^2}\right) \cdot \frac{1}{2}\!\left[\operatorname{erf}\!\left(\frac{y_+(x) - y_m}{\sqrt{2}\,\sigma_y}\right) - \operatorname{erf}\!\left(\frac{-y_+(x) - y_m}{\sqrt{2}\,\sigma_y}\right)\right] dx$$
+
+where $y_+(x) = \sqrt{R_{\text{HBR}}^2 - x^2}$. To avoid catastrophic cancellation in the tails (e.g., high aspect ratios up to $200:1$ where both `erf` arguments are near $\pm 1$), `risk.py` evaluates the bracket using `erfc` in the positive/negative tails before passing the smooth 1D integrand to `scipy.integrate.quad`.
+
+### 9.3 Alfano Maximum Collision Probability ($P_{c,\max}$)
+When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD reports Alfano's analytical upper bound over all possible aspect ratios and orientations of the covariance ellipse:
+
+$$P_{c,\max} = \frac{R_{\text{HBR}}^2}{d_{\min}^2 \cdot e} \quad (\text{exact disk scaling for } R_{\text{HBR}} \ll d_{\min};\; \text{full Alfano 2005 } \max_{\sigma} P_c \text{ in } \texttt{risk.py})$$
+
+*References:*
+- Foster, J. L., & Estes, H. S. (1992), *"A Parametric Analysis of Orbital Debris Collision Probability and Maneuver Rate for Space Vehicles,"* NASA/JSC-25898.
+- Alfano, S. (2005), *"Relating Position Uncertainty to Maximum Conjunction Probability,"* J. Astronautical Sciences 53(2), 193–205.
+- Chan, F. K. (2008), *Spacecraft Collision Probability*, Aerospace Press.
+- NASA CARA Analysis Tools, [github.com/nasa/CARA_Analysis_Tools](https://github.com/nasa/CARA_Analysis_Tools) (Tier-4 validation regimes in `tests/validation/test_cara_pc.py`).
+
+---
+
+## 10. 3D Observatory Geometry (`v2.1`)
+
+In the browser (`web/src/lib/orbitMath.ts` and `web/src/scene/OrbitalGlobe.tsx`):
+- **Horizon visibility footprint:** A satellite at geodetic altitude $h$ sees Earth's surface out to a geometric 0°-elevation central half-angle:
+
+  $$\lambda = \arccos\!\left(\frac{R_E}{R_E + h}\right), \qquad d_{\text{horizon}} = R_E\,\lambda$$
+
+  The footprint cap is tessellated as a 12-ring geodesic spherical cap ($r = 1.0032$) so it hugs Earth's curvature cleanly from LEO ($h \approx 400\text{ km}$, $\lambda \approx 20^\circ$) to GEO ($h \approx 35{,}786\text{ km}$, $\lambda \approx 81.3^\circ$).
+- **Solar terminator night lights:** The Black Marble texture shell (`r = 1.0012`) evaluates $\hat{\mathbf{n}}_{\text{world}} \cdot \hat{\mathbf{s}}_{\text{UTC}}$ per fragment and blends warm city-light emission smoothly across twilight using `smoothstep(0.12, -0.24, sunDot)`.
+
+---
+
+## 11. Memory & Runtime Scaling
+
+Storing propagated `float64` (`8 B`) state arrays `R, V` of shape `(N, T, 3)` takes:
 
 $$\text{RAM}_{R,V} = 2 \times N \times T \times 3 \times 8 = 48\,N\,T\text{ bytes}$$
 
-For the v1.0 benchmark ($N = 200$, 7 days $= 604{,}800\text{ s}$, $\Delta t = 30\text{ s} \implies T = 20{,}161$):
-- **State arrays `R, V`:** $48 \times 200 \times 20{,}161 = 193{,}545{,}600\text{ B} \approx \mathbf{193.5\text{ MB}}$ (well below the $512\text{ MB}$ NFR-03 budget).
-- **Naive 4D NumPy broadcast trap (`R[:, None, :, :] - R[None, :, :, :]`):** Allocates shape `(N, N, T, 3)` in `float64`:
-
-  $$24\,N^2\,T = 24 \times 200^2 \times 20{,}161 = 19{,}354{,}560{,}000\text{ B} \approx \mathbf{19.35\text{ GB}}$$
-
-  (plus another $\approx 6.45\text{ GB}$ for Euclidean norms). This is **forbidden** in ORBITGUARD. Iterating over $t_k$ with `cKDTree` keeps screening working memory under $\sim 10\text{ MB}$. *(For $N > 1{,}000$ over 7 days, chunking the time horizon into 1-day blocks keeps peak RAM under $512\text{ MB}$.)*
-
-### 7.3 Single-Core Runtime Estimate (Laptop CPU, e.g. Apple M2 Pro)
-Propagation scales as $O(N \cdot T)$ (not $O(N^2 \cdot T)$) using compiled C++ `SatrecArray.sgp4` ($\approx 0.5\text{–}1.5\text{ }\mu\text{s}$ per satellite-epoch):
-
-| Workload | $N \times T$ propagations | `SatrecArray` time | Per-step `cKDTree` | `brentq` refinement | Peak `R, V` RAM | Total Wall-Clock |
-|---|---:|---:|---:|---:|---:|---:|
-| $N=200$, 24 h, $\Delta t=60\text{ s}$ ($T=1{,}441$) | $288{,}200$ | $0.15\text{–}0.45\text{ s}$ | $0.1\text{–}0.2\text{ s}$ | $<0.05\text{ s}$ | **$13.8\text{ MB}$** | **$< 1\text{ s}$** |
-| $N=200$, 7 d, $\Delta t=30\text{ s}$ ($T=20{,}161$) | $4{,}032{,}200$ | $2\text{–}6\text{ s}$ | $1\text{–}3\text{ s}$ | $<0.2\text{ s}$ | **$193.5\text{ MB}$** | **$3\text{–}10\text{ s}$** |
-| $N=1{,}000$, 7 d, $\Delta t=30\text{ s}$ ($T=20{,}161$) | $20{,}161{,}000$ | $10\text{–}30\text{ s}$ | $5\text{–}15\text{ s}$ | $<1\text{ s}$ | **$967.7\text{ MB}$** *(chunked: $<200\text{ MB}$)* | **$15\text{–}45\text{ s}$** |
-
-All v1.0 workloads comfortably satisfy **NFR-03** ($\le 15\text{ s}$ for $N=200$ over 7 days, $\le 2\text{ s}$ for 24 h, $< 512\text{ MB}$ peak RAM).
+- For $N = 200$ over 7 days ($\Delta t = 30\text{ s}$, $T = 20{,}161$): `R, V` is **$193.5\text{ MB}$**.
+- A naive 4D broadcast `R[:, None, :, :] - R[None, :, :, :]` would allocate **$19.35\text{ GB}$**, which is why ORBITGUARD queries `cKDTree` per epoch instead.
+- For $N = 1{,}000+$ over 7 days, `--chunk-hours 24` splits the propagation horizon into 1-day chunks, keeping peak RSS under $410\text{ MiB}$. Measured numbers are in [Validation & Benchmark Report](validation_report.md).

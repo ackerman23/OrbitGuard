@@ -127,3 +127,36 @@ export interface DistancePoint {
   dtSeconds: number;
   distanceKm: number;
 }
+
+export interface OemStateRow {
+  tMs: number;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+}
+
+export interface ParsedOem {
+  objectName: string;
+  objectId: string;
+  refFrame: string;
+  startTimeMs: number;
+  stopTimeMs: number;
+  states: OemStateRow[];
+}
+
+export interface OemOverlayState {
+  oem: ParsedOem;
+  matchedSatId: string;
+  matchedSatName: string;
+}
+
+export interface OemDivergenceTelemetry {
+  inWindow: boolean;
+  totalKm: number;
+  radialKm: number;
+  inTrackKm: number;
+  crossTrackKm: number;
+}

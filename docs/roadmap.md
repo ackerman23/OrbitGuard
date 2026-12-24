@@ -17,7 +17,7 @@ What's shipped and what I'm building next.
 
 ### Milestone M9 — `v2.1`: 3D Observatory Visuals & 10,000+ Scale
 - ~~**[#54 (`OG-30`)](https://github.com/ackerman23/OrbitGuard/issues/54)**~~ *(shipped)* — NASA Black Marble night city lights blended across the solar terminator, plus 1-orbit ECEF ground track and live horizon visibility footprint / coverage cone when a satellite is selected.
-- **[#55 (`OG-31`)](https://github.com/ackerman23/OrbitGuard/issues/55)** — Toggleable 3D RIC B-plane view, 3-sigma uncertainty / drift ellipsoid, and GP vs. operator OEM position divergence overlay.
+- ~~**[#55 (`OG-31`)](https://github.com/ackerman23/OrbitGuard/issues/55)**~~ *(shipped)* — Toggleable 3D RIC B-plane view with interactive 1σ/3σ uncertainty ellipsoid and live 2D $P_c$ estimate, plus browser CCSDS OEM loader and live GP vs. OEM divergence vector overlay on the 3D globe.
 - **[#56 (`OG-32`)](https://github.com/ackerman23/OrbitGuard/issues/56)** — Scale the web data pipeline and assets to 10,000+ satellites (regime-sharded binary/columnar OMM payloads, WebP/KTX2 Earth textures, baked skydome, Cloudflare Pages).
 
 ### Milestone M10 — Packaging: PyPI Distribution

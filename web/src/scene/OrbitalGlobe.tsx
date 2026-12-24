@@ -7,6 +7,8 @@ import type {
   ConjunctionCandidate,
   HoveredSatInfo,
   LiveTelemetry,
+  OemDivergenceTelemetry,
+  OemOverlayState,
   OrbitFrame,
 } from "../types";
 import {
@@ -17,6 +19,11 @@ import {
   sampleGroundTrack,
   sampleOrbitTrack,
 } from "../lib/orbitMath";
+import {
+  computeGpOemDivergence,
+  oemStateToScene,
+  sampleOemTrack,
+} from "../lib/oemParser";
 import {
   classifyObject,
   createMarkerTexture,
@@ -33,11 +40,13 @@ interface OrbitalGlobeProps {
   followFocus: boolean;
   selectedId: string | null;
   selectedConjunction: ConjunctionCandidate | null;
+  oemOverlay?: OemOverlayState | null;
   flyNonce: number;
   resetViewNonce: number;
   onSelectObject: (obj: CatalogObject | null) => void;
   onHoverObject?: (info: HoveredSatInfo | null) => void;
   onTelemetryUpdate: (telemetry: LiveTelemetry | null) => void;
+  onOemDivergenceUpdate?: (telemetry: OemDivergenceTelemetry | null) => void;
 }
 
 interface PropagatableSat {
@@ -139,15 +148,18 @@ export function OrbitalGlobe({
   followFocus,
   selectedId,
   selectedConjunction,
+  oemOverlay = null,
   flyNonce,
   resetViewNonce,
   onSelectObject,
   onHoverObject,
   onTelemetryUpdate,
+  onOemDivergenceUpdate,
 }: OrbitalGlobeProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const selectedIdRef = useRef<string | null>(selectedId);
   const selectedConjRef = useRef<ConjunctionCandidate | null>(selectedConjunction);
+  const oemOverlayRef = useRef<OemOverlayState | null>(oemOverlay);
   const visibleIdsRef = useRef<Set<string> | null>(visibleIds);
   const frameRef = useRef<OrbitFrame>(frame);
   const followRef = useRef<boolean>(followFocus);
@@ -156,6 +168,7 @@ export function OrbitalGlobe({
   const onSelectRef = useRef(onSelectObject);
   const onHoverRef = useRef(onHoverObject);
   const onTelemetryRef = useRef(onTelemetryUpdate);
+  const onOemDivRef = useRef(onOemDivergenceUpdate);
   const colorDirtyRef = useRef(true);
 
   if (
@@ -168,6 +181,7 @@ export function OrbitalGlobe({
 
   selectedIdRef.current = selectedId;
   selectedConjRef.current = selectedConjunction;
+  oemOverlayRef.current = oemOverlay;
   visibleIdsRef.current = visibleIds;
   frameRef.current = frame;
   followRef.current = followFocus;
@@ -176,6 +190,7 @@ export function OrbitalGlobe({
   onSelectRef.current = onSelectObject;
   onHoverRef.current = onHoverObject;
   onTelemetryRef.current = onTelemetryUpdate;
+  onOemDivRef.current = onOemDivergenceUpdate;
 
   const sats = useMemo<PropagatableSat[]>(() => {
     const list: PropagatableSat[] = [];
@@ -793,6 +808,34 @@ export function OrbitalGlobe({
     tcaMarker.visible = false;
     scene.add(tcaMarker);
 
+    // SGP4 GP vs. Special Perturbations OEM divergence overlay
+    const oemTrackGeo = new THREE.BufferGeometry();
+    const oemTrackMat = new THREE.LineBasicMaterial({
+      color: "#c084fc",
+      transparent: true,
+      opacity: 0.88,
+    });
+    const oemTrackLine = new THREE.Line(oemTrackGeo, oemTrackMat);
+    oemTrackLine.visible = false;
+    scene.add(oemTrackLine);
+
+    const oemMarkerGeo = new THREE.OctahedronGeometry(0.015, 0);
+    const oemMarkerMat = new THREE.MeshBasicMaterial({ color: "#e879f9" });
+    const oemMarker = new THREE.Mesh(oemMarkerGeo, oemMarkerMat);
+    oemMarker.visible = false;
+    scene.add(oemMarker);
+
+    const oemDivGeo = new THREE.BufferGeometry();
+    oemDivGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+    const oemDivMat = new THREE.LineBasicMaterial({
+      color: "#f43f5e",
+      transparent: true,
+      opacity: 0.95,
+    });
+    const oemDivLine = new THREE.Line(oemDivGeo, oemDivMat);
+    oemDivLine.visible = false;
+    scene.add(oemDivLine);
+
     let flyDesiredCamPos: THREE.Vector3 | null = null;
     let lastHandledFlyNonce = flyNonceRef.current;
     let lastHandledResetNonce = resetNonceRef.current;
@@ -898,6 +941,7 @@ export function OrbitalGlobe({
     let lastOrbitKeyA = "";
     let lastOrbitKeyB = "";
     let lastGroundTrackKey = "";
+    let lastOemTrackKey = "";
     let lastTcaKey = "";
     let lastTelemetryPush = 0;
     let lastSunKey = "";
@@ -1373,9 +1417,64 @@ export function OrbitalGlobe({
         }
       }
 
+      // SGP4 GP vs. OEM Special Perturbations divergence overlay
+      const curOemOverlay = oemOverlayRef.current;
+      let latestOemDiv: OemDivergenceTelemetry | null = null;
+      if (curOemOverlay) {
+        const oemKey = `${curOemOverlay.oem.objectName}:${curOemOverlay.oem.startTimeMs}:${curOemOverlay.oem.stopTimeMs}:${curFrame}`;
+        if (oemKey !== lastOemTrackKey) {
+          lastOemTrackKey = oemKey;
+          const oemPts = sampleOemTrack(curOemOverlay.oem, curFrame, 180);
+          oemTrackGeo.setAttribute("position", new THREE.BufferAttribute(oemPts, 3));
+          oemTrackGeo.computeBoundingSphere();
+          oemTrackLine.visible = oemPts.length > 0;
+        }
+        const oemPt = oemStateToScene(curOemOverlay.oem, simDate, gmst, curFrame);
+        const matchedSat = satById.get(curOemOverlay.matchedSatId) ?? null;
+        if (oemPt) {
+          oemMarker.position.set(oemPt.x, oemPt.y, oemPt.z);
+          const camDist = camera.position.distanceTo(oemMarker.position);
+          oemMarker.scale.setScalar(THREE.MathUtils.clamp(camDist * 0.42, 0.35, 2.2));
+          oemMarker.visible = true;
+          if (matchedSat) {
+            const gpPt = propagateScenePosition(matchedSat.satrec, simDate, gmst, curFrame);
+            if (gpPt) {
+              const divAttr = oemDivGeo.attributes.position as THREE.BufferAttribute;
+              divAttr.setXYZ(0, gpPt.x, gpPt.y, gpPt.z);
+              divAttr.setXYZ(1, oemPt.x, oemPt.y, oemPt.z);
+              divAttr.needsUpdate = true;
+              oemDivLine.visible = true;
+            } else {
+              oemDivLine.visible = false;
+            }
+            latestOemDiv = computeGpOemDivergence(matchedSat.satrec, curOemOverlay.oem, simDate);
+          } else {
+            oemDivLine.visible = false;
+          }
+        } else {
+          oemMarker.visible = false;
+          oemDivLine.visible = false;
+          latestOemDiv = {
+            inWindow: false,
+            totalKm: 0,
+            radialKm: 0,
+            inTrackKm: 0,
+            crossTrackKm: 0,
+          };
+        }
+      } else {
+        if (oemTrackLine.visible) {
+          oemTrackLine.visible = false;
+          lastOemTrackKey = "";
+        }
+        oemMarker.visible = false;
+        oemDivLine.visible = false;
+      }
+
       if (nowMs - lastTelemetryPush > 140) {
         lastTelemetryPush = nowMs;
         onTelemetryRef.current(!activeConj ? focusStateA : null);
+        onOemDivRef.current?.(latestOemDiv);
       }
 
       controls.update();
@@ -1437,6 +1536,12 @@ export function OrbitalGlobe({
       footprintCapMat.dispose();
       coverageConeGeo.dispose();
       coverageConeMat.dispose();
+      oemTrackGeo.dispose();
+      oemTrackMat.dispose();
+      oemMarkerGeo.dispose();
+      oemMarkerMat.dispose();
+      oemDivGeo.dispose();
+      oemDivMat.dispose();
       tcaGeo.dispose();
       tcaMat.dispose();
       renderer.dispose();

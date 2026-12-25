@@ -64,21 +64,19 @@ NORAD General Perturbations (GP / OMM) element sets are fitted using **WGS-72** 
 
 ---
 
-## 3. Stage 0 — Hoots Apogee/Perigee Shell Filter
+## 3. Stage 0 — Full Hoots (1984) 3-Filter Pre-Screening (`#83`)
 
-Before building any spatial index, I filter out pairs whose altitude shells cannot possibly get within the screening threshold (Hoots, Crawford & Roehrich, 1984).
+Before building any spatial index, I filter out pairs that cannot possibly get within the screening threshold using the full three-stage Hoots, Crawford & Roehrich (1984) cascade:
 
-From each OMM record's `MEAN_MOTION` $n_{\text{rev}}$ ($\text{rev/day}$) and `ECCENTRICITY` $e$:
+1. **Filter 1 (Perigee-Apogee Shell):** From each OMM record's `MEAN_MOTION` $n_{\text{rev}}$ ($\text{rev/day}$) and `ECCENTRICITY` $e$:
 
-$$n = n_{\text{rev}} \cdot \frac{2\pi}{86400}\quad [\text{rad/s}], \qquad a = \left(\frac{\mu_{\text{WGS72}}}{n^2}\right)^{1/3}\quad [\text{km}]$$
+   $$n = n_{\text{rev}} \cdot \frac{2\pi}{86400}\quad [\text{rad/s}], \qquad a = \left(\frac{\mu_{\text{WGS72}}}{n^2}\right)^{1/3}\quad [\text{km}], \qquad r_p = a(1 - e), \quad r_a = a(1 + e)$$
 
-$$r_p = a(1 - e), \qquad r_a = a(1 + e)\quad [\text{km}]$$
+   A pair $(A, B)$ is pruned if $\max(r_{p,A}, r_{p,B}) - \min(r_{a,A}, r_{a,B}) > D_{\text{thresh}} + \Delta r_{\text{regime}}$, where $\Delta r_{\text{regime}}$ adapts to the orbital regime (`LEO`: 50 km, `MEO`: 120 km, `GEO`: 150 km, `HEO`: 250 km). In `screening.py`, `count_hoots_surviving_pairs` counts surviving pairs in $O(N \log N)$ without allocating an $O(N^2)$ mask, and in 1-vs-all / M-vs-all mode (`primary_indices`), non-overlapping objects are pruned *before* SGP4 propagation (`propagate_subset_grid`).
 
-A pair $(A, B)$ is **pruned** if their radial bands are separated by more than $D_{\text{thresh}}$ plus a $50\text{ km}$ perturbation margin (which conservatively covers 7-day $J_2$ radial oscillations):
+2. **Filter 2 (Geometric Line-of-Nodes Distance, `hoots_geometric_distance_km`):** For non-coplanar orbits with plane normals $\hat{\mathbf{h}}_A, \hat{\mathbf{h}}_B$ and mutual line of nodes $\hat{\mathbf{K}} = (\hat{\mathbf{h}}_A \times \hat{\mathbf{h}}_B)/\sin I_R$, any close approach must occur near $\pm\hat{\mathbf{K}}$. To keep 0% false negatives over 7-day spans, I bound secular $J_2$ nodal and apsidal precession ($\dot{\Omega}, \dot{\omega}$) across the window and check the worst-case radial gap across the J2-swept true-anomaly intervals.
 
-$$\max(r_{p,A},\, r_{p,B}) - \min(r_{a,A},\, r_{a,B}) > D_{\text{thresh}} + \Delta r_{\text{pert}}, \qquad \Delta r_{\text{pert}} = 50\text{ km}$$
-
-In `screening.py`, I compute the per-object $(r_p, r_a)$ bounds in $O(N)$ and count surviving pairs in $O(N \log N)$ via sorted binary search (`count_hoots_surviving_pairs`), avoiding any $O(N^2)$ boolean matrix allocation.
+3. **Filter 3 (Node-Passage Time Filter, `hoots_time_filter_overlap`):** Computes the angular crossing half-width $\Delta u_k = \arcsin\left(\frac{D_{\text{eff}}}{r_{\min,k}\sin I_{R,\text{eff}}}\right)$ (padded for J2/drag drift), converts node crossings to time windows via Kepler's equation, and prunes pairs whose crossing windows never overlap in $[t_{\text{start}}, t_{\text{end}}]$.
 
 *Reference:* Hoots, F. R., Crawford, L. L., & Roehrich, R. L. (1984), *"An Analytic Method to Determine Future Close Approaches Between Satellites,"* Celestial Mechanics 33(2), 143–158 ([DOI: 10.1007/BF01234152](https://doi.org/10.1007/BF01234152)).
 
@@ -93,10 +91,18 @@ Any true TCA $t^* \in [t_k, t_{k+1}]$ is within $\Delta t / 2$ of at least one g
 
 $$\delta_{\text{sag}} = \frac{1}{8}\,a_{\text{rel}}\,\Delta t^2 \approx 0.12\text{ km}\;(\Delta t = 30\text{ s}), \qquad 0.50\text{ km}\;(\Delta t = 60\text{ s})$$
 
-### `cKDTree` Query Radius
-At each grid epoch $t_k$, `screening.py` queries `scipy.spatial.cKDTree` with:
+### Spatial-Hash Broad-Phase & Anisotropic Screening Volumes (`#83`)
+Instead of rebuilding a `cKDTree` at every epoch, `screening.py` uses an exact 3D integer spatial hash (`_spatial_hash_pairs`, cell size $h = R_{\text{coarse}}$, probing the 13 forward half-space neighbor cells) for all-vs-all screening, and a chunk-wide vectorized NumPy distance pass for 1-vs-all / M-vs-all (`primary_indices`, $M \le 64$).
 
-$$R_{\text{coarse}} = D_{\text{thresh}} + v_{\text{rel,max}}\frac{\Delta t}{2} + \delta_{\text{curv}}$$
+For screening volumes (`evaluate_screening_volume`), `ScreeningConfig` supports:
+- **Spherical** (default): $\|\mathbf{r}_{\text{rel}}\|_2 \le D_{\text{thresh}}$
+- **Anisotropic RIC keep-out box** (`ric_box_km = (R, I, C)`): $|\Delta R| \le R \land |\Delta I| \le I \land |\Delta C| \le C$
+- **Ellipsoidal RIC volume** (`ric_ellipsoid_km = (a, b, c)`): $(\Delta R/a)^2 + (\Delta I/b)^2 + (\Delta C/c)^2 \le 1$
+- **Mahalanobis $k\sigma$ volume** (`mahalanobis_sigma`): $\sqrt{\mathbf{r}_{\text{rel}}^\top P^{-1} \mathbf{r}_{\text{rel}}} \le k$
+
+The coarse query radius automatically expands to enclose whichever volume is active:
+
+$$R_{\text{coarse}} = D_{\text{eff}} + v_{\text{rel,max}}\frac{\Delta t}{2} + \delta_{\text{curv}}$$
 
 With $D_{\text{thresh}} = 5\text{ km}$ and $\delta_{\text{curv}} = 15\text{ km}$ ($30\times$ larger than the $0.50\text{ km}$ sagitta):
 

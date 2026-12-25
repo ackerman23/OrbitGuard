@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import logging
+import math
 import resource
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import brentq, minimize_scalar
-from scipy.spatial import cKDTree
 
 from orbitguard.models import (
     MU_WGS72_KM3_S2,
@@ -53,6 +54,7 @@ class PairEncounter:
     rel_pos_teme_km: tuple[float, float, float]
     rel_vel_teme_kms: tuple[float, float, float]
     rel_pos_ric_km: tuple[float, float, float]
+    rel_vel_ric_kms: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 def compute_ric(
@@ -101,7 +103,8 @@ def _pair_encounter_from_state(
     v_rel = state.v_b - state.v_a
     miss_km = float(np.linalg.norm(r_rel))
     rel_speed_kms = float(np.linalg.norm(v_rel))
-    ric = compute_ric(state.r_a, state.v_a, r_rel)
+    ric_pos = compute_ric(state.r_a, state.v_a, r_rel)
+    ric_vel = compute_ric(state.r_a, state.v_a, v_rel)
     return PairEncounter(
         idx_a=idx_a,
         idx_b=idx_b,
@@ -111,7 +114,8 @@ def _pair_encounter_from_state(
         relative_speed_kms=rel_speed_kms,
         rel_pos_teme_km=(float(r_rel[0]), float(r_rel[1]), float(r_rel[2])),
         rel_vel_teme_kms=(float(v_rel[0]), float(v_rel[1]), float(v_rel[2])),
-        rel_pos_ric_km=ric,
+        rel_pos_ric_km=ric_pos,
+        rel_vel_ric_kms=ric_vel,
     )
 
 
@@ -388,6 +392,373 @@ def screen_pair(
     return deduplicate_encounters(raw_hits, tol_s=dedup_tol_s)
 
 
+EARTH_RADIUS_WGS72_KM: float = 6378.135
+J2_WGS72: float = 0.001082616
+
+
+def classify_orbit_regime(r_perigee_km: float, r_apogee_km: float, eccentricity: float) -> str:
+    """Classify orbital regime as LEO, MEO, GEO, or HEO."""
+    if eccentricity >= 0.25:
+        return "HEO"
+    mean_alt = 0.5 * (r_perigee_km + r_apogee_km) - EARTH_RADIUS_WGS72_KM
+    if mean_alt < 2000.0:
+        return "LEO"
+    if 34_000.0 <= mean_alt <= 37_500.0 and eccentricity < 0.05:
+        return "GEO"
+    return "MEO"
+
+
+def regime_shell_margin_km(regime_a: str, regime_b: str, base_margin_km: float = 50.0) -> float:
+    """Return conservative apsis-shell margin (km) accounting for J2/drag/SRP by regime."""
+    regime_margins = {"LEO": 50.0, "MEO": 120.0, "GEO": 150.0, "HEO": 250.0}
+    return max(
+        base_margin_km,
+        regime_margins.get(regime_a, 50.0),
+        regime_margins.get(regime_b, 50.0),
+    )
+
+
+def adaptive_screening_params(
+    records: Sequence[OMMRecord],
+    threshold_km: float = 5.0,
+) -> tuple[float, float, float]:
+    """Compute regime-aware (coarse_step_s, v_rel_max_kms, shell_margin_km) for a catalog."""
+    if not records:
+        return (30.0, 16.0, 50.0)
+    r_p, r_a = compute_apsis_bounds(records)
+    regimes = {
+        classify_orbit_regime(float(r_p[i]), float(r_a[i]), records[i].ECCENTRICITY)
+        for i in range(len(records))
+    }
+    if "HEO" in regimes:
+        return (20.0, 22.0, max(250.0, threshold_km * 2.0))
+    if "LEO" in regimes:
+        return (30.0, 16.0, max(50.0, threshold_km * 2.0))
+    if "MEO" in regimes:
+        return (60.0, 10.0, max(120.0, threshold_km * 2.0))
+    # Pure GEO catalog
+    return (120.0, 3.5, max(150.0, threshold_km * 2.0))
+
+
+def _j2_secular_rates_rad_s(rec: OMMRecord) -> tuple[float, float]:
+    """Return secular J2 nodal and apsidal rates (Omega_dot, omega_dot) in rad/s."""
+    n_rad_s = rec.MEAN_MOTION * (2.0 * math.pi / 86400.0)
+    a_km = (MU_WGS72_KM3_S2 / (n_rad_s * n_rad_s)) ** (1.0 / 3.0)
+    p_km = a_km * (1.0 - rec.ECCENTRICITY * rec.ECCENTRICITY)
+    if p_km <= 0.0:
+        return (0.0, 0.0)
+    inc = math.radians(rec.INCLINATION)
+    cos_i = math.cos(inc)
+    factor = 1.5 * n_rad_s * J2_WGS72 * (EARTH_RADIUS_WGS72_KM / p_km) ** 2
+    omega_dot_node = -factor * cos_i
+    omega_dot_peri = 0.5 * factor * (5.0 * cos_i * cos_i - 1.0)
+    return omega_dot_node, omega_dot_peri
+
+
+def _orbit_plane_normal(inc_rad: float, raan_rad: float) -> tuple[float, float, float]:
+    sin_i = math.sin(inc_rad)
+    return (sin_i * math.sin(raan_rad), -sin_i * math.cos(raan_rad), math.cos(inc_rad))
+
+
+def _argument_of_latitude_of_node(
+    k_vec: tuple[float, float, float],
+    inc_rad: float,
+    raan_rad: float,
+) -> float:
+    """Compute argument of latitude u in [0, 2pi) of unit vector k_vec in orbital plane."""
+    cos_o = math.cos(raan_rad)
+    sin_o = math.sin(raan_rad)
+    cos_i = math.cos(inc_rad)
+    sin_i = math.sin(inc_rad)
+    # Unit vector along ascending node N and 90 deg ahead in orbital plane Q
+    nx, ny, nz = cos_o, sin_o, 0.0
+    qx, qy, qz = -sin_o * cos_i, cos_o * cos_i, sin_i
+    cos_u = k_vec[0] * nx + k_vec[1] * ny + k_vec[2] * nz
+    sin_u = k_vec[0] * qx + k_vec[1] * qy + k_vec[2] * qz
+    return math.atan2(sin_u, cos_u) % (2.0 * math.pi)
+
+
+def hoots_geometric_distance_km(
+    rec_a: OMMRecord,
+    rec_b: OMMRecord,
+    *,
+    window_days: float = 7.0,
+) -> float:
+    """Hoots (1984) Filter 2: conservative minimum orbit-path distance at mutual line of nodes.
+
+    Accounts for secular J2 precession of RAAN and argument of perigee over ``window_days``
+    so non-coplanar pruning remains strictly conservative (zero false negatives).
+    Returns 0.0 when orbits are nearly coplanar or when J2 drift could sweep the planes
+    close to coplanarity.
+    """
+    inc_a = math.radians(rec_a.INCLINATION)
+    raan_a = math.radians(rec_a.RA_OF_ASC_NODE)
+    argp_a = math.radians(rec_a.ARG_OF_PERICENTER)
+    inc_b = math.radians(rec_b.INCLINATION)
+    raan_b = math.radians(rec_b.RA_OF_ASC_NODE)
+    argp_b = math.radians(rec_b.ARG_OF_PERICENTER)
+
+    ha = _orbit_plane_normal(inc_a, raan_a)
+    hb = _orbit_plane_normal(inc_b, raan_b)
+    kx = ha[1] * hb[2] - ha[2] * hb[1]
+    ky = ha[2] * hb[0] - ha[0] * hb[2]
+    kz = ha[0] * hb[1] - ha[1] * hb[0]
+    sin_ir = math.sqrt(kx * kx + ky * ky + kz * kz)
+
+    dt_s = max(0.0, window_days) * 86400.0
+    odot_a, wdot_a = _j2_secular_rates_rad_s(rec_a)
+    odot_b, wdot_b = _j2_secular_rates_rad_s(rec_b)
+    # Conservative bound on relative plane rotation over [0, dt_s]
+    max_plane_drift = (abs(odot_a) + abs(odot_b)) * dt_s + math.radians(2.0)
+    if sin_ir <= math.sin(min(math.pi / 2.0, max_plane_drift + math.radians(5.0))):
+        return 0.0
+
+    k_unit = (kx / sin_ir, ky / sin_ir, kz / sin_ir)
+    u_a0 = _argument_of_latitude_of_node(k_unit, inc_a, raan_a)
+    u_b0 = _argument_of_latitude_of_node(k_unit, inc_b, raan_b)
+
+    a_a = rec_a.semi_major_axis_km()
+    e_a = rec_a.ECCENTRICITY
+    p_a = a_a * (1.0 - e_a * e_a)
+    a_b = rec_b.semi_major_axis_km()
+    e_b = rec_b.ECCENTRICITY
+    p_b = a_b * (1.0 - e_b * e_b)
+
+    # Conservative J2 sweep of true anomaly at the mutual node
+    dnu_a = (abs(wdot_a) + abs(odot_a) + abs(odot_b)) * dt_s + math.radians(2.0)
+    dnu_b = (abs(wdot_b) + abs(odot_a) + abs(odot_b)) * dt_s + math.radians(2.0)
+
+    def _radius_interval(
+        p_km: float, ecc: float, nu_center: float, half_sweep: float
+    ) -> tuple[float, float]:
+        if half_sweep >= math.pi:
+            return (p_km / (1.0 + ecc), p_km / (1.0 - ecc))
+        lo_nu = nu_center - half_sweep
+        hi_nu = nu_center + half_sweep
+        cos_vals = [math.cos(lo_nu), math.cos(hi_nu)]
+        # Check if 0 or pi lies inside [lo_nu, hi_nu]
+        k0 = math.ceil(lo_nu / (2.0 * math.pi))
+        if k0 * 2.0 * math.pi <= hi_nu:
+            cos_vals.append(1.0)
+        kpi = math.ceil((lo_nu - math.pi) / (2.0 * math.pi))
+        if kpi * 2.0 * math.pi + math.pi <= hi_nu:
+            cos_vals.append(-1.0)
+        r_min = p_km / (1.0 + ecc * max(cos_vals))
+        r_max = p_km / (1.0 + ecc * min(cos_vals))
+        return (r_min, r_max)
+
+    min_sep = float("inf")
+    for offset in (0.0, math.pi):
+        nu_a = (u_a0 + offset - argp_a) % (2.0 * math.pi)
+        nu_b = (u_b0 + offset - argp_b) % (2.0 * math.pi)
+        ra_min, ra_max = _radius_interval(p_a, e_a, nu_a, dnu_a)
+        rb_min, rb_max = _radius_interval(p_b, e_b, nu_b, dnu_b)
+        gap = max(0.0, max(ra_min, rb_min) - min(ra_max, rb_max))
+        # Project radial separation by sin(I_R - drift) for minimum 3D line-of-nodes distance
+        sin_eff = max(0.0, sin_ir - max_plane_drift)
+        # At the exact node, separation is radial gap; away from node it grows as r*sin_eff
+        min_sep = min(min_sep, gap * max(sin_eff, 0.25))
+    return float(min_sep)
+
+
+def _true_to_mean_anomaly(nu: float, ecc: float) -> float:
+    """Convert true anomaly nu (rad) to mean anomaly M (rad) in [0, 2pi)."""
+    half_nu = 0.5 * nu
+    e_anom = 2.0 * math.atan2(
+        math.sqrt(max(0.0, 1.0 - ecc)) * math.sin(half_nu),
+        math.sqrt(1.0 + ecc) * math.cos(half_nu),
+    )
+    return (e_anom - ecc * math.sin(e_anom)) % (2.0 * math.pi)
+
+
+def hoots_time_filter_overlap(
+    rec_a: OMMRecord,
+    rec_b: OMMRecord,
+    t_start: datetime,
+    t_end: datetime,
+    threshold_km: float,
+    *,
+    geom_margin_km: float = 50.0,
+) -> bool:
+    """Hoots (1984) Filter 3: return True if node-passage time windows overlap in [t_start, t_end].
+
+    Conservatively returns True for near-coplanar pairs, high-eccentricity orbits (e >= 0.25),
+    or when secular drift widens the angular crossing window past pi/2.
+    """
+    if rec_a.ECCENTRICITY >= 0.25 or rec_b.ECCENTRICITY >= 0.25:
+        return True
+    inc_a = math.radians(rec_a.INCLINATION)
+    raan_a = math.radians(rec_a.RA_OF_ASC_NODE)
+    argp_a = math.radians(rec_a.ARG_OF_PERICENTER)
+    inc_b = math.radians(rec_b.INCLINATION)
+    raan_b = math.radians(rec_b.RA_OF_ASC_NODE)
+    argp_b = math.radians(rec_b.ARG_OF_PERICENTER)
+
+    ha = _orbit_plane_normal(inc_a, raan_a)
+    hb = _orbit_plane_normal(inc_b, raan_b)
+    kx = ha[1] * hb[2] - ha[2] * hb[1]
+    ky = ha[2] * hb[0] - ha[0] * hb[2]
+    kz = ha[0] * hb[1] - ha[1] * hb[0]
+    sin_ir = math.sqrt(kx * kx + ky * ky + kz * kz)
+
+    duration_s = max(0.0, (t_end - t_start).total_seconds())
+    odot_a, wdot_a = _j2_secular_rates_rad_s(rec_a)
+    odot_b, wdot_b = _j2_secular_rates_rad_s(rec_b)
+    max_plane_drift = (abs(odot_a) + abs(odot_b)) * duration_s + math.radians(2.0)
+    sin_eff = sin_ir - max_plane_drift
+    if sin_eff <= math.sin(math.radians(10.0)):
+        return True
+
+    k_unit = (kx / sin_ir, ky / sin_ir, kz / sin_ir)
+    u_a0 = _argument_of_latitude_of_node(k_unit, inc_a, raan_a)
+    u_b0 = _argument_of_latitude_of_node(k_unit, inc_b, raan_b)
+
+    n_a = rec_a.MEAN_MOTION * (2.0 * math.pi / 86400.0)
+    n_b = rec_b.MEAN_MOTION * (2.0 * math.pi / 86400.0)
+    r_min_a = rec_a.semi_major_axis_km() * (1.0 - rec_a.ECCENTRICITY)
+    r_min_b = rec_b.semi_major_axis_km() * (1.0 - rec_b.ECCENTRICITY)
+    d_eff = threshold_km + geom_margin_km
+
+    # Angular half-width around each mutual node + conservative J2/drag padding
+    ratio_a = d_eff / max(1.0, r_min_a * sin_eff)
+    ratio_b = d_eff / max(1.0, r_min_b * sin_eff)
+    if ratio_a >= 0.85 or ratio_b >= 0.85:
+        return True
+
+    du_a = math.asin(ratio_a) + (abs(wdot_a) + abs(odot_a) + abs(odot_b)) * duration_s + 0.05
+    du_b = math.asin(ratio_b) + (abs(wdot_b) + abs(odot_a) + abs(odot_b)) * duration_s + 0.05
+    if du_a >= 0.5 * math.pi or du_b >= 0.5 * math.pi:
+        return True
+
+    dt_a = du_a / n_a + 120.0
+    dt_b = du_b / n_b + 120.0
+    period_a = 2.0 * math.pi / n_a
+    period_b = 2.0 * math.pi / n_b
+
+    m_a0 = (math.radians(rec_a.MEAN_ANOMALY) + n_a * (t_start - rec_a.EPOCH).total_seconds()) % (
+        2.0 * math.pi
+    )
+    m_b0 = (math.radians(rec_b.MEAN_ANOMALY) + n_b * (t_start - rec_b.EPOCH).total_seconds()) % (
+        2.0 * math.pi
+    )
+
+    def _node_windows(
+        u_node: float,
+        argp: float,
+        ecc: float,
+        m0: float,
+        n_rad_s: float,
+        period_s: float,
+        half_w: float,
+    ) -> list[tuple[float, float]]:
+        nu = (u_node - argp) % (2.0 * math.pi)
+        m_node = _true_to_mean_anomaly(nu, ecc)
+        first_t = ((m_node - m0) % (2.0 * math.pi)) / n_rad_s
+        if first_t - half_w > period_s:
+            first_t -= period_s
+        windows: list[tuple[float, float]] = []
+        t_c = first_t
+        if t_c - period_s + half_w >= 0.0:
+            windows.append(
+                (max(0.0, t_c - period_s - half_w), min(duration_s, t_c - period_s + half_w))
+            )
+        while t_c - half_w <= duration_s:
+            windows.append((max(0.0, t_c - half_w), min(duration_s, t_c + half_w)))
+            t_c += period_s
+        return windows
+
+    for offset in (0.0, math.pi):
+        win_a = _node_windows(u_a0 + offset, argp_a, rec_a.ECCENTRICITY, m_a0, n_a, period_a, dt_a)
+        win_b = _node_windows(u_b0 + offset, argp_b, rec_b.ECCENTRICITY, m_b0, n_b, period_b, dt_b)
+        i, j = 0, 0
+        while i < len(win_a) and j < len(win_b):
+            if win_a[i][0] <= win_b[j][1] and win_b[j][0] <= win_a[i][1]:
+                return True
+            if win_a[i][1] < win_b[j][1]:
+                i += 1
+            else:
+                j += 1
+    return False
+
+
+def hoots_three_filter_pairs(
+    records: Sequence[OMMRecord],
+    candidate_pairs: Sequence[tuple[int, int]],
+    t_start: datetime,
+    t_end: datetime,
+    threshold_km: float,
+    *,
+    shell_margin_km: float = 50.0,
+) -> list[tuple[int, int]]:
+    """Apply full Hoots (1984) 3-filter (apsis -> geometric -> time) to candidate index pairs."""
+    if not candidate_pairs:
+        return []
+    r_p, r_a = compute_apsis_bounds(records)
+    regimes = [
+        classify_orbit_regime(float(r_p[i]), float(r_a[i]), records[i].ECCENTRICITY)
+        for i in range(len(records))
+    ]
+    window_days = max(0.0, (t_end - t_start).total_seconds() / 86400.0)
+    surviving: list[tuple[int, int]] = []
+    for idx_a, idx_b in candidate_pairs:
+        margin = regime_shell_margin_km(regimes[idx_a], regimes[idx_b], shell_margin_km)
+        # Filter 1: Perigee-Apogee shell
+        if max(float(r_p[idx_a]), float(r_p[idx_b])) - min(float(r_a[idx_a]), float(r_a[idx_b])) > (
+            threshold_km + margin
+        ):
+            continue
+        # Filter 2: Geometric line-of-nodes distance
+        if (
+            hoots_geometric_distance_km(records[idx_a], records[idx_b], window_days=window_days)
+            > threshold_km + margin
+        ):
+            continue
+        # Filter 3: Node-passage time-window overlap
+        if not hoots_time_filter_overlap(
+            records[idx_a],
+            records[idx_b],
+            t_start,
+            t_end,
+            threshold_km,
+            geom_margin_km=margin,
+        ):
+            continue
+        surviving.append((idx_a, idx_b))
+    return surviving
+
+
+def evaluate_screening_volume(
+    enc: PairEncounter,
+    config: ScreeningConfig,
+    *,
+    cov_teme_km2: FloatArray | None = None,
+) -> bool:
+    """Return True if encounter falls inside the configured screening volume.
+
+    Supports spherical ``threshold_km``, anisotropic ``ric_box_km`` keep-out box,
+    ``ric_ellipsoid_km`` ellipsoid, and ``mahalanobis_sigma`` k-sigma volume.
+    """
+    if config.mahalanobis_sigma is not None and cov_teme_km2 is not None:
+        r_vec = np.asarray(enc.rel_pos_teme_km, dtype=np.float64)
+        p_sym = 0.5 * (cov_teme_km2 + cov_teme_km2.T)
+        try:
+            sol = np.linalg.solve(p_sym, r_vec)
+            d_m_sq = float(np.dot(r_vec, sol))
+            if d_m_sq >= 0.0:
+                return d_m_sq <= config.mahalanobis_sigma * config.mahalanobis_sigma
+        except np.linalg.LinAlgError:
+            pass
+    if config.ric_box_km is not None:
+        rx, ix, cx = config.ric_box_km
+        dr, di, dc = enc.rel_pos_ric_km
+        return abs(dr) <= rx and abs(di) <= ix and abs(dc) <= cx
+    if config.ric_ellipsoid_km is not None:
+        rx, ix, cx = config.ric_ellipsoid_km
+        dr, di, dc = enc.rel_pos_ric_km
+        return (dr / rx) ** 2 + (di / ix) ** 2 + (dc / cx) ** 2 <= 1.0
+    return enc.miss_distance_km <= config.threshold_km
+
+
 def compute_apsis_bounds(records: Sequence[OMMRecord]) -> tuple[FloatArray, FloatArray]:
     """Compute perigee and apogee radii (km) from OMM mean motion & eccentricity."""
     if not records:
@@ -500,6 +871,124 @@ def count_hoots_surviving_pairs(
     return total_pairs - pruned_pairs
 
 
+_HASH_BIAS: int = 1 << 20
+_HASH_STRIDE_Y: int = 1 << 21
+_HASH_STRIDE_X: int = 1 << 42
+_FORWARD_NEIGHBOR_DELTAS: tuple[int, ...] = tuple(
+    dx * _HASH_STRIDE_X + dy * _HASH_STRIDE_Y + dz
+    for dx in (-1, 0, 1)
+    for dy in (-1, 0, 1)
+    for dz in (-1, 0, 1)
+    if (dx, dy, dz) > (0, 0, 0)
+)
+
+
+def _spatial_hash_pairs(positions: FloatArray, r_coarse_km: float) -> IntPArray:
+    """Exact 3D spatial-hash broad-phase returning unordered local pairs with ||r_i - r_j|| <= r."""
+    n = positions.shape[0]
+    if n < 2:
+        return np.empty((0, 2), dtype=np.intp)
+
+    r2 = r_coarse_km * r_coarse_km
+    cell_size = max(r_coarse_km, 1e-6)
+    coords = np.floor(positions / cell_size).astype(np.int64)
+    # Guard against extreme outlier coordinates exceeding 21-bit packed key range
+    if np.any(np.abs(coords) >= _HASH_BIAS - 2):
+        # Fallback to direct pairwise check for tiny sets or clamp-safe dict hashing
+        buckets: dict[tuple[int, int, int], list[int]] = {}
+        for idx in range(n):
+            key_t = (int(coords[idx, 0]), int(coords[idx, 1]), int(coords[idx, 2]))
+            buckets.setdefault(key_t, []).append(idx)
+        cand_a_fb: list[int] = []
+        cand_b_fb: list[int] = []
+        for (cx, cy, cz), members in buckets.items():
+            m = len(members)
+            for i in range(m):
+                for j in range(i + 1, m):
+                    cand_a_fb.append(members[i])
+                    cand_b_fb.append(members[j])
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        if (dx, dy, dz) <= (0, 0, 0):
+                            continue
+                        nbs = buckets.get((cx + dx, cy + dy, cz + dz))
+                        if nbs is not None:
+                            for a_i in members:
+                                for b_i in nbs:
+                                    cand_a_fb.append(a_i)
+                                    cand_b_fb.append(b_i)
+        if not cand_a_fb:
+            return np.empty((0, 2), dtype=np.intp)
+        ia = np.asarray(cand_a_fb, dtype=np.intp)
+        ib = np.asarray(cand_b_fb, dtype=np.intp)
+        diff = positions[ib] - positions[ia]
+        keep = np.einsum("ij,ij->i", diff, diff) <= r2
+        ia, ib = ia[keep], ib[keep]
+        if len(ia) == 0:
+            return np.empty((0, 2), dtype=np.intp)
+        return np.column_stack((np.minimum(ia, ib), np.maximum(ia, ib)))
+
+    keys = (
+        (coords[:, 0] + _HASH_BIAS) * _HASH_STRIDE_X
+        + (coords[:, 1] + _HASH_BIAS) * _HASH_STRIDE_Y
+        + (coords[:, 2] + _HASH_BIAS)
+    )
+    order = np.argsort(keys, kind="mergesort")
+    sorted_keys = keys[order]
+    uniq_keys, starts, counts = np.unique(sorted_keys, return_index=True, return_counts=True)
+    n_cells = len(uniq_keys)
+
+    pair_a_parts: list[IntPArray] = []
+    pair_b_parts: list[IntPArray] = []
+
+    # 1. Intra-cell pairs
+    multi_cells = np.flatnonzero(counts >= 2)
+    for c_idx in multi_cells:
+        s = int(starts[c_idx])
+        cnt = int(counts[c_idx])
+        cell_members = order[s : s + cnt]
+        ii, jj = np.triu_indices(cnt, k=1)
+        pair_a_parts.append(cell_members[ii])
+        pair_b_parts.append(cell_members[jj])
+
+    # 2. Forward half-space neighbor cell pairs (13 offsets)
+    for delta in _FORWARD_NEIGHBOR_DELTAS:
+        target_keys = uniq_keys + delta
+        pos = np.searchsorted(uniq_keys, target_keys)
+        valid = pos < n_cells
+        if not np.any(valid):
+            continue
+        v_src = np.flatnonzero(valid)
+        v_dst = pos[v_src]
+        match = uniq_keys[v_dst] == target_keys[v_src]
+        if not np.any(match):
+            continue
+        for src_c, dst_c in zip(v_src[match], v_dst[match], strict=True):
+            s1, c1 = int(starts[src_c]), int(counts[src_c])
+            s2, c2 = int(starts[dst_c]), int(counts[dst_c])
+            m1 = order[s1 : s1 + c1]
+            m2 = order[s2 : s2 + c2]
+            pair_a_parts.append(np.repeat(m1, c2))
+            pair_b_parts.append(np.tile(m2, c1))
+
+    if not pair_a_parts:
+        return np.empty((0, 2), dtype=np.intp)
+
+    ia = np.concatenate(pair_a_parts)
+    ib = np.concatenate(pair_b_parts)
+    diff = positions[ib] - positions[ia]
+    dist2 = np.einsum("ij,ij->i", diff, diff)
+    keep = dist2 <= r2
+    ia = ia[keep]
+    ib = ib[keep]
+    if len(ia) == 0:
+        return np.empty((0, 2), dtype=np.intp)
+    lo = np.minimum(ia, ib)
+    hi = np.maximum(ia, ib)
+    return np.column_stack((lo, hi))
+
+
 def _query_epoch_pairs(
     grid: GridState,
     epoch_idx: int,
@@ -507,7 +996,7 @@ def _query_epoch_pairs(
     hoots_bounds: tuple[FloatArray, FloatArray, float] | None,
     primary_mask: NDArray[np.bool_] | None = None,
 ) -> IntPArray:
-    """Run Stage 1 cKDTree spatial query at epoch_idx, skipping errored/NaN states."""
+    """Run Stage 1 spatial-hash broad-phase query at epoch_idx, skipping errored/NaN states."""
     err_k = grid.errors[:, epoch_idx]
     has_errors = bool(np.any(err_k != 0))
     if has_errors:
@@ -519,42 +1008,38 @@ def _query_epoch_pairs(
         valid_idx = np.arange(grid.r.shape[0], dtype=np.intp)
         positions = grid.r[:, epoch_idx, :]
 
-    tree = cKDTree(positions)
     if primary_mask is not None:
         valid_primaries = np.flatnonzero(primary_mask[valid_idx])
         if len(valid_primaries) == 0:
             return np.empty((0, 2), dtype=np.intp)
-        neighbors_list = tree.query_ball_point(positions[valid_primaries], r=r_coarse_km)
-        pair_a: list[int] = []
-        pair_b: list[int] = []
-        for p_local, nbs in zip(valid_primaries, neighbors_list, strict=True):
+        r2 = r_coarse_km * r_coarse_km
+        pair_a_list: list[IntPArray] = []
+        pair_b_list: list[IntPArray] = []
+        for p_local in valid_primaries:
+            diff = positions - positions[p_local]
+            dist2 = np.einsum("ij,ij->i", diff, diff)
+            nbs = np.flatnonzero(dist2 <= r2)
+            nbs = nbs[nbs != p_local]
+            if len(nbs) == 0:
+                continue
             g_p = int(valid_idx[p_local])
-            for nb_local in nbs:
-                g_nb = int(valid_idx[nb_local])
-                if g_p == g_nb:
-                    continue
-                if g_p < g_nb:
-                    pair_a.append(g_p)
-                    pair_b.append(g_nb)
-                else:
-                    pair_a.append(g_nb)
-                    pair_b.append(g_p)
-        if not pair_a:
+            g_nbs = valid_idx[nbs]
+            p_arr = np.full(len(g_nbs), g_p, dtype=np.intp)
+            pair_a_list.append(np.minimum(p_arr, g_nbs))
+            pair_b_list.append(np.maximum(p_arr, g_nbs))
+        if not pair_a_list:
             return np.empty((0, 2), dtype=np.intp)
         pairs: IntPArray = np.unique(
-            np.column_stack((np.asarray(pair_a, dtype=np.intp), np.asarray(pair_b, dtype=np.intp))),
+            np.column_stack((np.concatenate(pair_a_list), np.concatenate(pair_b_list))),
             axis=0,
         )
     else:
-        local_pairs = np.asarray(
-            tree.query_pairs(r=r_coarse_km, output_type="ndarray"),
-            dtype=np.intp,
-        )
+        local_pairs = _spatial_hash_pairs(positions, r_coarse_km)
         if len(local_pairs) == 0:
             return np.empty((0, 2), dtype=np.intp)
-        raw_pairs = valid_idx[local_pairs] if has_errors else local_pairs
-        lo = np.minimum(raw_pairs[:, 0], raw_pairs[:, 1])
-        hi = np.maximum(raw_pairs[:, 0], raw_pairs[:, 1])
+        pairs = valid_idx[local_pairs] if has_errors else local_pairs
+        lo = np.minimum(pairs[:, 0], pairs[:, 1])
+        hi = np.maximum(pairs[:, 0], pairs[:, 1])
         pairs = np.column_stack((lo, hi))
 
     if hoots_bounds is not None:
@@ -572,7 +1057,7 @@ def _resolve_chunk_hours(
     coarse_step_s: float,
     chunk_hours: float | None,
     *,
-    target_grid_bytes: int = 240_000_000,
+    target_grid_bytes: int = 120_000_000,
 ) -> float | None:
     """Return explicit chunk_hours, or auto-chunk large catalogs to bound GridState RAM."""
     if chunk_hours is not None:
@@ -599,6 +1084,35 @@ def _chunk_slices(n_epochs: int, max_steps_per_chunk: int) -> list[tuple[int, in
     return slices
 
 
+def _refine_interval_task(
+    args: tuple[
+        _CountingPropagator,
+        int,
+        int,
+        datetime,
+        float,
+        float,
+        float,
+        float,
+        PairState,
+        PairState,
+    ],
+) -> PairEncounter | None:
+    prop, idx_a, idx_b, t0, t_l, t_r, xtol, thresh, st_l, st_r = args
+    return refine_interval(
+        prop,
+        idx_a,
+        idx_b,
+        t0,
+        t_l,
+        t_r,
+        xtol=xtol,
+        threshold_km=thresh,
+        state_left=st_l,
+        state_right=st_r,
+    )
+
+
 def screen_catalog(
     propagator: Propagator,
     config: ScreeningConfig,
@@ -608,13 +1122,15 @@ def screen_catalog(
     xtol: float = 1e-4,
     dedup_tol_s: float = 1e-2,
     chunk_hours: float | None = None,
+    max_workers: int = 1,
 ) -> ScreeningResult:
-    """Screen object pairs in propagator using Stage 0 Hoots, Stage 1 cKDTree, Stage 2 TCA.
+    """Screen object pairs in propagator using Stage 0 Hoots, Stage 1 spatial-hash, Stage 2 TCA.
 
     Pass ``primary_indices`` to run 1-to-many / M-to-N screening (only pairs involving at
-    least one primary object are evaluated against the full catalog). Pass ``chunk_hours``
-    (e.g. ``24.0``) to propagate and screen in overlapping time chunks; catalogs with
-    ``N >= 2,000`` auto-chunk to keep grid RAM under ~240 MB.
+    least one primary object are evaluated against the full catalog; Hoots-pruned non-primaries
+    are skipped before SGP4 propagation). Pass ``chunk_hours`` (e.g. ``24.0``) to propagate and
+    screen in overlapping time chunks; catalogs with ``N >= 2,000`` auto-chunk to keep grid RAM
+    under ~240 MB. Pass ``max_workers > 1`` to parallelize Stage 2 ``brentq`` refinement.
     """
     t_wall_start = time.perf_counter()
     n_obj = propagator.num_objects
@@ -624,8 +1140,12 @@ def screen_catalog(
     if chunk_hours is not None and chunk_hours <= 0.0:
         msg = f"chunk_hours must be strictly positive, got {chunk_hours}"
         raise ValueError(msg)
+    if max_workers < 1:
+        msg = f"max_workers must be >= 1, got {max_workers}"
+        raise ValueError(msg)
 
     primary_mask: NDArray[np.bool_] | None = None
+    unique_primaries: list[int] = []
     if primary_indices is not None:
         primary_mask = np.zeros(n_obj, dtype=bool)
         for p_idx in primary_indices:
@@ -633,14 +1153,16 @@ def screen_catalog(
                 msg = f"primary_indices entry {p_idx} out of bounds for {n_obj} objects"
                 raise ValueError(msg)
             primary_mask[p_idx] = True
+        unique_primaries = [int(i) for i in np.flatnonzero(primary_mask)]
 
     offsets_s = build_time_grid(config)
     n_epochs = len(offsets_s)
     total_pairs = n_obj * (n_obj - 1) // 2
+    eff_thresh = config.effective_threshold_km
 
     if records is not None and n_obj >= 2:
         r_p, r_a = compute_apsis_bounds(records)
-        hoots_margin = config.threshold_km + config.shell_margin_km
+        hoots_margin = eff_thresh + config.shell_margin_km
         hoots_bounds: tuple[FloatArray, FloatArray, float] | None = (r_p, r_a, hoots_margin)
         hoots_surviving = count_hoots_surviving_pairs(r_p, r_a, hoots_margin)
         hoots_pruned = total_pairs - hoots_surviving
@@ -649,7 +1171,7 @@ def screen_catalog(
         hoots_surviving = total_pairs
         hoots_pruned = 0
 
-    if n_obj < 2 or hoots_surviving == 0:
+    if n_obj < 2 or hoots_surviving == 0 or (primary_mask is not None and not unique_primaries):
         grid = propagator.propagate_grid(config.t_start, offsets_s)
         errored_states = int(np.count_nonzero(grid.errors != 0))
         grid_props = n_obj * n_epochs
@@ -673,7 +1195,25 @@ def screen_catalog(
             ),
         )
 
-    effective_chunk_hours = _resolve_chunk_hours(n_obj, config.coarse_step_s, chunk_hours)
+    # In M-vs-all mode, prune objects that cannot overlap ANY primary's Hoots shell BEFORE SGP4.
+    subset_prop_fn = getattr(propagator, "propagate_subset_grid", None)
+    active_global_idx: IntPArray | None = None
+    active_primary_local: list[int] = []
+    if primary_mask is not None and hoots_bounds is not None and callable(subset_prop_fn):
+        r_p_all, r_a_all, h_margin = hoots_bounds
+        keep_obj = primary_mask.copy()
+        for p_idx in unique_primaries:
+            overlaps_p = (
+                np.maximum(r_p_all, r_p_all[p_idx]) - np.minimum(r_a_all, r_a_all[p_idx])
+            ) <= h_margin
+            keep_obj |= overlaps_p
+        active_global_idx = np.flatnonzero(keep_obj)
+        active_primary_local = [int(i) for i in np.flatnonzero(primary_mask[active_global_idx])]
+        n_prop_obj = len(active_global_idx)
+    else:
+        n_prop_obj = n_obj
+
+    effective_chunk_hours = _resolve_chunk_hours(n_prop_obj, config.coarse_step_s, chunk_hours)
     if effective_chunk_hours is not None:
         max_steps = max(1, round((effective_chunk_hours * 3600.0) / config.coarse_step_s))
         chunks = _chunk_slices(n_epochs, max_steps)
@@ -681,111 +1221,239 @@ def screen_catalog(
         chunks = [(0, n_epochs)]
 
     r_coarse = config.coarse_radius_km
-    thresh = config.threshold_km
+    r_coarse_sq = r_coarse * r_coarse
     counting_prop = _CountingPropagator(propagator)
+    cov_fn = getattr(propagator, "covariance_teme_at", None)
     raw_hits: list[PairEncounter] = []
     total_errored_states = 0
     total_grid_props = 0
     total_flagged_intervals = 0
 
+    use_vectorized_primary_chunk = primary_mask is not None and len(unique_primaries) <= 64
+
     for chunk_idx, (c_start, c_end) in enumerate(chunks):
         chunk_offsets = offsets_s[c_start:c_end]
         chunk_len = len(chunk_offsets)
-        grid = propagator.propagate_grid(config.t_start, chunk_offsets)
+        if active_global_idx is not None and callable(subset_prop_fn):
+            grid = subset_prop_fn(active_global_idx, config.t_start, chunk_offsets)
+            local_to_global = active_global_idx
+            primaries_local = active_primary_local
+        else:
+            grid = propagator.propagate_grid(config.t_start, chunk_offsets)
+            local_to_global = np.arange(n_obj, dtype=np.intp)
+            primaries_local = unique_primaries
+
         total_errored_states += int(np.count_nonzero(grid.errors != 0))
-        total_grid_props += n_obj * chunk_len
+        total_grid_props += len(local_to_global) * chunk_len
 
-        flagged_intervals: set[tuple[int, int, int]] = set()
-        pairs_first = np.empty((0, 2), dtype=np.intp)
-        pairs_last = np.empty((0, 2), dtype=np.intp)
+        flagged_local_intervals: set[tuple[int, int, int]] = set()
+        pairs_first_local: list[tuple[int, int]] = []
+        pairs_last_local: list[tuple[int, int]] = []
 
-        for k in range(chunk_len):
-            pairs_k = _query_epoch_pairs(grid, k, r_coarse, hoots_bounds, primary_mask)
-            if chunk_idx == 0 and k == 0:
-                pairs_first = pairs_k
-            if chunk_idx == len(chunks) - 1 and k == chunk_len - 1:
-                pairs_last = pairs_k
+        if use_vectorized_primary_chunk:
+            # Vectorized chunk-wide distance check against each primary (zero cKDTree rebuilds)
+            r_grid_all = grid.r  # (N_sub, T_chunk, 3)
+            err_all = grid.errors  # (N_sub, T_chunk)
+            valid_all = err_all == 0
+            for p_loc in primaries_local:
+                p_valid = valid_all[p_loc]
+                if not np.any(p_valid):
+                    continue
+                rp0 = r_grid_all[p_loc, :, 0]
+                rp1 = r_grid_all[p_loc, :, 1]
+                rp2 = r_grid_all[p_loc, :, 2]
+                dist2 = (r_grid_all[:, :, 0] - rp0) ** 2
+                dist2 += (r_grid_all[:, :, 1] - rp1) ** 2
+                dist2 += (r_grid_all[:, :, 2] - rp2) ** 2
+                hit_mask = (dist2 <= r_coarse_sq) & valid_all & p_valid[None, :]
+                hit_mask[p_loc, :] = False
+                obj_hits, k_hits = np.nonzero(hit_mask)
+                if len(obj_hits) == 0:
+                    continue
+                if hoots_bounds is not None:
+                    r_p_h, r_a_h, h_m = hoots_bounds
+                    g_p = int(local_to_global[p_loc])
+                    g_o = local_to_global[obj_hits]
+                    h_keep = (
+                        np.maximum(r_p_h[g_p], r_p_h[g_o]) - np.minimum(r_a_h[g_p], r_a_h[g_o])
+                    ) <= h_m
+                    obj_hits = obj_hits[h_keep]
+                    k_hits = k_hits[h_keep]
+                for o_raw, k_raw in zip(obj_hits.tolist(), k_hits.tolist(), strict=True):
+                    la, lb = (
+                        (p_loc, o_raw)
+                        if local_to_global[p_loc] < local_to_global[o_raw]
+                        else (o_raw, p_loc)
+                    )
+                    if chunk_idx == 0 and k_raw == 0:
+                        pairs_first_local.append((la, lb))
+                    if chunk_idx == len(chunks) - 1 and k_raw == chunk_len - 1:
+                        pairs_last_local.append((la, lb))
+                    if k_raw > 0 and err_all[la, k_raw - 1] == 0 and err_all[lb, k_raw - 1] == 0:
+                        flagged_local_intervals.add((la, lb, k_raw - 1))
+                    if (
+                        k_raw < chunk_len - 1
+                        and err_all[la, k_raw + 1] == 0
+                        and err_all[lb, k_raw + 1] == 0
+                    ):
+                        flagged_local_intervals.add((la, lb, k_raw))
+        else:
+            local_primary_mask = primary_mask[local_to_global] if primary_mask is not None else None
+            local_hoots = (
+                (
+                    hoots_bounds[0][local_to_global],
+                    hoots_bounds[1][local_to_global],
+                    hoots_bounds[2],
+                )
+                if hoots_bounds is not None
+                else None
+            )
+            for k in range(chunk_len):
+                pairs_k = _query_epoch_pairs(grid, k, r_coarse, local_hoots, local_primary_mask)
+                if chunk_idx == 0 and k == 0:
+                    pairs_first_local = [(int(a), int(b)) for a, b in pairs_k]
+                if chunk_idx == len(chunks) - 1 and k == chunk_len - 1:
+                    pairs_last_local = [(int(a), int(b)) for a, b in pairs_k]
 
-            for idx_a_raw, idx_b_raw in pairs_k:
-                idx_a = int(idx_a_raw)
-                idx_b = int(idx_b_raw)
-                if k > 0 and grid.errors[idx_a, k - 1] == 0 and grid.errors[idx_b, k - 1] == 0:
-                    flagged_intervals.add((idx_a, idx_b, k - 1))
-                if (
-                    k < chunk_len - 1
-                    and grid.errors[idx_a, k + 1] == 0
-                    and grid.errors[idx_b, k + 1] == 0
-                ):
-                    flagged_intervals.add((idx_a, idx_b, k))
+                for idx_a_raw, idx_b_raw in pairs_k:
+                    la = int(idx_a_raw)
+                    lb = int(idx_b_raw)
+                    if k > 0 and grid.errors[la, k - 1] == 0 and grid.errors[lb, k - 1] == 0:
+                        flagged_local_intervals.add((la, lb, k - 1))
+                    if (
+                        k < chunk_len - 1
+                        and grid.errors[la, k + 1] == 0
+                        and grid.errors[lb, k + 1] == 0
+                    ):
+                        flagged_local_intervals.add((la, lb, k))
 
-        total_flagged_intervals += len(flagged_intervals)
+        total_flagged_intervals += len(flagged_local_intervals)
         r_grid = grid.r
         v_grid = grid.v
-        for idx_a, idx_b, k in sorted(flagged_intervals):
-            t_l = float(chunk_offsets[k])
-            t_r = float(chunk_offsets[k + 1])
-            if t_r - t_l <= 300.0:
-                dr_l = r_grid[idx_b, k] - r_grid[idx_a, k]
-                dv_l = v_grid[idx_b, k] - v_grid[idx_a, k]
-                f_l = float(dr_l[0] * dv_l[0] + dr_l[1] * dv_l[1] + dr_l[2] * dv_l[2])
-                dr_r = r_grid[idx_b, k + 1] - r_grid[idx_a, k + 1]
-                dv_r = v_grid[idx_b, k + 1] - v_grid[idx_a, k + 1]
-                f_r = float(dr_r[0] * dv_r[0] + dr_r[1] * dv_r[1] + dr_r[2] * dv_r[2])
-                if (f_l < -1e-8 and f_r < -1e-8) or (f_l > 1e-8 and f_r > 1e-8):
-                    continue
-                if f_l > 1e-8 and f_r < -1e-8:
-                    continue
 
-            enc = refine_interval(
-                counting_prop,
-                idx_a,
-                idx_b,
-                config.t_start,
-                t_l,
-                t_r,
-                xtol=xtol,
-                threshold_km=thresh,
-                state_left=_pair_state_from_grid(grid, idx_a, idx_b, k),
-                state_right=_pair_state_from_grid(grid, idx_a, idx_b, k + 1),
+        # Vectorized endpoint range-rate filter before launching brentq tasks
+        sorted_flagged = sorted(flagged_local_intervals)
+        refine_tasks: list[
+            tuple[
+                _CountingPropagator,
+                int,
+                int,
+                datetime,
+                float,
+                float,
+                float,
+                float,
+                PairState,
+                PairState,
+            ]
+        ] = []
+        if sorted_flagged:
+            arr_flag = np.asarray(sorted_flagged, dtype=np.intp)
+            la_arr = arr_flag[:, 0]
+            lb_arr = arr_flag[:, 1]
+            k_arr = arr_flag[:, 2]
+            dt_arr = chunk_offsets[k_arr + 1] - chunk_offsets[k_arr]
+            dr_l_arr = r_grid[lb_arr, k_arr] - r_grid[la_arr, k_arr]
+            dv_l_arr = v_grid[lb_arr, k_arr] - v_grid[la_arr, k_arr]
+            f_l_arr = np.einsum("ij,ij->i", dr_l_arr, dv_l_arr)
+            dr_r_arr = r_grid[lb_arr, k_arr + 1] - r_grid[la_arr, k_arr + 1]
+            dv_r_arr = v_grid[lb_arr, k_arr + 1] - v_grid[la_arr, k_arr + 1]
+            f_r_arr = np.einsum("ij,ij->i", dr_r_arr, dv_r_arr)
+
+            skip_mask = (dt_arr <= 300.0) & (
+                ((f_l_arr < -1e-8) & (f_r_arr < -1e-8))
+                | ((f_l_arr > 1e-8) & (f_r_arr > 1e-8))
+                | ((f_l_arr > 1e-8) & (f_r_arr < -1e-8))
             )
-            if enc is not None and enc.miss_distance_km <= thresh:
+            for idx_item in np.flatnonzero(~skip_mask):
+                la = int(la_arr[idx_item])
+                lb = int(lb_arr[idx_item])
+                k = int(k_arr[idx_item])
+                ga = int(local_to_global[la])
+                gb = int(local_to_global[lb])
+                if ga > gb:
+                    ga, gb = gb, ga
+                    la, lb = lb, la
+                refine_tasks.append(
+                    (
+                        counting_prop,
+                        ga,
+                        gb,
+                        config.t_start,
+                        float(chunk_offsets[k]),
+                        float(chunk_offsets[k + 1]),
+                        xtol,
+                        eff_thresh,
+                        _pair_state_from_grid(grid, la, lb, k),
+                        _pair_state_from_grid(grid, la, lb, k + 1),
+                    )
+                )
+
+        if max_workers > 1 and len(refine_tasks) > 4:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                refined_results = list(pool.map(_refine_interval_task, refine_tasks))
+        else:
+            refined_results = [_refine_interval_task(task) for task in refine_tasks]
+
+        for enc in refined_results:
+            if enc is None:
+                continue
+            cov_tca: FloatArray | None = None
+            if config.mahalanobis_sigma is not None and callable(cov_fn):
+                st_tca = counting_prop.propagate_pair(enc.idx_a, enc.idx_b, enc.tca_utc, 0.0)
+                if st_tca.err_a == 0 and st_tca.err_b == 0:
+                    ca: FloatArray | None = cov_fn(enc.idx_a, enc.tca_utc, st_tca.r_a, st_tca.v_a)
+                    cb: FloatArray | None = cov_fn(enc.idx_b, enc.tca_utc, st_tca.r_b, st_tca.v_b)
+                    if ca is not None and cb is not None:
+                        cov_tca = ca + cb
+                    elif ca is not None:
+                        cov_tca = ca
+                    elif cb is not None:
+                        cov_tca = cb
+            if evaluate_screening_volume(enc, config, cov_teme_km2=cov_tca):
                 raw_hits.append(enc)
 
         # Global window boundary checks (t_start receding, t_end approaching).
         if chunk_idx == 0:
-            for idx_a_raw, idx_b_raw in pairs_first:
-                idx_a = int(idx_a_raw)
-                idx_b = int(idx_b_raw)
-                st0 = _pair_state_from_grid(grid, idx_a, idx_b, 0)
+            for la, lb in set(pairs_first_local):
+                ga = int(local_to_global[la])
+                gb = int(local_to_global[lb])
+                if ga > gb:
+                    ga, gb = gb, ga
+                    la, lb = lb, la
+                st0 = _pair_state_from_grid(grid, la, lb, 0)
                 if (
                     st0.err_a == 0
                     and st0.err_b == 0
-                    and float(np.linalg.norm(st0.r_b - st0.r_a)) <= thresh
+                    and float(np.linalg.norm(st0.r_b - st0.r_a)) <= eff_thresh
                     and _range_rate_numerator(st0) >= 0.0
                 ):
-                    raw_hits.append(
-                        _pair_encounter_from_state(
-                            idx_a, idx_b, config.t_start, float(chunk_offsets[0]), st0
-                        )
+                    enc0 = _pair_encounter_from_state(
+                        ga, gb, config.t_start, float(chunk_offsets[0]), st0
                     )
+                    if evaluate_screening_volume(enc0, config):
+                        raw_hits.append(enc0)
 
         if chunk_idx == len(chunks) - 1 and n_epochs > 1:
             last = chunk_len - 1
-            for idx_a_raw, idx_b_raw in pairs_last:
-                idx_a = int(idx_a_raw)
-                idx_b = int(idx_b_raw)
-                st_end = _pair_state_from_grid(grid, idx_a, idx_b, last)
+            for la, lb in set(pairs_last_local):
+                ga = int(local_to_global[la])
+                gb = int(local_to_global[lb])
+                if ga > gb:
+                    ga, gb = gb, ga
+                    la, lb = lb, la
+                st_end = _pair_state_from_grid(grid, la, lb, last)
                 if (
                     st_end.err_a == 0
                     and st_end.err_b == 0
-                    and float(np.linalg.norm(st_end.r_b - st_end.r_a)) <= thresh
+                    and float(np.linalg.norm(st_end.r_b - st_end.r_a)) <= eff_thresh
                     and _range_rate_numerator(st_end) <= 0.0
                 ):
-                    raw_hits.append(
-                        _pair_encounter_from_state(
-                            idx_a, idx_b, config.t_start, float(chunk_offsets[last]), st_end
-                        )
+                    enc_end = _pair_encounter_from_state(
+                        ga, gb, config.t_start, float(chunk_offsets[last]), st_end
                     )
+                    if evaluate_screening_volume(enc_end, config):
+                        raw_hits.append(enc_end)
 
         del grid, r_grid, v_grid
 
@@ -818,6 +1486,118 @@ def screen_catalog(
         wall_s,
     )
     return ScreeningResult(encounters=encounters, stats=stats)
+
+
+def _omm_fingerprint(rec: OMMRecord) -> tuple[object, ...]:
+    """Deterministic orbital-element fingerprint for delta-catalog change detection."""
+    return (
+        rec.EPOCH,
+        rec.MEAN_MOTION,
+        rec.ECCENTRICITY,
+        rec.INCLINATION,
+        rec.RA_OF_ASC_NODE,
+        rec.ARG_OF_PERICENTER,
+        rec.MEAN_ANOMALY,
+        rec.BSTAR,
+        rec.MEAN_MOTION_DOT,
+        rec.MEAN_MOTION_DDOT,
+    )
+
+
+def screen_catalog_delta(
+    propagator: Propagator,
+    config: ScreeningConfig,
+    prev_records: Sequence[OMMRecord],
+    curr_records: Sequence[OMMRecord],
+    prev_encounters: Sequence[PairEncounter],
+    *,
+    xtol: float = 1e-4,
+    dedup_tol_s: float = 1e-2,
+    chunk_hours: float | None = None,
+    max_workers: int = 1,
+) -> ScreeningResult:
+    """Incrementally rescreen only objects whose OMM elements were added or updated.
+
+    Preserves previous encounters between unchanged object pairs (remapped to their new
+    indices in ``curr_records``) and screens ``changed_indices`` against the full updated
+    catalog via M-vs-all screening, producing the exact same encounter set as a full rescreen
+    for the same screening window and configuration.
+    """
+    prev_by_id = {rec.NORAD_CAT_ID: _omm_fingerprint(rec) for rec in prev_records}
+    curr_id_to_idx = {rec.NORAD_CAT_ID: idx for idx, rec in enumerate(curr_records)}
+
+    changed_indices: list[int] = []
+    changed_ids: set[str] = set()
+    for idx, rec in enumerate(curr_records):
+        nid = rec.NORAD_CAT_ID
+        if prev_by_id.get(nid) != _omm_fingerprint(rec):
+            changed_indices.append(idx)
+            changed_ids.add(nid)
+
+    # Retain previous encounters where both objects still exist and neither changed
+    preserved: list[PairEncounter] = []
+    for enc in prev_encounters:
+        if enc.idx_a >= len(prev_records) or enc.idx_b >= len(prev_records):
+            continue
+        id_a = prev_records[enc.idx_a].NORAD_CAT_ID
+        id_b = prev_records[enc.idx_b].NORAD_CAT_ID
+        if id_a in changed_ids or id_b in changed_ids:
+            continue
+        new_a = curr_id_to_idx.get(id_a)
+        new_b = curr_id_to_idx.get(id_b)
+        if new_a is None or new_b is None:
+            continue
+        if new_a > new_b:
+            new_a, new_b = new_b, new_a
+        preserved.append(
+            PairEncounter(
+                idx_a=new_a,
+                idx_b=new_b,
+                tca_offset_s=enc.tca_offset_s,
+                tca_utc=enc.tca_utc,
+                miss_distance_km=enc.miss_distance_km,
+                relative_speed_kms=enc.relative_speed_kms,
+                rel_pos_teme_km=enc.rel_pos_teme_km,
+                rel_vel_teme_kms=enc.rel_vel_teme_kms,
+                rel_pos_ric_km=enc.rel_pos_ric_km,
+                rel_vel_ric_kms=enc.rel_vel_ric_kms,
+            )
+        )
+
+    if not changed_indices:
+        t0 = time.perf_counter()
+        n_obj = len(curr_records)
+        return ScreeningResult(
+            encounters=deduplicate_encounters(preserved, tol_s=dedup_tol_s),
+            stats=ScreeningStats(
+                num_objects=n_obj,
+                num_epochs=len(build_time_grid(config)),
+                total_pairs=n_obj * (n_obj - 1) // 2,
+                hoots_pairs_surviving=0,
+                hoots_pairs_pruned=0,
+                coarse_candidate_intervals=0,
+                refined_encounters=len(preserved),
+                errored_grid_states=0,
+                grid_propagations=0,
+                refinement_pair_calls=0,
+                total_propagations=0,
+                wall_time_s=time.perf_counter() - t0,
+                peak_rss_mb=_peak_rss_mb(),
+            ),
+        )
+
+    delta_res = screen_catalog(
+        propagator,
+        config,
+        records=curr_records,
+        primary_indices=changed_indices,
+        xtol=xtol,
+        dedup_tol_s=dedup_tol_s,
+        chunk_hours=chunk_hours,
+        max_workers=max_workers,
+    )
+    merged = deduplicate_encounters([*preserved, *delta_res.encounters], tol_s=dedup_tol_s)
+    return ScreeningResult(encounters=merged, stats=delta_res.stats)
 
 
 def _object_summary(
@@ -947,6 +1727,7 @@ def build_conjunction_candidates(
                 RELATIVE_POSITION_TEME_KM=enc.rel_pos_teme_km,
                 RELATIVE_VELOCITY_TEME_KMS=enc.rel_vel_teme_kms,
                 RELATIVE_POSITION_RIC_KM=enc.rel_pos_ric_km,
+                RELATIVE_VELOCITY_RIC_KMS=enc.rel_vel_ric_kms,
                 COMBINED_INTRACK_DRIFT_KM=combined_drift,
                 MANEUVER_WARNING=obj1.MANEUVER_FLAG or obj2.MANEUVER_FLAG,
                 HBR_KM=hbr_km if (compute_pc_max or pc_val is not None) else None,

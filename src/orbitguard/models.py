@@ -215,6 +215,19 @@ class ScreeningConfig(BaseSettings):
     primary_ids: tuple[str, ...] | None = None
     maneuver_delta_a_km: float = Field(default=0.5, gt=0.0)
     maneuver_delta_n_rev_day: float = Field(default=0.001, gt=0.0)
+    ric_box_km: tuple[float, float, float] | None = None
+    ric_ellipsoid_km: tuple[float, float, float] | None = None
+    mahalanobis_sigma: float | None = Field(default=None, gt=0.0)
+
+    @field_validator("ric_box_km", "ric_ellipsoid_km", mode="after")
+    @classmethod
+    def _validate_positive_triple(
+        cls, value: tuple[float, float, float] | None
+    ) -> tuple[float, float, float] | None:
+        if value is not None and any(v <= 0.0 for v in value):
+            msg = f"RIC volume half-extents must all be strictly positive, got {value}"
+            raise ValueError(msg)
+        return value
 
     @field_validator("t_start", "t_end", mode="after")
     @classmethod
@@ -229,10 +242,21 @@ class ScreeningConfig(BaseSettings):
         return self
 
     @property
+    def effective_threshold_km(self) -> float:
+        """Bounding spherical radius (km) that encloses the active screening volume."""
+        radius = self.threshold_km
+        if self.ric_box_km is not None:
+            rx, ix, cx = self.ric_box_km
+            radius = max(radius, math.sqrt(rx * rx + ix * ix + cx * cx))
+        if self.ric_ellipsoid_km is not None:
+            radius = max(radius, max(self.ric_ellipsoid_km))
+        return radius
+
+    @property
     def coarse_radius_km(self) -> float:
         """Non-skipping coarse spatial query radius R_coarse in km."""
         return (
-            self.threshold_km
+            self.effective_threshold_km
             + self.v_rel_max_kms * (self.coarse_step_s / 2.0)
             + self.curv_margin_km
         )
@@ -319,6 +343,7 @@ class ConjunctionCandidate(BaseModel):
     RELATIVE_POSITION_TEME_KM: tuple[float, float, float]
     RELATIVE_VELOCITY_TEME_KMS: tuple[float, float, float]
     RELATIVE_POSITION_RIC_KM: tuple[float, float, float]
+    RELATIVE_VELOCITY_RIC_KMS: tuple[float, float, float] | None = None
     COMBINED_INTRACK_DRIFT_KM: tuple[float, float] | None = None
     MANEUVER_WARNING: bool = False
     HBR_KM: float | None = Field(default=None, gt=0.0)

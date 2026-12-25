@@ -170,6 +170,31 @@
           "title": "Relative Speed Kms",
           "type": "number"
         },
+        "RELATIVE_VELOCITY_RIC_KMS": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relative Velocity Ric Kms"
+        },
         "RELATIVE_VELOCITY_TEME_KMS": {
           "maxItems": 3,
           "minItems": 3,

@@ -17,9 +17,9 @@ on:
         required: false
         default: "stations,visual,last-30-days"
       background_groups:
-        description: "Comma-separated background active groups exported as regime shards (default: active)"
+        description: "Comma-separated background active & debris groups exported as regime shards"
         required: false
-        default: "active"
+        default: "active,cosmos-1408-debris,fengyun-1c-debris,iridium-33-debris,cosmos-2251-debris"
       hours:
         description: "Screening window duration in hours"
         required: false
@@ -65,7 +65,7 @@ jobs:
       - name: Refresh CelesTrak catalog & run OrbitGuard screening
         env:
           INPUT_GROUPS: ${{ github.event.inputs.groups || 'stations,visual,last-30-days' }}
-          INPUT_BG_GROUPS: ${{ github.event.inputs.background_groups || 'active' }}
+          INPUT_BG_GROUPS: ${{ github.event.inputs.background_groups || 'active,cosmos-1408-debris,fengyun-1c-debris,iridium-33-debris,cosmos-2251-debris' }}
           INPUT_HOURS: ${{ github.event.inputs.hours || '24' }}
           INPUT_THRESHOLD: ${{ github.event.inputs.threshold_km || '5.0' }}
         run: |

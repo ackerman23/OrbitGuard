@@ -127,6 +127,69 @@ class SGP4Propagator:
         return cls(sats)
 
     @classmethod
+    def from_omm_arrays(
+        cls,
+        *,
+        epoch_jd: FloatArray,
+        epoch_fr: FloatArray,
+        mean_motion_rev_day: FloatArray,
+        eccentricity: FloatArray,
+        inclination_deg: FloatArray,
+        raan_deg: FloatArray,
+        argp_deg: FloatArray,
+        mean_anomaly_deg: FloatArray,
+        bstar: FloatArray | None = None,
+        mean_motion_dot: FloatArray | None = None,
+        mean_motion_ddot: FloatArray | None = None,
+        norad_ids: Sequence[int] | None = None,
+    ) -> SGP4Propagator:
+        """Initialize SGP4Propagator directly from columnar NumPy arrays (no Pydantic overhead)."""
+        n = len(mean_motion_rev_day)
+        if n == 0:
+            msg = "from_omm_arrays requires at least one satellite"
+            raise ValueError(msg)
+        deg2rad = math.pi / 180.0
+        rev_day_to_rad_min = 2.0 * math.pi / 1440.0
+        ndot_scale = 2.0 * math.pi / (1440.0 * 1440.0)
+        nddot_scale = 2.0 * math.pi / (1440.0 * 1440.0 * 1440.0)
+        epoch_1949 = 2433281.5
+
+        bstar_arr = np.zeros(n, dtype=np.float64) if bstar is None else np.asarray(bstar, float)
+        ndot_arr = (
+            np.zeros(n, dtype=np.float64)
+            if mean_motion_dot is None
+            else np.asarray(mean_motion_dot, float)
+        )
+        nddot_arr = (
+            np.zeros(n, dtype=np.float64)
+            if mean_motion_ddot is None
+            else np.asarray(mean_motion_ddot, float)
+        )
+
+        sats: list[Satrec] = []
+        for i in range(n):
+            sat = Satrec()
+            satnum = int(norad_ids[i]) if norad_ids is not None else i + 1
+            epoch_days = (float(epoch_jd[i]) - epoch_1949) + float(epoch_fr[i])
+            sat.sgp4init(
+                WGS72,
+                "i",
+                satnum,
+                epoch_days,
+                float(bstar_arr[i]),
+                float(ndot_arr[i]) * ndot_scale,
+                float(nddot_arr[i]) * nddot_scale,
+                float(eccentricity[i]),
+                float(argp_deg[i]) * deg2rad,
+                float(inclination_deg[i]) * deg2rad,
+                float(mean_anomaly_deg[i]) * deg2rad,
+                float(mean_motion_rev_day[i]) * rev_day_to_rad_min,
+                float(raan_deg[i]) * deg2rad,
+            )
+            sats.append(sat)
+        return cls(sats)
+
+    @classmethod
     def from_tle_pairs(cls, tle_pairs: Sequence[tuple[str, str]]) -> SGP4Propagator:
         """Initialize SGP4Propagator from legacy TLE line pairs (test-fixture helper only)."""
         if not tle_pairs:
@@ -157,8 +220,10 @@ class SGP4Propagator:
 
         bad = errors != 0
         if np.any(bad):
-            r_arr = r_arr.copy()
-            v_arr = v_arr.copy()
+            if not r_arr.flags.writeable:
+                r_arr = r_arr.copy()
+            if not v_arr.flags.writeable:
+                v_arr = v_arr.copy()
             r_arr[bad] = np.nan
             v_arr[bad] = np.nan
             codes = sorted({int(code) for code in errors[bad]})
@@ -168,6 +233,39 @@ class SGP4Propagator:
                 codes,
             )
 
+        return GridState(r=r_arr, v=v_arr, errors=errors)
+
+    def propagate_subset_grid(
+        self,
+        indices: Sequence[int] | NDArray[np.intp],
+        t0: datetime,
+        offsets_s: FloatArray,
+    ) -> GridState:
+        """Propagate only the specified object indices onto coarse grid t0 + offsets_s."""
+        idx_list = [int(i) for i in indices]
+        if not idx_list:
+            n_t = len(offsets_s)
+            return GridState(
+                r=np.empty((0, n_t, 3), dtype=np.float64),
+                v=np.empty((0, n_t, 3), dtype=np.float64),
+                errors=np.empty((0, n_t), dtype=np.int32),
+            )
+        if len(idx_list) == len(self._sats):
+            return self.propagate_grid(t0, offsets_s)
+        sub_array = SatrecArray([self._sats[i] for i in idx_list])
+        jd, fr = _split_jd(t0, np.asarray(offsets_s, dtype=np.float64))
+        e, r, v = sub_array.sgp4(jd, fr)
+        errors = np.asarray(e, dtype=np.int32)
+        r_arr = np.asarray(r, dtype=np.float64)
+        v_arr = np.asarray(v, dtype=np.float64)
+        bad = errors != 0
+        if np.any(bad):
+            if not r_arr.flags.writeable:
+                r_arr = r_arr.copy()
+            if not v_arr.flags.writeable:
+                v_arr = v_arr.copy()
+            r_arr[bad] = np.nan
+            v_arr[bad] = np.nan
         return GridState(r=r_arr, v=v_arr, errors=errors)
 
     def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:

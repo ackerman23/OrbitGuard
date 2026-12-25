@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import quote
 
+import numpy as np
 import requests
 import requests_cache
+from numpy.typing import NDArray
 from pydantic import ValidationError
 
 from orbitguard import __version__
@@ -79,6 +81,184 @@ class CatalogLoadResult:
     rejected_count: int = 0
     rejected_reasons: tuple[str, ...] = ()
     stale_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnarCatalog:
+    """Batch NumPy columnar OMM representation bypassing per-row Pydantic validation."""
+
+    norad_ids: tuple[str, ...]
+    object_names: tuple[str, ...]
+    epoch_jd: NDArray[np.float64]
+    epoch_fr: NDArray[np.float64]
+    mean_motion: NDArray[np.float64]
+    eccentricity: NDArray[np.float64]
+    inclination: NDArray[np.float64]
+    raan: NDArray[np.float64]
+    argp: NDArray[np.float64]
+    mean_anomaly: NDArray[np.float64]
+    bstar: NDArray[np.float64]
+    mean_motion_dot: NDArray[np.float64]
+    mean_motion_ddot: NDArray[np.float64]
+    raw_sha256: str
+    rejected_count: int = 0
+
+    def __len__(self) -> int:
+        return len(self.norad_ids)
+
+
+def _iso_to_split_jd(epoch_str: str) -> tuple[float, float]:
+    """Convert an ISO-8601 UTC string to split Julian Date (jd, fr) without sgp4."""
+    dt = datetime.fromisoformat(epoch_str.strip().replace("Z", "+00:00"))
+    dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    y, m, d = dt_utc.year, dt_utc.month, dt_utc.day
+    if m <= 2:
+        y -= 1
+        m += 12
+    a = y // 100
+    b = 2 - a + a // 4
+    jd = float(int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + d + b - 1524.5)
+    sec_of_day = (
+        dt_utc.hour * 3600.0 + dt_utc.minute * 60.0 + dt_utc.second + dt_utc.microsecond * 1e-6
+    )
+    return jd, sec_of_day / 86400.0
+
+
+def parse_omm_arrays(
+    raw_bytes: bytes,
+    fmt: CatalogFormat,
+    *,
+    max_bytes: int = DEFAULT_MAX_CATALOG_BYTES,
+    max_records: int = DEFAULT_MAX_CATALOG_RECORDS,
+) -> ColumnarCatalog:
+    """Fast batch NumPy ingestion of OMM JSON/CSV bytes bypassing per-row Pydantic overhead."""
+    if len(raw_bytes) > max_bytes:
+        msg = f"Catalog payload size {len(raw_bytes)} bytes exceeds limit of {max_bytes} bytes"
+        raise SnapshotLoadError(msg)
+
+    digest = sha256_bytes(raw_bytes)
+    text = raw_bytes.decode("utf-8-sig")
+
+    raw_rows: list[object]
+    if fmt == "json":
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError as exc:
+            msg = f"Invalid OMM JSON payload: {exc}"
+            raise SnapshotLoadError(msg) from exc
+        if not isinstance(decoded, list):
+            msg = "Expected OMM JSON payload to be a JSON array of records"
+            raise SnapshotLoadError(msg)
+        if len(decoded) > max_records:
+            msg = f"Catalog record count {len(decoded)} exceeds limit of {max_records}"
+            raise SnapshotLoadError(msg)
+        raw_rows = decoded
+    elif fmt == "csv":
+        reader = csv.DictReader(io.StringIO(text))
+        if reader.fieldnames is None:
+            msg = "Empty or headerless OMM CSV payload"
+            raise SnapshotLoadError(msg)
+        raw_rows = []
+        for csv_row in reader:
+            if len(raw_rows) >= max_records:
+                msg = f"Catalog CSV row count exceeds limit of {max_records}"
+                raise SnapshotLoadError(msg)
+            raw_rows.append(dict(csv_row))
+    else:
+        msg = f"Unsupported OMM format: {fmt!r}"
+        raise ValueError(msg)
+
+    n_raw = len(raw_rows)
+    norad_ids: list[str] = []
+    object_names: list[str] = []
+    epoch_jd = np.empty(n_raw, dtype=np.float64)
+    epoch_fr = np.empty(n_raw, dtype=np.float64)
+    mean_motion = np.empty(n_raw, dtype=np.float64)
+    eccentricity = np.empty(n_raw, dtype=np.float64)
+    inclination = np.empty(n_raw, dtype=np.float64)
+    raan = np.empty(n_raw, dtype=np.float64)
+    argp = np.empty(n_raw, dtype=np.float64)
+    mean_anomaly = np.empty(n_raw, dtype=np.float64)
+    bstar = np.empty(n_raw, dtype=np.float64)
+    ndot = np.empty(n_raw, dtype=np.float64)
+    nddot = np.empty(n_raw, dtype=np.float64)
+
+    k = 0
+    rejected = 0
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            rejected += 1
+            continue
+        try:
+            theory = row.get("MEAN_ELEMENT_THEORY")
+            if (
+                isinstance(theory, str)
+                and theory.strip()
+                and theory.strip().upper() not in {"SGP4", "SGP/SGP4"}
+            ):
+                rejected += 1
+                continue
+            nid_raw = row["NORAD_CAT_ID"]
+            if isinstance(nid_raw, bool):
+                rejected += 1
+                continue
+            nid = str(nid_raw).strip()
+            if not nid.isdigit() or int(nid) <= 0:
+                rejected += 1
+                continue
+            name = str(row["OBJECT_NAME"]).strip()
+            if not name:
+                rejected += 1
+                continue
+            mm = float(row["MEAN_MOTION"])
+            ecc = float(row["ECCENTRICITY"])
+            inc = float(row["INCLINATION"])
+            ra = float(row["RA_OF_ASC_NODE"])
+            ap = float(row["ARG_OF_PERICENTER"])
+            ma = float(row["MEAN_ANOMALY"])
+            if not (mm > 0.0 and 0.0 <= ecc < 1.0 and 0.0 <= inc <= 180.0):
+                rejected += 1
+                continue
+            jd_val, fr_val = _iso_to_split_jd(str(row["EPOCH"]))
+            bs = float(row.get("BSTAR", 0.0) or 0.0)
+            nd = float(row.get("MEAN_MOTION_DOT", 0.0) or 0.0)
+            ndd = float(row.get("MEAN_MOTION_DDOT", 0.0) or 0.0)
+        except (KeyError, TypeError, ValueError):
+            rejected += 1
+            continue
+
+        norad_ids.append(nid)
+        object_names.append(name)
+        epoch_jd[k] = jd_val
+        epoch_fr[k] = fr_val
+        mean_motion[k] = mm
+        eccentricity[k] = ecc
+        inclination[k] = inc
+        raan[k] = ra
+        argp[k] = ap
+        mean_anomaly[k] = ma
+        bstar[k] = bs
+        ndot[k] = nd
+        nddot[k] = ndd
+        k += 1
+
+    return ColumnarCatalog(
+        norad_ids=tuple(norad_ids),
+        object_names=tuple(object_names),
+        epoch_jd=epoch_jd[:k],
+        epoch_fr=epoch_fr[:k],
+        mean_motion=mean_motion[:k],
+        eccentricity=eccentricity[:k],
+        inclination=inclination[:k],
+        raan=raan[:k],
+        argp=argp[:k],
+        mean_anomaly=mean_anomaly[:k],
+        bstar=bstar[:k],
+        mean_motion_dot=ndot[:k],
+        mean_motion_ddot=nddot[:k],
+        raw_sha256=digest,
+        rejected_count=rejected,
+    )
 
 
 def build_celestrak_url(group: str, fmt: CatalogFormat = "json") -> str:

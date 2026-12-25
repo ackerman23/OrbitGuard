@@ -48,6 +48,12 @@ logger = logging.getLogger("orbitguard.export_web_bundle")
 
 EARTH_RADIUS_WGS72_KM = 6378.135
 DEFAULT_GROUPS: tuple[str, ...] = ("stations", "visual", "last-30-days")
+DEFAULT_DEBRIS_GROUPS: tuple[str, ...] = (
+    "cosmos-1408-debris",
+    "fengyun-1c-debris",
+    "iridium-33-debris",
+    "cosmos-2251-debris",
+)
 BUNDLE_FILENAMES: tuple[str, ...] = ("catalog.json", "conjunctions.json", "meta.json")
 CELESTRAK_SATCAT_CSV_URL = "https://celestrak.org/pub/satcat.csv"
 
@@ -339,21 +345,32 @@ def export_web_bundle(
             for grp in [*groups, *background_groups]:
                 if grp not in all_fetch_groups:
                     all_fetch_groups.append(grp)
+            priority_set = set(groups)
             for grp in all_fetch_groups:
-                snap_dir, _ = fetch_snapshot(
-                    group=grp,
-                    fmt="json",
-                    snapshot_root=snapshot_root,
-                    cache_path=cache_path,
-                    ttl_hours=ttl_hours,
-                    timeout_s=timeout_s,
-                )
-                loaded = load_snapshot(
-                    snap_dir,
-                    ref_time=start_utc,
-                    max_element_age_days=max_element_age_days,
-                    verify_checksum=verify_checksum,
-                )
+                try:
+                    snap_dir, _ = fetch_snapshot(
+                        group=grp,
+                        fmt="json",
+                        snapshot_root=snapshot_root,
+                        cache_path=cache_path,
+                        ttl_hours=ttl_hours,
+                        timeout_s=timeout_s,
+                    )
+                    loaded = load_snapshot(
+                        snap_dir,
+                        ref_time=start_utc,
+                        max_element_age_days=max_element_age_days,
+                        verify_checksum=verify_checksum,
+                    )
+                except (CatalogFetchError, SnapshotLoadError) as exc:
+                    if grp not in priority_set:
+                        logger.warning(
+                            "Optional background/debris group %r failed (%s); continuing.",
+                            grp,
+                            exc,
+                        )
+                        continue
+                    raise
                 grouped_records.append((grp, loaded.records))
                 source_labels.append(grp)
             raw_sha256 = ""
@@ -622,6 +639,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional background CelesTrak group(s) exported as columnar regime shards.",
     )
     parser.add_argument(
+        "--include-debris",
+        action="store_true",
+        help="Include major CelesTrak debris groups (Cosmos-1408, FY-1C, Iridium-33, Cosmos-2251).",
+    )
+    parser.add_argument(
         "--start",
         type=str,
         default=None,
@@ -694,11 +716,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
     else:
         groups = DEFAULT_GROUPS
-    background_groups: Sequence[str] = (
+    background_groups_list: list[str] = (
         [part.strip() for raw in args.background_groups for part in raw.split(",") if part.strip()]
         if args.background_groups
-        else ()
+        else []
     )
+    if args.include_debris:
+        for d_grp in DEFAULT_DEBRIS_GROUPS:
+            if d_grp not in background_groups_list:
+                background_groups_list.append(d_grp)
+    background_groups: Sequence[str] = background_groups_list
     t_start = _parse_utc(args.start) if args.start else None
 
     try:

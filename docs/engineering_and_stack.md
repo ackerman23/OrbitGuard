@@ -6,10 +6,10 @@ How I structured ORBITGUARD to keep the astrodynamics math clean, testable offli
 
 ## 1. Python Package Layout (9 Modules, One-Way DAG)
 
-Everything under `src/orbitguard/` follows a flat **9-module** layout with a strict one-way dependency graph:
+Everything under `src/orbitguard/` follows a flat **10-module** layout with a strict one-way dependency graph:
 
 ```text
-models.py  <--  {catalog.py, ephemeris.py, propagator.py, risk.py}  <--  screening.py  <--  reporting.py  <--  plotting.py  <--  cli.py
+models.py  <--  {frames.py, catalog.py, ephemeris.py, propagator.py, risk.py}  <--  screening.py  <--  reporting.py  <--  plotting.py  <--  cli.py
 ```
 
 **The main rule I enforce:** Third-party libraries stay inside the single module that owns them. `sgp4`, `requests_cache`, `plotly`, and `typer` never leak across boundaries. Between modules, data moves strictly as Pydantic v2 models (`models.py`) or plain NumPy `float64` arrays. This is verified automatically in `tests/unit/test_package_layout.py` via AST import checks.
@@ -34,6 +34,10 @@ Pure validated schemas with zero I/O, HTTP, or propagation code:
 ### `ephemeris.py` — CCSDS OEM 2.0 & OCM 3.0 Parser
 - Pure-Python parser for KVN OEM 2.0 and OCM 3.0 files (`load_ephemeris_path()` handles single files or directories with deterministic SHA-256), with 50 MiB / 500k-line safety caps enforced before parsing.
 - Normalizes units (`m` $\to$ `km`), frames (`J2000` $\to$ `EME2000`), relative `EPOCH_TZERO` timestamps, and 6×6 covariance blocks.
+
+### `frames.py` — IAU-2000A/2006 CIO Frames, Time Scales & IERS EOP (`pyerfa`, `numpy`)
+- Isolated astrodynamics frame & time module (zero HTTP, UI, or SGP4 imports, enforced in `tests/unit/test_package_layout.py`).
+- Wraps `pyerfa` (SOFA/ERFA C library) for `UTC`, `TAI`, `TT`, `TDB`, `GPS`, and `UT1` conversions, IAU-2006/2000A CIO frame transforms (`GCRF`, `EME2000`/`J2000`, `MOD`, `TOD`, `TEME`, `ITRF`/`ECEF` with $\boldsymbol{\omega}_E \times \mathbf{r}$ Coriolis velocity term), local orbital frames (`RTN`/`UVW`/`NTW`/`TNW`/`VNC`), and offline-safe `EOPTable` (`finals2000A.all` + CSV).
 
 ### `propagator.py` — Pluggable `Propagator` Protocol (`python-sgp4`)
 Wraps all propagation behind a minimal `Propagator` protocol (`num_objects`, `propagate_grid`, `propagate_pair`):

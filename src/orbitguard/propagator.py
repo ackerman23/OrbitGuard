@@ -15,6 +15,7 @@ from sgp4 import omm
 from sgp4.api import WGS72, Satrec, SatrecArray
 from sgp4.conveniences import jday_datetime
 
+from orbitguard.frames import EOPTable, frame_rotation_matrices_jd, gcrf_to_frame_matrix
 from orbitguard.models import EphemerisSegment, OMMRecord
 
 logger = logging.getLogger(__name__)
@@ -219,133 +220,18 @@ class SGP4Propagator:
         )
 
 
-def _rot_x(angle_rad: float) -> FloatArray:
-    c = math.cos(angle_rad)
-    s = math.sin(angle_rad)
-    return np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]], dtype=np.float64)
+def _eme2000_to_teme_matrix(jd_utc: float, *, eop: EOPTable | None = None) -> FloatArray:
+    """Compute IAU-2000A/2006 CIO rotation matrix from EME2000 to TEME via pyerfa."""
+    jd1 = math.floor(float(jd_utc))
+    jd2 = float(jd_utc) - jd1
+    r_gcrf_to_eme = gcrf_to_frame_matrix("EME2000", jd1, jd2, eop=eop)
+    r_gcrf_to_teme = gcrf_to_frame_matrix("TEME", jd1, jd2, eop=eop)
+    return np.asarray(r_gcrf_to_teme @ r_gcrf_to_eme.T, dtype=np.float64)
 
 
-def _rot_y(angle_rad: float) -> FloatArray:
-    c = math.cos(angle_rad)
-    s = math.sin(angle_rad)
-    return np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]], dtype=np.float64)
-
-
-def _rot_z(angle_rad: float) -> FloatArray:
-    c = math.cos(angle_rad)
-    s = math.sin(angle_rad)
-    return np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-
-def _eme2000_to_teme_matrix(jd_utc: float) -> FloatArray:
-    """Compute IAU-76/FK5 rotation matrix from EME2000/GCRF/ICRF to TEME at Julian Date."""
-    t_cent = (jd_utc - 2451545.0) / 36525.0
-    arcsec_to_rad = math.pi / (180.0 * 3600.0)
-
-    # IAU-76 precession angles (Vallado 4th ed. §3.7)
-    zeta = (2306.2181 * t_cent + 0.30188 * t_cent**2 + 0.017998 * t_cent**3) * arcsec_to_rad
-    theta = (2004.3109 * t_cent - 0.42665 * t_cent**2 - 0.041833 * t_cent**3) * arcsec_to_rad
-    z_ang = (2306.2181 * t_cent + 1.09468 * t_cent**2 + 0.018203 * t_cent**3) * arcsec_to_rad
-    prec = _rot_z(-z_ang) @ _rot_y(theta) @ _rot_z(-zeta)
-
-    # Mean obliquity and principal nutation terms (IAU-80)
-    deg_to_rad = math.pi / 180.0
-    eps0 = (
-        84381.448 - 46.8150 * t_cent - 0.00059 * t_cent**2 + 0.001813 * t_cent**3
-    ) * arcsec_to_rad
-    omega = (125.04452 - 1934.136261 * t_cent) * deg_to_rad
-    l_sun = (280.4665 + 36000.7698 * t_cent) * deg_to_rad
-    l_moon = (218.3165 + 481267.8813 * t_cent) * deg_to_rad
-
-    d_psi = (
-        -17.20 * math.sin(omega)
-        - 1.32 * math.sin(2.0 * l_sun)
-        - 0.23 * math.sin(2.0 * l_moon)
-        + 0.21 * math.sin(2.0 * omega)
-    ) * arcsec_to_rad
-    d_eps = (
-        9.20 * math.cos(omega)
-        + 0.57 * math.cos(2.0 * l_sun)
-        + 0.10 * math.cos(2.0 * l_moon)
-        - 0.09 * math.cos(2.0 * omega)
-    ) * arcsec_to_rad
-    eps_true = eps0 + d_eps
-
-    nut = _rot_x(-eps_true) @ _rot_z(-d_psi) @ _rot_x(eps0)
-    # Remove equation of the equinoxes to arrive at TEME (True Equator, Mean Equinox).
-    # ROT3(GMST) r_TEME = ROT3(GMST + EqE) r_TOD => passive r_TEME = ROT3(+EqE) r_TOD.
-    eq_equinoxes = d_psi * math.cos(eps0)
-    return _rot_z(eq_equinoxes) @ nut @ prec
-
-
-def _eme2000_to_teme_matrices(jd_utc: FloatArray) -> FloatArray:
-    """Vectorized IAU-76/FK5 EME2000/GCRF -> TEME rotation matrices of shape (M, 3, 3)."""
-    t_cent = (jd_utc - 2451545.0) / 36525.0
-    arcsec_to_rad = math.pi / (180.0 * 3600.0)
-    deg_to_rad = math.pi / 180.0
-
-    zeta = (2306.2181 * t_cent + 0.30188 * t_cent**2 + 0.017998 * t_cent**3) * arcsec_to_rad
-    theta = (2004.3109 * t_cent - 0.42665 * t_cent**2 - 0.041833 * t_cent**3) * arcsec_to_rad
-    z_ang = (2306.2181 * t_cent + 1.09468 * t_cent**2 + 0.018203 * t_cent**3) * arcsec_to_rad
-
-    eps0 = (
-        84381.448 - 46.8150 * t_cent - 0.00059 * t_cent**2 + 0.001813 * t_cent**3
-    ) * arcsec_to_rad
-    omega = (125.04452 - 1934.136261 * t_cent) * deg_to_rad
-    l_sun = (280.4665 + 36000.7698 * t_cent) * deg_to_rad
-    l_moon = (218.3165 + 481267.8813 * t_cent) * deg_to_rad
-
-    d_psi = (
-        -17.20 * np.sin(omega)
-        - 1.32 * np.sin(2.0 * l_sun)
-        - 0.23 * np.sin(2.0 * l_moon)
-        + 0.21 * np.sin(2.0 * omega)
-    ) * arcsec_to_rad
-    d_eps = (
-        9.20 * np.cos(omega)
-        + 0.57 * np.cos(2.0 * l_sun)
-        + 0.10 * np.cos(2.0 * l_moon)
-        - 0.09 * np.cos(2.0 * omega)
-    ) * arcsec_to_rad
-    eps_true = eps0 + d_eps
-    eq_equinoxes = d_psi * np.cos(eps0)
-
-    def _rz(ang: FloatArray) -> FloatArray:
-        c = np.cos(ang)
-        s = np.sin(ang)
-        m = np.zeros((len(ang), 3, 3), dtype=np.float64)
-        m[:, 0, 0] = c
-        m[:, 0, 1] = s
-        m[:, 1, 0] = -s
-        m[:, 1, 1] = c
-        m[:, 2, 2] = 1.0
-        return m
-
-    def _ry(ang: FloatArray) -> FloatArray:
-        c = np.cos(ang)
-        s = np.sin(ang)
-        m = np.zeros((len(ang), 3, 3), dtype=np.float64)
-        m[:, 0, 0] = c
-        m[:, 0, 2] = -s
-        m[:, 1, 1] = 1.0
-        m[:, 2, 0] = s
-        m[:, 2, 2] = c
-        return m
-
-    def _rx(ang: FloatArray) -> FloatArray:
-        c = np.cos(ang)
-        s = np.sin(ang)
-        m = np.zeros((len(ang), 3, 3), dtype=np.float64)
-        m[:, 0, 0] = 1.0
-        m[:, 1, 1] = c
-        m[:, 1, 2] = s
-        m[:, 2, 1] = -s
-        m[:, 2, 2] = c
-        return m
-
-    prec = _rz(-z_ang) @ _ry(theta) @ _rz(-zeta)
-    nut = _rx(-eps_true) @ _rz(-d_psi) @ _rx(eps0)
-    return np.asarray(_rz(eq_equinoxes) @ nut @ prec, dtype=np.float64)
+def _eme2000_to_teme_matrices(jd_utc: FloatArray, *, eop: EOPTable | None = None) -> FloatArray:
+    """Batch IAU-2000A/2006 CIO EME2000 -> TEME rotation matrices of shape (M, 3, 3)."""
+    return frame_rotation_matrices_jd("EME2000", "TEME", jd_utc, eop=eop)
 
 
 def _ric_to_inertial_matrix(r_vec: FloatArray, v_vec: FloatArray) -> FloatArray:

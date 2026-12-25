@@ -24,6 +24,7 @@ from orbitguard.models import ManeuverJump, OMMRecord, SnapshotManifest
 logger = logging.getLogger(__name__)
 
 CELESTRAK_GP_BASE_URL = "https://celestrak.org/NORAD/elements/gp.php"
+IERS_FINALS2000A_URL = "https://datacenter.iers.org/data/9/finals2000A.all"
 DEFAULT_CACHE_TTL_HOURS = 2.0
 DEFAULT_USER_AGENT = f"OrbitGuard/{__version__} (+https://github.com/ackerman23/OrbitGuard)"
 DEFAULT_MANEUVER_DELTA_A_KM = 0.5
@@ -446,3 +447,47 @@ def detect_maneuver_jumps(
             delta_n_threshold_rev_day,
         )
     return jumps
+
+
+def fetch_iers_eop(
+    *,
+    output_path: Path = Path("data/eop/finals2000A.all"),
+    cache_path: Path = Path("data/cache/iers_eop"),
+    url: str = IERS_FINALS2000A_URL,
+    ttl_hours: float = 24.0,
+    timeout_s: float = 30.0,
+    session: _HTTPSession | None = None,
+    fallback_path: Path | None = None,
+) -> Path:
+    """Fetch and cache IERS Bulletin A/B `finals2000A.all`, falling back to offline snapshot."""
+    owns_session = session is None
+    http_session: _HTTPSession = (
+        create_cached_session(cache_path=cache_path, ttl_hours=ttl_hours)
+        if session is None
+        else session
+    )
+    try:
+        response = http_session.get(
+            url,
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+            timeout=timeout_s,
+        )
+        if response.status_code != 200:
+            msg = f"IERS EOP fetch returned HTTP {response.status_code} for {url}"
+            raise CatalogFetchError(msg, url=url, status_code=response.status_code)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(response.content)
+        return output_path
+    except (requests.RequestException, CatalogFetchError) as exc:
+        if fallback_path is not None and fallback_path.is_file():
+            logger.warning(
+                "IERS EOP fetch failed (%s); using offline fallback %s", exc, fallback_path
+            )
+            return fallback_path
+        if isinstance(exc, CatalogFetchError):
+            raise
+        msg = f"Network error fetching IERS EOP from {url}: {exc}"
+        raise CatalogFetchError(msg, url=url, status_code=None) from exc
+    finally:
+        if owns_session and isinstance(http_session, requests.Session):
+            http_session.close()

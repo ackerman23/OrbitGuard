@@ -367,13 +367,23 @@ class SnapshotManifest(BaseModel):
         return _normalize_utc(value)
 
 
-SUPPORTED_EPHEMERIS_FRAMES: frozenset[str] = frozenset({"TEME", "EME2000", "GCRF", "ICRF"})
+SUPPORTED_EPHEMERIS_FRAMES: frozenset[str] = frozenset(
+    {"TEME", "EME2000", "GCRF", "ICRF", "MOD", "TOD", "ITRF"}
+)
 _FRAME_ALIASES: dict[str, str] = {
     "J2000": "EME2000",
     "EME2000": "EME2000",
     "GCRF": "GCRF",
     "ICRF": "ICRF",
+    "MOD": "MOD",
+    "TOD": "TOD",
     "TEME": "TEME",
+    "ITRF": "ITRF",
+    "ITRF93": "ITRF",
+    "ITRF2000": "ITRF",
+    "ITRF2014": "ITRF",
+    "ITRF2020": "ITRF",
+    "ECEF": "ITRF",
 }
 
 

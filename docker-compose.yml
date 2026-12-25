@@ -1,0 +1,26 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - SPACETRACK_IDENTITY=${SPACETRACK_IDENTITY:-}
+      - SPACETRACK_PASSWORD=${SPACETRACK_PASSWORD:-}
+      - TRACSS_API_KEY=${TRACSS_API_KEY:-}
+      - EUSST_API_TOKEN=${EUSST_API_TOKEN:-}
+    restart: unless-stopped
+
+  web:
+    image: node:22-alpine
+    working_dir: /web
+    volumes:
+      - ./web:/web
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_BASE_URL=http://localhost:8000
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5173"
+    depends_on:
+      - api

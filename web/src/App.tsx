@@ -169,13 +169,17 @@ export function App() {
     let cancelled = false;
     async function loadBundle() {
       try {
-        const metaRes = await fetch("./data/meta.json", { cache: "no-cache" });
+        const rawApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() ?? "";
+        const apiBase = rawApiBase.replace(/\/+$/, "");
+        const metaUrl = apiBase ? `${apiBase}/api/v1/meta` : "./data/meta.json";
+        const metaRes = await fetch(metaUrl, { cache: "no-cache" });
         const metaData = metaRes.ok ? ((await metaRes.json()) as WebBundleMeta) : null;
         const ver = metaData?.catalog_sha256 ? `?v=${metaData.catalog_sha256.slice(0, 10)}` : "";
-        const [catRes, conjRes] = await Promise.all([
-          fetch(`./data/catalog.json${ver}`),
-          fetch(`./data/conjunctions.json${ver}`),
-        ]);
+        const catUrl = apiBase ? `${apiBase}/api/v1/catalog${ver}` : `./data/catalog.json${ver}`;
+        const conjUrl = apiBase
+          ? `${apiBase}/api/v1/conjunctions${ver}`
+          : `./data/conjunctions.json${ver}`;
+        const [catRes, conjRes] = await Promise.all([fetch(catUrl), fetch(conjUrl)]);
         if (!catRes.ok) {
           throw new Error(`Could not load catalog.json (HTTP ${catRes.status})`);
         }
@@ -230,7 +234,10 @@ export function App() {
               const results = await Promise.allSettled(
                 shardList.map(async (entry) => {
                   const shardVer = entry.sha256 ? `?v=${entry.sha256.slice(0, 10)}` : ver;
-                  const res = await fetch(`./data/${entry.path}${shardVer}`);
+                  const shardUrl = apiBase
+                    ? `${apiBase}/api/v1/shards/${entry.regime.toLowerCase()}${shardVer}`
+                    : `./data/${entry.path}${shardVer}`;
+                  const res = await fetch(shardUrl);
                   if (!res.ok) return [] as CatalogObject[];
                   const payload = (await res.json()) as ColumnarShardPayload;
                   return unpackColumnarShard(payload);

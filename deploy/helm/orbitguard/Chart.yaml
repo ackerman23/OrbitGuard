@@ -1,0 +1,6 @@
+apiVersion: v2
+name: orbitguard
+description: Self-hostable OrbitGuard conjunction screening API and observatory chart
+type: application
+version: 0.1.0
+appVersion: "1.1.0"

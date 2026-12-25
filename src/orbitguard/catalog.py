@@ -11,17 +11,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote
 
 import numpy as np
-import requests
-import requests_cache
 from numpy.typing import NDArray
 from pydantic import ValidationError
 
 from orbitguard import __version__
 from orbitguard.models import ManeuverJump, OMMRecord, SnapshotManifest
+
+if TYPE_CHECKING:
+    import requests_cache
 
 logger = logging.getLogger(__name__)
 
@@ -284,8 +285,13 @@ def create_cached_session(
     ttl_hours: float = DEFAULT_CACHE_TTL_HOURS,
 ) -> requests_cache.CachedSession:
     """Create a SQLite-backed CachedSession respecting CelesTrak's 2-hour GP update policy."""
+    try:
+        import requests_cache as rc
+    except ImportError as exc:
+        msg = "Live HTTP fetching requires optional extra: pip install orbitguard[fetch]"
+        raise RuntimeError(msg) from exc
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    return requests_cache.CachedSession(
+    return rc.CachedSession(
         cache_name=str(cache_path),
         backend="sqlite",
         expire_after=timedelta(hours=ttl_hours),
@@ -407,12 +413,15 @@ def fetch_snapshot(
     try:
         try:
             response = http_session.get(url, headers=headers, timeout=timeout_s)
-        except requests.RequestException as exc:
+        except Exception as exc:
+            if isinstance(exc, CatalogFetchError):
+                raise
             msg = f"Network error fetching {url}: {exc}"
             raise CatalogFetchError(msg, url=url, status_code=None) from exc
     finally:
-        if owns_session and isinstance(http_session, requests.Session):
-            http_session.close()
+        close_fn: Any = getattr(http_session, "close", None)
+        if owns_session and callable(close_fn):
+            close_fn()
 
     if response.status_code != 200:
         hint = (
@@ -658,7 +667,7 @@ def fetch_iers_eop(
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(response.content)
         return output_path
-    except (requests.RequestException, CatalogFetchError) as exc:
+    except Exception as exc:
         if fallback_path is not None and fallback_path.is_file():
             logger.warning(
                 "IERS EOP fetch failed (%s); using offline fallback %s", exc, fallback_path
@@ -669,5 +678,6 @@ def fetch_iers_eop(
         msg = f"Network error fetching IERS EOP from {url}: {exc}"
         raise CatalogFetchError(msg, url=url, status_code=None) from exc
     finally:
-        if owns_session and isinstance(http_session, requests.Session):
-            http_session.close()
+        close_fn: Any = getattr(http_session, "close", None)
+        if owns_session and callable(close_fn):
+            close_fn()

@@ -51,7 +51,7 @@ jobs:
           enable-cache: true
 
       - name: Install Python dependencies
-        run: uv sync --frozen --python 3.12
+        run: uv sync --frozen --extra fetch --python 3.12
 
       - name: Restore last live Pages bundle for fail-safe fallback
         continue-on-error: true

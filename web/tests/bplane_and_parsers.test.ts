@@ -3,6 +3,13 @@ import test from "node:test";
 import { computeAlfanoPcMaxUnbounded, computePc2dPrincipal } from "../src/lib/bplanePc";
 import { computeCdmPc, parseCdm, SAMPLE_CCSDS_CDM_KVN } from "../src/lib/cdmParser";
 import { interpolateOemEci, parseCcsdsOem } from "../src/lib/oemParser";
+import { decodePickIdRgb, encodePickIdRgb, findNearestPickIdInPatch } from "../src/lib/picking";
+import {
+  getCatalogObjectFromSoA,
+  getSoATransferables,
+  packObjectsToSoA,
+} from "../src/lib/shardLoader";
+import type { CatalogObject } from "../src/types";
 
 interface CaraCase {
   name: string;
@@ -151,4 +158,62 @@ test("oemParser parses KVN states, interpolates midpoint, and enforces size/stat
 
   assert.throws(() => parseCcsdsOem(oemText, { maxBytes: 64 }), /size limit/);
   assert.throws(() => parseCcsdsOem(oemText, { maxStates: 2 }), /state vector limit/);
+});
+
+test("GPU 24-bit color-ID picking round-trips 50k+ indices and picks nearest center pixel", () => {
+  for (const idx of [0, 1, 255, 256, 17_000, 50_000, 123_456]) {
+    const [r, g, b] = encodePickIdRgb(idx);
+    const decoded = decodePickIdRgb(Math.round(r * 255), Math.round(g * 255), Math.round(b * 255));
+    assert.equal(decoded, idx);
+  }
+  assert.equal(decodePickIdRgb(0, 0, 0), -1);
+
+  const patch = new Uint8Array(9 * 9 * 4);
+  // Put index 42 at edge (0, 0) and index 49999 near center (4, 5)
+  const [r1, g1, b1] = encodePickIdRgb(42);
+  patch[0] = Math.round(r1 * 255);
+  patch[1] = Math.round(g1 * 255);
+  patch[2] = Math.round(b1 * 255);
+  const [r2, g2, b2] = encodePickIdRgb(49_999);
+  const off2 = (5 * 9 + 4) * 4;
+  patch[off2] = Math.round(r2 * 255);
+  patch[off2 + 1] = Math.round(g2 * 255);
+  patch[off2 + 2] = Math.round(b2 * 255);
+  assert.equal(findNearestPickIdInPatch(patch, 9), 49_999);
+});
+
+test("PackedCatalogSoA packs and round-trips CatalogObject with transferable ArrayBuffers", () => {
+  const sample: CatalogObject = {
+    OBJECT_NAME: "ISS (ZARYA)",
+    OBJECT_ID: "1998-067A",
+    EPOCH: "2026-06-01T00:00:00.000000",
+    MEAN_MOTION: 15.5,
+    ECCENTRICITY: 0.0005,
+    INCLINATION: 51.64,
+    RA_OF_ASC_NODE: 120.0,
+    ARG_OF_PERICENTER: 40.0,
+    MEAN_ANOMALY: 15.0,
+    EPHEMERIS_TYPE: 0,
+    CLASSIFICATION_TYPE: "U",
+    NORAD_CAT_ID: 25544,
+    NORAD_CAT_ID_STR: "25544",
+    ELEMENT_SET_NO: 999,
+    REV_AT_EPOCH: 50000,
+    BSTAR: 0.0001,
+    MEAN_MOTION_DOT: 0.00001,
+    MEAN_MOTION_DDOT: 0,
+    GROUPS: ["stations"],
+    PERIGEE_KM: 418.5,
+    APOGEE_KM: 422.5,
+    REGIME: "LEO",
+    ELEMENT_AGE_DAYS: 0.25,
+    STALE_WARNING: false,
+  };
+  const soa = packObjectsToSoA([sample]);
+  assert.equal(soa.count, 1);
+  assert.equal(getSoATransferables(soa).length, 17);
+  const roundTripped = getCatalogObjectFromSoA(soa, 0);
+  assert.equal(roundTripped.NORAD_CAT_ID_STR, "25544");
+  assert.equal(roundTripped.MEAN_MOTION, 15.5);
+  assert.equal(roundTripped.REGIME, "LEO");
 });

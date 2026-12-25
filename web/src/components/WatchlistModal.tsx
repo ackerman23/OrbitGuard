@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { getSharedSgp4Worker, subscribeSgp4Worker } from "../lib/workerPool";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import { IconClose } from "./Icons";
 
@@ -28,7 +29,7 @@ export function WatchlistModal({
   const [results, setResults] = useState<ConjunctionCandidate[] | null>(null);
   const [pairsScreened, setPairsScreened] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const workerRef = useRef<Worker | null>(null);
+  const unsubRef = useRef<(() => void) | null>(null);
 
   const byId = useMemo(() => {
     const m = new Map<string, CatalogObject>();
@@ -38,8 +39,8 @@ export function WatchlistModal({
 
   useEffect(() => {
     return () => {
-      workerRef.current?.terminate();
-      workerRef.current = null;
+      unsubRef.current?.();
+      unsubRef.current = null;
     };
   }, []);
 
@@ -63,36 +64,35 @@ export function WatchlistModal({
     setIsRunning(true);
     setResults(null);
 
-    workerRef.current?.terminate();
-    const worker = new Worker(new URL("../workers/sgp4Worker.ts", import.meta.url), {
-      type: "module",
-    });
-    workerRef.current = worker;
+    unsubRef.current?.();
+    const worker = getSharedSgp4Worker();
+    if (!worker) {
+      setError("Web Worker is unavailable in this browser.");
+      setIsRunning(false);
+      return;
+    }
 
-    worker.onmessage = (e: MessageEvent) => {
-      const msg = e.data;
-      if (msg.type === "ready") {
-        worker.postMessage({
-          type: "screen_watchlist",
-          primaryIds: watchlistIds,
-          startMs: Date.now(),
-          durationHours: hours,
-          thresholdKm,
-        });
-      } else if (msg.type === "screen_watchlist_result") {
+    unsubRef.current = subscribeSgp4Worker((msg) => {
+      if (msg.type === "screen_watchlist_result") {
         setResults(msg.candidates as ConjunctionCandidate[]);
         setPairsScreened(msg.pairsScreened as number);
         setIsRunning(false);
-        worker.terminate();
-        workerRef.current = null;
+        unsubRef.current?.();
+        unsubRef.current = null;
       } else if (msg.type === "screen_watchlist_error") {
         setError(String(msg.error));
         setIsRunning(false);
-        worker.terminate();
-        workerRef.current = null;
+        unsubRef.current?.();
+        unsubRef.current = null;
       }
-    };
-    worker.postMessage({ type: "init", objects });
+    });
+    worker.postMessage({
+      type: "screen_watchlist",
+      primaryIds: watchlistIds,
+      startMs: Date.now(),
+      durationHours: hours,
+      thresholdKm,
+    });
   };
 
   return (

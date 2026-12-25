@@ -13,6 +13,9 @@ import type {
   OrbitFrame,
 } from "../types";
 import { latLonToSceneEcef, sceneEcefToLatLon } from "../lib/passUtils";
+import { encodePickIdRgb, findNearestPickIdInPatch } from "../lib/picking";
+import { getSoATransferables, packObjectsToSoA } from "../lib/shardLoader";
+import { getSharedSgp4Worker, subscribeSgp4Worker } from "../lib/workerPool";
 import {
   computeGmst,
   computeHorizonHalfAngleRad,
@@ -47,6 +50,7 @@ interface OrbitalGlobeProps {
   pickingGroundStation?: boolean;
   flyNonce: number;
   resetViewNonce: number;
+  paused?: boolean;
   onSelectObject: (obj: CatalogObject | null) => void;
   onHoverObject?: (info: HoveredSatInfo | null) => void;
   onPickGroundStation?: (latDeg: number, lonDeg: number) => void;
@@ -221,6 +225,7 @@ export function OrbitalGlobe({
   pickingGroundStation = false,
   flyNonce,
   resetViewNonce,
+  paused = false,
   onSelectObject,
   onHoverObject,
   onPickGroundStation,
@@ -238,6 +243,7 @@ export function OrbitalGlobe({
   const followRef = useRef<boolean>(followFocus);
   const flyNonceRef = useRef<number>(flyNonce);
   const resetNonceRef = useRef<number>(resetViewNonce);
+  const pausedRef = useRef<boolean>(paused);
   const onSelectRef = useRef(onSelectObject);
   const onHoverRef = useRef(onHoverObject);
   const onPickGroundRef = useRef(onPickGroundStation);
@@ -263,6 +269,7 @@ export function OrbitalGlobe({
   followRef.current = followFocus;
   flyNonceRef.current = flyNonce;
   resetNonceRef.current = resetViewNonce;
+  pausedRef.current = paused;
   onSelectRef.current = onSelectObject;
   onHoverRef.current = onHoverObject;
   onPickGroundRef.current = onPickGroundStation;
@@ -307,21 +314,14 @@ export function OrbitalGlobe({
     let currentSats: FleetSatMeta[] = [];
     const satById = new Map<string, FleetSatMeta>();
 
-    // Offload fleet SGP4 propagation to a dedicated Web Worker (zero-allocation ping-pong Float32Array)
+    // Shared singleton SGP4 Web Worker (zero-allocation ping-pong Float32Array + SoA transfer)
     let workerReady = false;
     let workerBusy = false;
     let recycleBuffer: ArrayBuffer | null = null;
     let lastWorkerDispatchMs = 0;
     let workerMaskDirty = true;
     let activeVisibleCount = 0;
-    let worker: Worker | null = null;
-    try {
-      worker = new Worker(new URL("../workers/sgp4Worker.ts", import.meta.url), {
-        type: "module",
-      });
-    } catch {
-      worker = null;
-    }
+    const worker: Worker | null = getSharedSgp4Worker();
 
     THREE.ColorManagement.enabled = true;
     const scene = new THREE.Scene();
@@ -606,7 +606,7 @@ export function OrbitalGlobe({
     });
     scene.add(new THREE.Mesh(atmoGeo, atmoMat));
 
-    // Typed fleet reticle layers
+    // Typed fleet reticle layers + O(1) GPU Color-ID Picking FBO scene
     interface FleetLayer {
       kind: ObjectClass;
       list: FleetSatMeta[];
@@ -616,16 +616,36 @@ export function OrbitalGlobe({
       mat: THREE.PointsMaterial;
       tex: THREE.CanvasTexture;
       points: THREE.Points;
+      pickGeo: THREE.BufferGeometry;
+      pickMat: THREE.ShaderMaterial;
+      pickPoints: THREE.Points;
     }
+
+    const PICK_PATCH = 9;
+    const pickingScene = new THREE.Scene();
+    pickingScene.background = new THREE.Color(0x000000);
+    const pickingTarget = new THREE.WebGLRenderTarget(PICK_PATCH, PICK_PATCH, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+    });
+    const pickPixelBuffer = new Uint8Array(PICK_PATCH * PICK_PATCH * 4);
+    const pickEarthGeo = new THREE.SphereGeometry(0.996, 36, 24);
+    const pickEarthMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+    pickingScene.add(new THREE.Mesh(pickEarthGeo, pickEarthMat));
 
     let fleetLayers: FleetLayer[] = [];
 
     const applyFleet = (nextSats: FleetSatMeta[]) => {
       for (const layer of fleetLayers) {
         scene.remove(layer.points);
+        pickingScene.remove(layer.pickPoints);
         layer.geo.dispose();
         layer.mat.dispose();
         layer.tex.dispose();
+        layer.pickGeo.dispose();
+        layer.pickMat.dispose();
       }
       currentSats = nextSats;
       satById.clear();
@@ -646,11 +666,10 @@ export function OrbitalGlobe({
         const positions = new Float32Array(count * 3);
         positions.fill(1e6);
         const colors = new Float32Array(count * 3);
+        const posAttr = new THREE.BufferAttribute(positions, 3);
         const geo = new THREE.BufferGeometry();
-        geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute("position", posAttr);
         geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-        // Fixed bounding sphere covering all Earth orbits so raycasting never locks onto
-        // the initial (1e6, 1e6, 1e6) off-screen sentinel positions before the worker responds.
         geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
         const tex = createMarkerTexture(kind);
         const mat = new THREE.PointsMaterial({
@@ -674,7 +693,55 @@ export function OrbitalGlobe({
         const points = new THREE.Points(geo, mat);
         points.frustumCulled = false;
         scene.add(points);
-        return { kind, list, positions, colors, geo, mat, tex, points };
+
+        // Share the exact same position BufferAttribute for O(1) GPU Color-ID picking
+        const pickIds = new Float32Array(count * 3);
+        for (let i = 0; i < list.length; i++) {
+          const [r, g, b] = encodePickIdRgb(list[i].globalIdx);
+          pickIds[i * 3] = r;
+          pickIds[i * 3 + 1] = g;
+          pickIds[i * 3 + 2] = b;
+        }
+        const pickGeo = new THREE.BufferGeometry();
+        pickGeo.setAttribute("position", posAttr);
+        pickGeo.setAttribute("aPickId", new THREE.BufferAttribute(pickIds, 3));
+        pickGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 100);
+        const pickMat = new THREE.ShaderMaterial({
+          vertexShader: `
+            attribute vec3 aPickId;
+            varying vec3 vPickId;
+            void main() {
+              vPickId = aPickId;
+              vec4 mv = modelViewMatrix * vec4(position, 1.0);
+              gl_Position = projectionMatrix * mv;
+              gl_PointSize = position.x > 1e5 ? 0.0 : ${kind === "station" ? "11.0" : "8.0"};
+            }
+          `,
+          fragmentShader: `
+            varying vec3 vPickId;
+            void main() {
+              if (length(gl_PointCoord - vec2(0.5)) > 0.5) discard;
+              gl_FragColor = vec4(vPickId, 1.0);
+            }
+          `,
+        });
+        const pickPoints = new THREE.Points(pickGeo, pickMat);
+        pickPoints.frustumCulled = false;
+        pickingScene.add(pickPoints);
+
+        return {
+          kind,
+          list,
+          positions,
+          colors,
+          geo,
+          mat,
+          tex,
+          points,
+          pickGeo,
+          pickMat,
+          pickPoints,
+        };
       });
 
       activeVisibleCount = currentSats.length;
@@ -684,40 +751,50 @@ export function OrbitalGlobe({
       workerMaskDirty = true;
       colorDirtyRef.current = true;
       if (worker && currentSats.length > 0) {
-        worker.postMessage({ type: "init", objects: currentSats.map((s) => s.obj) });
+        const soa = packObjectsToSoA(currentSats.map((s) => s.obj));
+        worker.postMessage({ type: "init_soa", soa }, getSoATransferables(soa));
       }
     };
 
-    if (worker) {
-      worker.onmessage = (e: MessageEvent) => {
-        const data = e.data;
-        if (data.type === "ready") {
-          workerReady = true;
-          workerMaskDirty = true;
-        } else if (data.type === "positions") {
-          workerBusy = false;
-          const buf = data.buffer as ArrayBuffer;
-          const flat = new Float32Array(buf);
-          // Ignore stale buffers from before an incremental shard merge
-          if (flat.length < currentSats.length * 3) {
-            return;
-          }
-          for (const layer of fleetLayers) {
-            for (let i = 0; i < layer.list.length; i++) {
-              const gIdx = layer.list[i].globalIdx * 3;
-              layer.positions[i * 3] = flat[gIdx];
-              layer.positions[i * 3 + 1] = flat[gIdx + 1];
-              layer.positions[i * 3 + 2] = flat[gIdx + 2];
-            }
-            if (layer.list.length > 0) {
-              (layer.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-            }
-          }
-          // Return buffer to ping-pong pool for zero-allocation reuse on next tick
-          recycleBuffer = buf;
+    let lastOrbitKeyA = "";
+    let lastOrbitKeyB = "";
+
+    const unsubscribeWorker = subscribeSgp4Worker((data) => {
+      if (data.type === "ready") {
+        workerReady = true;
+        workerMaskDirty = true;
+      } else if (data.type === "positions") {
+        workerBusy = false;
+        const buf = data.buffer as ArrayBuffer;
+        const flat = new Float32Array(buf);
+        if (flat.length < currentSats.length * 3) {
+          return;
         }
-      };
-    }
+        for (const layer of fleetLayers) {
+          for (let i = 0; i < layer.list.length; i++) {
+            const gIdx = layer.list[i].globalIdx * 3;
+            layer.positions[i * 3] = flat[gIdx];
+            layer.positions[i * 3 + 1] = flat[gIdx + 1];
+            layer.positions[i * 3 + 2] = flat[gIdx + 2];
+          }
+          if (layer.list.length > 0) {
+            (layer.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+          }
+        }
+        recycleBuffer = buf;
+      } else if (data.type === "orbit_track_result") {
+        const pts = new Float32Array(data.buffer as ArrayBuffer);
+        if (data.slot === "A" && data.requestKey === lastOrbitKeyA) {
+          orbitGeoA.setAttribute("position", new THREE.BufferAttribute(pts, 3));
+          orbitGeoA.computeBoundingSphere();
+          orbitLineA.visible = pts.length > 0;
+        } else if (data.slot === "B" && data.requestKey === lastOrbitKeyB) {
+          orbitGeoB.setAttribute("position", new THREE.BufferAttribute(pts, 3));
+          orbitGeoB.computeBoundingSphere();
+          orbitLineB.visible = pts.length > 0;
+        }
+      }
+    });
 
     applyFleet(satsRef.current);
     syncFleetRef.current = applyFleet;
@@ -969,31 +1046,26 @@ export function OrbitalGlobe({
     ): { sat: FleetSatMeta; rect: DOMRect } | null => {
       if (currentSats.length === 0) return null;
       const rect = renderer.domElement.getBoundingClientRect();
-      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.params.Points.threshold = THREE.MathUtils.clamp(
-        camera.position.length() * 0.014,
-        0.015,
-        0.28,
-      );
-      raycaster.setFromCamera(pointer, camera);
+      if (rect.width <= 0 || rect.height <= 0) return null;
 
-      let bestDist = Infinity;
-      let bestSat: FleetSatMeta | null = null;
-      for (const layer of fleetLayers) {
-        if (layer.list.length === 0) continue;
-        const hits = raycaster.intersectObject(layer.points, false);
-        for (const h of hits) {
-          if (h.index === undefined || h.index >= layer.list.length) continue;
-          if (layer.positions[h.index * 3] > 1e5) continue;
-          if (h.distance < bestDist) {
-            bestDist = h.distance;
-            bestSat = layer.list[h.index];
-          }
-          break;
-        }
+      // O(1) GPU Color-ID Picking FBO: render a 9x9 patch around cursor in <0.3ms at 50k objects
+      const px = Math.floor(clientX - rect.left);
+      const py = Math.floor(clientY - rect.top);
+      const half = Math.floor(PICK_PATCH / 2);
+      const prevTarget = renderer.getRenderTarget();
+      camera.setViewOffset(rect.width, rect.height, px - half, py - half, PICK_PATCH, PICK_PATCH);
+      renderer.setRenderTarget(pickingTarget);
+      renderer.clear();
+      renderer.render(pickingScene, camera);
+      renderer.readRenderTargetPixels(pickingTarget, 0, 0, PICK_PATCH, PICK_PATCH, pickPixelBuffer);
+      renderer.setRenderTarget(prevTarget);
+      camera.clearViewOffset();
+
+      const pickedGlobalIdx = findNearestPickIdInPatch(pickPixelBuffer, PICK_PATCH);
+      if (pickedGlobalIdx >= 0 && pickedGlobalIdx < currentSats.length) {
+        return { sat: currentSats[pickedGlobalIdx], rect };
       }
-      return bestSat ? { sat: bestSat, rect } : null;
+      return null;
     };
 
     const handlePointerDown = (e: PointerEvent) => {
@@ -1076,8 +1148,6 @@ export function OrbitalGlobe({
     });
     resizeObserver.observe(container);
 
-    let lastOrbitKeyA = "";
-    let lastOrbitKeyB = "";
     let lastGroundTrackKey = "";
     let lastOemTrackKey = "";
     let lastTcaKey = "";
@@ -1098,6 +1168,7 @@ export function OrbitalGlobe({
 
     const animate = (nowMs: number) => {
       rafId = window.requestAnimationFrame(animate);
+      if (pausedRef.current) return;
       const simDate = simTimeRef.current;
       const curFrame = frameRef.current;
       const gmst = computeGmst(simDate);
@@ -1503,16 +1574,28 @@ export function OrbitalGlobe({
         const keyA = `${primarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}:${curFrame}`;
         if (keyA !== lastOrbitKeyA) {
           lastOrbitKeyA = keyA;
-          const pts = sampleOrbitTrack(
-            primarySr,
-            primarySat.obj.MEAN_MOTION,
-            simDate,
-            160,
-            curFrame,
-          );
-          orbitGeoA.setAttribute("position", new THREE.BufferAttribute(pts, 3));
-          orbitGeoA.computeBoundingSphere();
-          orbitLineA.visible = pts.length > 0;
+          if (worker && workerReady) {
+            worker.postMessage({
+              type: "sample_orbit_track",
+              requestKey: keyA,
+              slot: "A",
+              noradId: primarySat.obj.NORAD_CAT_ID_STR,
+              simTimeMs: simDate.getTime(),
+              samples: 160,
+              frame: curFrame,
+            });
+          } else {
+            const pts = sampleOrbitTrack(
+              primarySr,
+              primarySat.obj.MEAN_MOTION,
+              simDate,
+              160,
+              curFrame,
+            );
+            orbitGeoA.setAttribute("position", new THREE.BufferAttribute(pts, 3));
+            orbitGeoA.computeBoundingSphere();
+            orbitLineA.visible = pts.length > 0;
+          }
         }
       } else if (orbitLineA.visible) {
         orbitLineA.visible = false;
@@ -1545,16 +1628,28 @@ export function OrbitalGlobe({
         const keyB = `${secondarySat.obj.NORAD_CAT_ID_STR}:${orbitBucket}:${curFrame}`;
         if (keyB !== lastOrbitKeyB) {
           lastOrbitKeyB = keyB;
-          const pts = sampleOrbitTrack(
-            secondarySr,
-            secondarySat.obj.MEAN_MOTION,
-            simDate,
-            160,
-            curFrame,
-          );
-          orbitGeoB.setAttribute("position", new THREE.BufferAttribute(pts, 3));
-          orbitGeoB.computeBoundingSphere();
-          orbitLineB.visible = pts.length > 0;
+          if (worker && workerReady) {
+            worker.postMessage({
+              type: "sample_orbit_track",
+              requestKey: keyB,
+              slot: "B",
+              noradId: secondarySat.obj.NORAD_CAT_ID_STR,
+              simTimeMs: simDate.getTime(),
+              samples: 160,
+              frame: curFrame,
+            });
+          } else {
+            const pts = sampleOrbitTrack(
+              secondarySr,
+              secondarySat.obj.MEAN_MOTION,
+              simDate,
+              160,
+              curFrame,
+            );
+            orbitGeoB.setAttribute("position", new THREE.BufferAttribute(pts, 3));
+            orbitGeoB.computeBoundingSphere();
+            orbitLineB.visible = pts.length > 0;
+          }
         }
       } else if (orbitLineB.visible) {
         orbitLineB.visible = false;
@@ -1718,7 +1813,10 @@ export function OrbitalGlobe({
     return () => {
       syncFleetRef.current = null;
       window.cancelAnimationFrame(rafId);
-      worker?.terminate();
+      unsubscribeWorker();
+      pickingTarget.dispose();
+      pickEarthGeo.dispose();
+      pickEarthMat.dispose();
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener("webglcontextlost", handleContextLost);
       renderer.domElement.removeEventListener("pointerdown", handlePointerDown);
@@ -1749,6 +1847,8 @@ export function OrbitalGlobe({
         layer.geo.dispose();
         layer.mat.dispose();
         layer.tex.dispose();
+        layer.pickGeo.dispose();
+        layer.pickMat.dispose();
       }
       if (focusMeshA) disposeGroup(focusMeshA);
       if (focusMeshB) disposeGroup(focusMeshB);

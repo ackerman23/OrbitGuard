@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getSharedSgp4Worker, subscribeSgp4Worker } from "../lib/workerPool";
 import type { CatalogObject, ConjunctionCandidate } from "../types";
 import { IconClose } from "./Icons";
 
@@ -19,12 +20,12 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<ConjunctionCandidate[] | null>(null);
   const [screenedCount, setScreenedCount] = useState<number>(0);
-  const workerRef = useRef<Worker | null>(null);
+  const unsubRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     return () => {
-      workerRef.current?.terminate();
-      workerRef.current = null;
+      unsubRef.current?.();
+      unsubRef.current = null;
     };
   }, []);
 
@@ -53,46 +54,38 @@ export function ScreenTleModal({ objects, onClose, onSelectResult }: ScreenTleMo
     setRunning(true);
     setResults(null);
 
-    workerRef.current?.terminate();
-    const worker = new Worker(new URL("../workers/sgp4Worker.ts", import.meta.url), {
-      type: "module",
-    });
-    workerRef.current = worker;
+    unsubRef.current?.();
+    const worker = getSharedSgp4Worker();
+    if (!worker) {
+      setError("Web Worker is unavailable in this browser.");
+      setRunning(false);
+      return;
+    }
 
-    worker.onmessage = (e: MessageEvent) => {
-      const data = e.data;
-      if (data.type === "ready") {
-        worker.postMessage({
-          type: "screen_tle",
-          name,
-          line1,
-          line2,
-          startMs: Date.now(),
-          durationHours: 24,
-          thresholdKm,
-        });
-      } else if (data.type === "screen_tle_result") {
+    unsubRef.current = subscribeSgp4Worker((data) => {
+      if (data.type === "screen_tle_result") {
         setResults(data.candidates as ConjunctionCandidate[]);
         setScreenedCount(data.screenedCount as number);
         setRunning(false);
-        worker.terminate();
-        workerRef.current = null;
+        unsubRef.current?.();
+        unsubRef.current = null;
       } else if (data.type === "screen_tle_error") {
         setError(String(data.error));
         setRunning(false);
-        worker.terminate();
-        workerRef.current = null;
+        unsubRef.current?.();
+        unsubRef.current = null;
       }
-    };
+    });
 
-    worker.onerror = () => {
-      setError("Screening failed in the browser. Check the TLE format and try again.");
-      setRunning(false);
-      worker.terminate();
-      workerRef.current = null;
-    };
-
-    worker.postMessage({ type: "init", objects });
+    worker.postMessage({
+      type: "screen_tle",
+      name,
+      line1,
+      line2,
+      startMs: Date.now(),
+      durationHours: 24,
+      thresholdKm,
+    });
   };
 
   return (

@@ -72,7 +72,7 @@ Depends only on `models.py`, `propagator.py`, `risk.py`, `numpy`, and `scipy`:
 
 A completely static frontend deployed to GitHub Pages via `.github/workflows/deploy-pages.yml` (refreshed every 2 hours UTC) and excluded from PyPI wheel/sdist builds in `pyproject.toml`:
 - **Stack:** Vite + React + TypeScript + Three.js + `satellite.js`.
-- **60 FPS Performance:** Fleet SGP4 propagation runs off the main thread in `web/src/workers/sgp4Worker.ts` using zero-copy `Float32Array` transfers; the simulation clock (`SimClockStore`) updates HUDs without triggering root React re-renders.
+- **60 FPS Performance (`#84`):** Fleet SGP4 propagation, orbit-track sampling, custom TLE screening, and watchlist screening share a single singleton Web Worker (`web/src/lib/workerPool.ts` + `sgp4Worker.ts`) initialized from zero-copy transferable Struct-of-Arrays TypedArrays (`PackedCatalogSoA` in `shardLoader.ts`). Hover/click selection uses an O(1) 24-bit GPU Color-ID Picking FBO (`9×9` pixel patch in `OrbitalGlobe.tsx` + `picking.ts`) instead of linear CPU raycasting, and `OrbitalGlobe` stays mounted (paused) across `RicEncounterView` toggles to preserve the WebGL context. The simulation clock (`SimClockStore`) updates HUDs without triggering root React re-renders.
 - **Features:** NASA Black Marble night city lights blended across the live UTC solar terminator, 1-orbit ECEF ground track & geodesic horizon footprint, interactive **3D RIC / B-plane** view with adjustable $1\sigma$/$3\sigma$ uncertainty ellipsoid (`RicEncounterView.tsx`), browser **CCSDS OEM overlay** (`oemParser.ts`), and local **Screen TLE**.
 
 ---

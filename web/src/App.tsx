@@ -867,7 +867,7 @@ export function App() {
                 </div>
               }
             >
-              {ricViewOpen && selectedConj ? (
+              {ricViewOpen && selectedConj && (
                 <RicEncounterView
                   candidate={selectedConj}
                   objectsById={objectsById}
@@ -875,7 +875,12 @@ export function App() {
                   cdmOverride={activeCdm}
                   onBackToGlobe={() => setRicViewOpen(false)}
                 />
-              ) : (
+              )}
+              <div
+                style={{
+                  display: ricViewOpen && selectedConj ? "none" : "contents",
+                }}
+              >
                 <OrbitalGlobe
                   objects={catalog?.objects ?? []}
                   visibleIds={visibleIds}
@@ -889,6 +894,7 @@ export function App() {
                   pickingGroundStation={pickingGroundStation}
                   flyNonce={flyNonce}
                   resetViewNonce={resetViewNonce}
+                  paused={Boolean(ricViewOpen && selectedConj)}
                   onSelectObject={(obj) => handleSelectSatellite(obj)}
                   onHoverObject={setHoveredSat}
                   onPickGroundStation={(latDeg, lonDeg) => {
@@ -905,7 +911,7 @@ export function App() {
                   onTelemetryUpdate={setTelemetry}
                   onOemDivergenceUpdate={setOemDivergence}
                 />
-              )}
+              </div>
             </Suspense>
           </SceneErrorBoundary>
 

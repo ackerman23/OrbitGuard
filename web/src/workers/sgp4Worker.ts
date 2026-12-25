@@ -1,6 +1,7 @@
 import * as satellite from "satellite.js";
 import type { CatalogObject, ConjunctionCandidate, OrbitFrame } from "../types";
-import { EARTH_RADIUS_KM, initSatrec } from "../lib/orbitMath";
+import { EARTH_RADIUS_KM, initSatrec, sampleOrbitTrack } from "../lib/orbitMath";
+import { getCatalogObjectFromSoA, type PackedCatalogSoA } from "../lib/shardLoader";
 
 interface WorkerSat {
   obj: CatalogObject;
@@ -10,6 +11,7 @@ interface WorkerSat {
 
 type WorkerRequest =
   | { type: "init"; objects: CatalogObject[] }
+  | { type: "init_soa"; soa: PackedCatalogSoA }
   | { type: "set_mask"; mask: Uint8Array }
   | {
       type: "propagate";
@@ -17,6 +19,15 @@ type WorkerRequest =
       frame: OrbitFrame;
       hiddenIds: string[];
       recycleBuffer?: ArrayBuffer;
+    }
+  | {
+      type: "sample_orbit_track";
+      requestKey: string;
+      slot: "A" | "B";
+      noradId: string;
+      simTimeMs: number;
+      samples: number;
+      frame: OrbitFrame;
     }
   | {
       type: "screen_tle";
@@ -395,6 +406,48 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       satList[i] = { obj, satrec: initSatrec(obj), id: obj.NORAD_CAT_ID_STR };
     }
     self.postMessage({ type: "ready", count: satList.length });
+    return;
+  }
+
+  if (msg.type === "init_soa") {
+    const soa = msg.soa;
+    satList = new Array<WorkerSat>(soa.count);
+    activeMask = null;
+    for (let i = 0; i < soa.count; i++) {
+      const obj = getCatalogObjectFromSoA(soa, i);
+      satList[i] = { obj, satrec: initSatrec(obj), id: obj.NORAD_CAT_ID_STR };
+    }
+    self.postMessage({ type: "ready", count: satList.length });
+    return;
+  }
+
+  if (msg.type === "sample_orbit_track") {
+    const sat = satList.find((s) => s.id === msg.noradId);
+    if (!sat || !sat.satrec) {
+      self.postMessage({
+        type: "orbit_track_result",
+        requestKey: msg.requestKey,
+        slot: msg.slot,
+        buffer: new Float32Array(0).buffer,
+      });
+      return;
+    }
+    const pts = sampleOrbitTrack(
+      sat.satrec,
+      sat.obj.MEAN_MOTION,
+      new Date(msg.simTimeMs),
+      msg.samples,
+      msg.frame,
+    );
+    (self as unknown as Worker).postMessage(
+      {
+        type: "orbit_track_result",
+        requestKey: msg.requestKey,
+        slot: msg.slot,
+        buffer: pts.buffer,
+      },
+      [pts.buffer],
+    );
     return;
   }
 

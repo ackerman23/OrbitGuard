@@ -405,7 +405,7 @@ class EphemerisState(BaseModel):
 
     EPOCH: datetime
     POSITION_KM: tuple[float, float, float]
-    VELOCITY_KMS: tuple[float, float, float]
+    VELOCITY_KMS: tuple[float, float, float] | None = None
 
     @field_validator("EPOCH", mode="after")
     @classmethod
@@ -468,6 +468,8 @@ class EphemerisSegment(BaseModel):
     INTERPOLATION_DEGREE: int = Field(default=7, ge=1, le=15)
     STATES: list[EphemerisState] = Field(min_length=2)
     COVARIANCES: list[CovarianceMatrix] = Field(default_factory=list)
+    PHYSICAL_PROPERTIES: dict[str, float] = Field(default_factory=dict)
+    MANEUVERS: list[dict[str, object]] = Field(default_factory=list)
 
     @field_validator("REF_FRAME", mode="before")
     @classmethod
@@ -496,8 +498,10 @@ class EphemerisSegment(BaseModel):
             msg = "INTERPOLATION must be a string"
             raise ValueError(msg)
         cleaned = value.strip().upper()
-        if cleaned not in {"HERMITE", "LAGRANGE"}:
-            msg = f"Unsupported INTERPOLATION {value!r}; expected 'HERMITE' or 'LAGRANGE'"
+        if cleaned not in {"HERMITE", "LAGRANGE", "LINEAR"}:
+            msg = (
+                f"Unsupported INTERPOLATION {value!r}; expected 'HERMITE', 'LAGRANGE', or 'LINEAR'"
+            )
             raise ValueError(msg)
         return cleaned
 

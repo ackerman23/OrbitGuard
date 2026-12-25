@@ -27,10 +27,11 @@ def test_package_version() -> None:
 
 
 def test_core_modules_have_no_io_or_ui_imports() -> None:
-    for module_name in ("frames.py", "propagator.py", "screening.py", "risk.py"):
+    for module_name in ("frames.py", "ccsds.py", "propagator.py", "screening.py", "risk.py"):
         imports = _imported_top_level_modules(SRC_DIR / module_name)
         overlap = imports & FORBIDDEN_CORE_IMPORTS
         assert not overlap, f"{module_name} must not import {sorted(overlap)}"
     assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "frames.py")
+    assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "ccsds.py")
     assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "screening.py")
     assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "risk.py")

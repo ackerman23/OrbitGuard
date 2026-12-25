@@ -368,16 +368,27 @@ class _CompiledSegment:
             [s.POSITION_KM for s in segment.STATES],
             dtype=np.float64,
         )
-        self.velocities = np.array(
-            [s.VELOCITY_KMS for s in segment.STATES],
-            dtype=np.float64,
+        has_vel = all(s.VELOCITY_KMS is not None for s in segment.STATES)
+        self.velocities = (
+            np.array(
+                [s.VELOCITY_KMS for s in segment.STATES if s.VELOCITY_KMS is not None],
+                dtype=np.float64,
+            )
+            if has_vel
+            else np.zeros((len(segment.STATES), 3), dtype=np.float64)
         )
         self.valid_start_s = (segment.effective_start_time - self.epoch0).total_seconds()
         self.valid_stop_s = (segment.effective_stop_time - self.epoch0).total_seconds()
-        self.interpolation = segment.INTERPOLATION
+        self.interpolation = (
+            "LAGRANGE"
+            if (segment.INTERPOLATION == "HERMITE" and not has_vel)
+            else segment.INTERPOLATION
+        )
         self.num_states = len(segment.STATES)
 
-        if self.interpolation == "HERMITE":
+        if self.interpolation == "LINEAR":
+            self.stencil_k = min(self.num_states, 2)
+        elif self.interpolation == "HERMITE":
             # k nodes with (r, v) yields polynomial of degree 2k - 1
             desired_k = max(2, (segment.INTERPOLATION_DEGREE + 1) // 2)
             self.stencil_k = min(self.num_states, desired_k)

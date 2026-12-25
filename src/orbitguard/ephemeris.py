@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 from dataclasses import dataclass
@@ -160,6 +161,8 @@ def _build_segment(
     meta: dict[str, str],
     states: list[EphemerisState],
     covariances: list[CovarianceMatrix],
+    physical_properties: dict[str, float] | None = None,
+    maneuvers: list[dict[str, object]] | None = None,
 ) -> EphemerisSegment:
     """Validate and construct an EphemerisSegment from parsed metadata and state rows."""
     if len(states) < 2:
@@ -202,6 +205,8 @@ def _build_segment(
             INTERPOLATION_DEGREE=degree,
             STATES=states,
             COVARIANCES=covariances,
+            PHYSICAL_PROPERTIES=physical_properties or {},
+            MANEUVERS=maneuvers or [],
         )
     except ValidationError as exc:
         msg = f"Invalid CCSDS {fmt} segment: {exc}"
@@ -325,24 +330,39 @@ def parse_oem_text(
 
         if mode == "DATA":
             tokens = line.split()
-            if len(tokens) < 7:
+            if len(tokens) < 4:
                 msg = (
-                    f"Expected at least 7 columns in OEM state row at line {line_no}: {raw_line!r}"
+                    f"Expected at least 4 columns (epoch + XYZ) in OEM state row at line "
+                    f"{line_no}: {raw_line!r}"
                 )
                 raise EphemerisParseError(msg)
             epoch = _parse_ccsds_timestamp(tokens[0])
-            try:
-                vals = [float(tok) for tok in tokens[1:7]]
-            except ValueError as exc:
-                msg = f"Invalid numeric values in OEM state row at line {line_no}: {raw_line!r}"
-                raise EphemerisParseError(msg) from exc
-            states.append(
-                EphemerisState(
-                    EPOCH=epoch,
-                    POSITION_KM=(vals[0], vals[1], vals[2]),
-                    VELOCITY_KMS=(vals[3], vals[4], vals[5]),
+            if len(tokens) >= 7:
+                try:
+                    vals = [float(tok) for tok in tokens[1:7]]
+                except ValueError as exc:
+                    msg = f"Invalid numeric values in OEM state row at line {line_no}: {raw_line!r}"
+                    raise EphemerisParseError(msg) from exc
+                states.append(
+                    EphemerisState(
+                        EPOCH=epoch,
+                        POSITION_KM=(vals[0], vals[1], vals[2]),
+                        VELOCITY_KMS=(vals[3], vals[4], vals[5]),
+                    )
                 )
-            )
+            else:
+                try:
+                    pos_vals = [float(tok) for tok in tokens[1:4]]
+                except ValueError as exc:
+                    msg = f"Invalid numeric values in OEM state row at line {line_no}: {raw_line!r}"
+                    raise EphemerisParseError(msg) from exc
+                states.append(
+                    EphemerisState(
+                        EPOCH=epoch,
+                        POSITION_KM=(pos_vals[0], pos_vals[1], pos_vals[2]),
+                        VELOCITY_KMS=None,
+                    )
+                )
 
     _flush_segment()
     if not segments:
@@ -380,6 +400,11 @@ def parse_ocm_text(
     current_covs: list[CovarianceMatrix] = []
     cov_pos_scale = 1.0
     cov_vel_scale = 1.0
+
+    phys_props: dict[str, float] = {}
+    maneuvers: list[dict[str, object]] = []
+    man_meta: dict[str, str] = {}
+    man_rows: list[list[str]] = []
 
     raw_segments: list[tuple[dict[str, str], list[EphemerisState], str | None]] = []
 
@@ -440,6 +465,21 @@ def parse_ocm_text(
             cov_blocks.append((cov_meta, current_covs))
             mode = "BODY"
             continue
+        if upper == "PHYS_START":
+            mode = "PHYS"
+            continue
+        if upper == "PHYS_STOP":
+            mode = "BODY"
+            continue
+        if upper == "MAN_START":
+            mode = "MAN"
+            man_meta = {}
+            man_rows = []
+            continue
+        if upper == "MAN_STOP":
+            maneuvers.append({"meta": dict(man_meta), "rows": list(man_rows)})
+            mode = "BODY"
+            continue
 
         if mode == "META":
             kv = _parse_kv(line)
@@ -492,6 +532,25 @@ def parse_ocm_text(
                     ),
                 )
             )
+            continue
+
+        if mode == "PHYS":
+            kv = _parse_kv(line)
+            if kv is not None:
+                key, val = kv
+                val_clean, _ = _strip_unit_token(val)
+                with contextlib.suppress(ValueError):
+                    phys_props[key] = float(val_clean)
+            continue
+
+        if mode == "MAN":
+            kv = _parse_kv(line)
+            if kv is not None:
+                key, val = kv
+                val_clean, _ = _strip_unit_token(val)
+                man_meta[key] = val_clean
+            else:
+                man_rows.append(line.split())
             continue
 
         if mode == "COV":
@@ -574,6 +633,8 @@ def parse_ocm_text(
                 meta=seg_meta,
                 states=seg_states,
                 covariances=seg_covs[idx],
+                physical_properties=phys_props,
+                maneuvers=maneuvers,
             )
         )
     return segments

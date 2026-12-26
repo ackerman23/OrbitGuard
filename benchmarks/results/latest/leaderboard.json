@@ -1,0 +1,169 @@
+{
+  "schema_version": "orbitguard-benchmark-v1",
+  "environment": {
+    "orbitguard_version": "1.1.0",
+    "python_version": "3.12.15",
+    "platform": "Darwin arm64",
+    "cpu_count": 10,
+    "generated_utc": "2026-12-26T16:26:20.276519Z"
+  },
+  "pillar1_pc_accuracy": {
+    "cara_cases": 8,
+    "methods": [
+      {
+        "method": "foster",
+        "cases_evaluated": 8,
+        "max_rel_err_vs_foster": 0.0,
+        "median_us_per_call": 508.54,
+        "passed": true
+      },
+      {
+        "method": "elrod",
+        "cases_evaluated": 8,
+        "max_rel_err_vs_foster": 2.587870807221763e-12,
+        "median_us_per_call": 177.04,
+        "passed": true
+      },
+      {
+        "method": "hall",
+        "cases_evaluated": 8,
+        "max_rel_err_vs_foster": 8.171262559405461e-14,
+        "median_us_per_call": 136.44,
+        "passed": true
+      },
+      {
+        "method": "serra",
+        "cases_evaluated": 8,
+        "max_rel_err_vs_foster": 7.189798062046705e-15,
+        "median_us_per_call": 90.65,
+        "passed": true
+      },
+      {
+        "method": "chan",
+        "cases_evaluated": 8,
+        "max_rel_err_vs_foster": 0.257270865254542,
+        "median_us_per_call": 83.65,
+        "passed": true
+      }
+    ],
+    "alfano_upper_bound_valid": true,
+    "web_ts_parity_passed": true,
+    "web_ts_max_rel_err": 0.0001
+  },
+  "pillar2_recall_accuracy": {
+    "mixed_regime_objects": 200,
+    "mixed_regime_hours": 24.0,
+    "brute_force_hits": 1,
+    "screened_hits": 1,
+    "false_negatives": 0,
+    "recall": 1.0,
+    "socrates_fixture_sha256": "b00fba6a040f4dfcaa0f1b0a2a5d33d21c1ab8e884af491a2435e329bb2fa244",
+    "socrates_matched_pairs": 16,
+    "socrates_max_tca_diff_s": 0.005927,
+    "socrates_max_miss_diff_km": 0.000487
+  },
+  "pillar3_throughput": [
+    {
+      "case_id": "1k_all_vs_all_72h",
+      "mode": "all-vs-all",
+      "num_objects": 1000,
+      "window_hours": 72.0,
+      "coarse_step_s": 30.0,
+      "wall_time_s": 14.78,
+      "peak_rss_mb": 649.0,
+      "encounters_found": 44,
+      "grid_propagations": 8641000
+    },
+    {
+      "case_id": "17k_1_vs_all_72h",
+      "mode": "1-vs-all",
+      "num_objects": 17000,
+      "window_hours": 72.0,
+      "coarse_step_s": 30.0,
+      "wall_time_s": 7.106,
+      "peak_rss_mb": 456.4,
+      "encounters_found": 2,
+      "grid_propagations": 23078200
+    },
+    {
+      "case_id": "50k_1_vs_all_72h",
+      "mode": "1-vs-all",
+      "num_objects": 50000,
+      "window_hours": 72.0,
+      "coarse_step_s": 30.0,
+      "wall_time_s": 19.762,
+      "peak_rss_mb": 441.0,
+      "encounters_found": 15,
+      "grid_propagations": 67573980
+    }
+  ],
+  "pillar4_web_perf": {
+    "dist_total_raw_kb": 993.0,
+    "dist_total_gzip_kb": 289.8,
+    "soa_pack_50k_ms": 2.228,
+    "gpu_pick_decode_50k_ms": 1.573,
+    "cdp_script_path": "benchmarks/web_cdp_bench.mjs"
+  },
+  "pillar5_ccsds_conformance": {
+    "messages_tested": [
+      "CDM",
+      "OPM",
+      "OMM",
+      "OEM",
+      "OCM"
+    ],
+    "formats_tested": [
+      "KVN",
+      "NDM/XML"
+    ],
+    "max_time_drift_us": 0.0,
+    "max_numeric_rel_err": 0.0,
+    "sana_xml_structural_valid": true,
+    "xxe_rejected": true,
+    "non_psd_rejected": true
+  },
+  "peers": [
+    {
+      "tool": "satkit",
+      "version": null,
+      "status": "not_installed",
+      "notes": "Rust-backed Python astrodynamics toolkit (SGP4 + frames) (install in benchmark container to compare)",
+      "metric_wall_s": null
+    },
+    {
+      "tool": "skyfield",
+      "version": null,
+      "status": "not_installed",
+      "notes": "Pure-Python astronomy & SGP4 propagation library (install in benchmark container to compare)",
+      "metric_wall_s": null
+    },
+    {
+      "tool": "orekit",
+      "version": null,
+      "status": "not_installed",
+      "notes": "Java/Python mission-grade astrodynamics library (JPL/ESA) (install in benchmark container to compare)",
+      "metric_wall_s": null
+    },
+    {
+      "tool": "caspy",
+      "version": null,
+      "status": "not_installed",
+      "notes": "Python conjunction assessment library (install in benchmark container to compare)",
+      "metric_wall_s": null
+    },
+    {
+      "tool": "ssapy",
+      "version": null,
+      "status": "not_installed",
+      "notes": "LLNL Space Situational Awareness Python library (install in benchmark container to compare)",
+      "metric_wall_s": null
+    },
+    {
+      "tool": "orbveil",
+      "version": null,
+      "status": "not_installed",
+      "notes": "Open-source conjunction screening peer (install in benchmark container to compare)",
+      "metric_wall_s": null
+    }
+  ]
+}

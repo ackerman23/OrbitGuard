@@ -1,0 +1,438 @@
+{
+  "$defs": {
+    "EnvironmentInfo": {
+      "properties": {
+        "cpu_count": {
+          "minimum": 1,
+          "title": "Cpu Count",
+          "type": "integer"
+        },
+        "generated_utc": {
+          "format": "date-time",
+          "title": "Generated Utc",
+          "type": "string"
+        },
+        "orbitguard_version": {
+          "title": "Orbitguard Version",
+          "type": "string"
+        },
+        "platform": {
+          "title": "Platform",
+          "type": "string"
+        },
+        "python_version": {
+          "title": "Python Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "orbitguard_version",
+        "python_version",
+        "platform",
+        "cpu_count",
+        "generated_utc"
+      ],
+      "title": "EnvironmentInfo",
+      "type": "object"
+    },
+    "PcMethodBenchmark": {
+      "properties": {
+        "cases_evaluated": {
+          "minimum": 1,
+          "title": "Cases Evaluated",
+          "type": "integer"
+        },
+        "max_rel_err_vs_foster": {
+          "minimum": 0.0,
+          "title": "Max Rel Err Vs Foster",
+          "type": "number"
+        },
+        "median_us_per_call": {
+          "minimum": 0.0,
+          "title": "Median Us Per Call",
+          "type": "number"
+        },
+        "method": {
+          "title": "Method",
+          "type": "string"
+        },
+        "passed": {
+          "title": "Passed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "method",
+        "cases_evaluated",
+        "max_rel_err_vs_foster",
+        "median_us_per_call",
+        "passed"
+      ],
+      "title": "PcMethodBenchmark",
+      "type": "object"
+    },
+    "PeerComparisonEntry": {
+      "properties": {
+        "metric_wall_s": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric Wall S"
+        },
+        "notes": {
+          "default": "",
+          "title": "Notes",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "benchmarked",
+            "not_installed",
+            "error"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Version"
+        }
+      },
+      "required": [
+        "tool",
+        "status"
+      ],
+      "title": "PeerComparisonEntry",
+      "type": "object"
+    },
+    "Pillar1PcAccuracy": {
+      "properties": {
+        "alfano_upper_bound_valid": {
+          "title": "Alfano Upper Bound Valid",
+          "type": "boolean"
+        },
+        "cara_cases": {
+          "minimum": 1,
+          "title": "Cara Cases",
+          "type": "integer"
+        },
+        "methods": {
+          "items": {
+            "$ref": "#/$defs/PcMethodBenchmark"
+          },
+          "title": "Methods",
+          "type": "array"
+        },
+        "web_ts_max_rel_err": {
+          "minimum": 0.0,
+          "title": "Web Ts Max Rel Err",
+          "type": "number"
+        },
+        "web_ts_parity_passed": {
+          "title": "Web Ts Parity Passed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cara_cases",
+        "methods",
+        "alfano_upper_bound_valid",
+        "web_ts_parity_passed",
+        "web_ts_max_rel_err"
+      ],
+      "title": "Pillar1PcAccuracy",
+      "type": "object"
+    },
+    "Pillar2RecallAccuracy": {
+      "properties": {
+        "brute_force_hits": {
+          "minimum": 0,
+          "title": "Brute Force Hits",
+          "type": "integer"
+        },
+        "false_negatives": {
+          "minimum": 0,
+          "title": "False Negatives",
+          "type": "integer"
+        },
+        "mixed_regime_hours": {
+          "exclusiveMinimum": 0.0,
+          "title": "Mixed Regime Hours",
+          "type": "number"
+        },
+        "mixed_regime_objects": {
+          "minimum": 1,
+          "title": "Mixed Regime Objects",
+          "type": "integer"
+        },
+        "recall": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Recall",
+          "type": "number"
+        },
+        "screened_hits": {
+          "minimum": 0,
+          "title": "Screened Hits",
+          "type": "integer"
+        },
+        "socrates_fixture_sha256": {
+          "maxLength": 64,
+          "minLength": 64,
+          "title": "Socrates Fixture Sha256",
+          "type": "string"
+        },
+        "socrates_matched_pairs": {
+          "minimum": 0,
+          "title": "Socrates Matched Pairs",
+          "type": "integer"
+        },
+        "socrates_max_miss_diff_km": {
+          "minimum": 0.0,
+          "title": "Socrates Max Miss Diff Km",
+          "type": "number"
+        },
+        "socrates_max_tca_diff_s": {
+          "minimum": 0.0,
+          "title": "Socrates Max Tca Diff S",
+          "type": "number"
+        }
+      },
+      "required": [
+        "mixed_regime_objects",
+        "mixed_regime_hours",
+        "brute_force_hits",
+        "screened_hits",
+        "false_negatives",
+        "recall",
+        "socrates_fixture_sha256",
+        "socrates_matched_pairs",
+        "socrates_max_tca_diff_s",
+        "socrates_max_miss_diff_km"
+      ],
+      "title": "Pillar2RecallAccuracy",
+      "type": "object"
+    },
+    "Pillar3ThroughputCase": {
+      "properties": {
+        "case_id": {
+          "title": "Case Id",
+          "type": "string"
+        },
+        "coarse_step_s": {
+          "exclusiveMinimum": 0.0,
+          "title": "Coarse Step S",
+          "type": "number"
+        },
+        "encounters_found": {
+          "minimum": 0,
+          "title": "Encounters Found",
+          "type": "integer"
+        },
+        "grid_propagations": {
+          "minimum": 0,
+          "title": "Grid Propagations",
+          "type": "integer"
+        },
+        "mode": {
+          "enum": [
+            "1-vs-all",
+            "all-vs-all"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "num_objects": {
+          "minimum": 1,
+          "title": "Num Objects",
+          "type": "integer"
+        },
+        "peak_rss_mb": {
+          "minimum": 0.0,
+          "title": "Peak Rss Mb",
+          "type": "number"
+        },
+        "wall_time_s": {
+          "minimum": 0.0,
+          "title": "Wall Time S",
+          "type": "number"
+        },
+        "window_hours": {
+          "exclusiveMinimum": 0.0,
+          "title": "Window Hours",
+          "type": "number"
+        }
+      },
+      "required": [
+        "case_id",
+        "mode",
+        "num_objects",
+        "window_hours",
+        "coarse_step_s",
+        "wall_time_s",
+        "peak_rss_mb",
+        "encounters_found",
+        "grid_propagations"
+      ],
+      "title": "Pillar3ThroughputCase",
+      "type": "object"
+    },
+    "Pillar4WebPerf": {
+      "properties": {
+        "cdp_script_path": {
+          "default": "benchmarks/web_cdp_bench.mjs",
+          "title": "Cdp Script Path",
+          "type": "string"
+        },
+        "dist_total_gzip_kb": {
+          "minimum": 0.0,
+          "title": "Dist Total Gzip Kb",
+          "type": "number"
+        },
+        "dist_total_raw_kb": {
+          "minimum": 0.0,
+          "title": "Dist Total Raw Kb",
+          "type": "number"
+        },
+        "gpu_pick_decode_50k_ms": {
+          "minimum": 0.0,
+          "title": "Gpu Pick Decode 50K Ms",
+          "type": "number"
+        },
+        "soa_pack_50k_ms": {
+          "minimum": 0.0,
+          "title": "Soa Pack 50K Ms",
+          "type": "number"
+        }
+      },
+      "required": [
+        "dist_total_raw_kb",
+        "dist_total_gzip_kb",
+        "soa_pack_50k_ms",
+        "gpu_pick_decode_50k_ms"
+      ],
+      "title": "Pillar4WebPerf",
+      "type": "object"
+    },
+    "Pillar5CcsdsConformance": {
+      "properties": {
+        "formats_tested": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Formats Tested",
+          "type": "array"
+        },
+        "max_numeric_rel_err": {
+          "minimum": 0.0,
+          "title": "Max Numeric Rel Err",
+          "type": "number"
+        },
+        "max_time_drift_us": {
+          "minimum": 0.0,
+          "title": "Max Time Drift Us",
+          "type": "number"
+        },
+        "messages_tested": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Messages Tested",
+          "type": "array"
+        },
+        "non_psd_rejected": {
+          "title": "Non Psd Rejected",
+          "type": "boolean"
+        },
+        "sana_xml_structural_valid": {
+          "title": "Sana Xml Structural Valid",
+          "type": "boolean"
+        },
+        "xxe_rejected": {
+          "title": "Xxe Rejected",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "messages_tested",
+        "formats_tested",
+        "max_time_drift_us",
+        "max_numeric_rel_err",
+        "sana_xml_structural_valid",
+        "xxe_rejected",
+        "non_psd_rejected"
+      ],
+      "title": "Pillar5CcsdsConformance",
+      "type": "object"
+    }
+  },
+  "$id": "https://orbitguard.dev/schemas/benchmark-result-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical schema for benchmarks/results/latest/leaderboard.json.",
+  "properties": {
+    "environment": {
+      "$ref": "#/$defs/EnvironmentInfo"
+    },
+    "peers": {
+      "items": {
+        "$ref": "#/$defs/PeerComparisonEntry"
+      },
+      "title": "Peers",
+      "type": "array"
+    },
+    "pillar1_pc_accuracy": {
+      "$ref": "#/$defs/Pillar1PcAccuracy"
+    },
+    "pillar2_recall_accuracy": {
+      "$ref": "#/$defs/Pillar2RecallAccuracy"
+    },
+    "pillar3_throughput": {
+      "items": {
+        "$ref": "#/$defs/Pillar3ThroughputCase"
+      },
+      "title": "Pillar3 Throughput",
+      "type": "array"
+    },
+    "pillar4_web_perf": {
+      "$ref": "#/$defs/Pillar4WebPerf"
+    },
+    "pillar5_ccsds_conformance": {
+      "$ref": "#/$defs/Pillar5CcsdsConformance"
+    },
+    "schema_version": {
+      "const": "orbitguard-benchmark-v1",
+      "default": "orbitguard-benchmark-v1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "environment",
+    "pillar1_pc_accuracy",
+    "pillar2_recall_accuracy",
+    "pillar3_throughput",
+    "pillar4_web_perf",
+    "pillar5_ccsds_conformance",
+    "peers"
+  ],
+  "title": "BenchmarkLeaderboard",
+  "type": "object"
+}

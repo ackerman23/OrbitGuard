@@ -14,9 +14,16 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from orbitguard.reporting import ScreeningReport
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from benchmarks.schema import render_benchmark_schema  # noqa: E402
+
+from orbitguard.reporting import ScreeningReport  # noqa: E402
 
 DEFAULT_SCHEMA_PATH = Path("schemas/orbitguard_report_v1.schema.json")
+DEFAULT_BENCHMARK_SCHEMA_PATH = Path("schemas/benchmark_result_v1.schema.json")
 
 
 def render_report_schema() -> str:
@@ -42,23 +49,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     rendered = render_report_schema()
+    rendered_bench = render_benchmark_schema()
+    bench_out = args.out.parent / DEFAULT_BENCHMARK_SCHEMA_PATH.name
 
     if args.check:
-        if not args.out.is_file():
-            sys.stderr.write(f"Schema file missing: {args.out}\n")
-            return 1
-        existing = args.out.read_text(encoding="utf-8")
-        if existing != rendered:
-            sys.stderr.write(
-                f"Schema drift detected in {args.out}. "
-                "Run `uv run python scripts/export_schemas.py`.\n"
-            )
-            return 1
+        for target_path, expected in ((args.out, rendered), (bench_out, rendered_bench)):
+            if not target_path.is_file():
+                sys.stderr.write(f"Schema file missing: {target_path}\n")
+                return 1
+            existing = target_path.read_text(encoding="utf-8")
+            if existing != expected:
+                sys.stderr.write(
+                    f"Schema drift detected in {target_path}. "
+                    "Run `uv run python scripts/export_schemas.py`.\n"
+                )
+                return 1
         return 0
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(rendered, encoding="utf-8")
-    sys.stdout.write(f"Wrote {args.out}\n")
+    bench_out.write_text(rendered_bench, encoding="utf-8")
+    sys.stdout.write(f"Wrote {args.out} and {bench_out}\n")
     return 0
 
 

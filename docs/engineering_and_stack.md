@@ -80,10 +80,10 @@ A completely static frontend deployed to GitHub Pages via `.github/workflows/dep
 ## 4. Quality Gates & Testing Discipline
 
 Every PR passes all checks locally and in GitHub Actions (`.github/workflows/ci.yml`, with all Actions pinned to immutable commit SHAs across Python 3.11 / 3.12 / 3.13 and Node 22):
-1. `uv run --offline python scripts/export_schemas.py --check` (zero drift between Pydantic models, `schemas/orbitguard_report_v1.schema.json`, and `web/src/types.ts`)
-2. `uv run --offline ruff format --check src tests scripts`
-3. `uv run --offline ruff check src tests scripts`
+1. `uv run --offline python scripts/export_schemas.py --check` (zero drift between Pydantic models, `schemas/orbitguard_report_v1.schema.json`, `schemas/benchmark_result_v1.schema.json`, and `web/src/types.ts`)
+2. `uv run --offline ruff format --check src tests scripts benchmarks`
+3. `uv run --offline ruff check src tests scripts benchmarks`
 4. `uv run --offline mypy src` (`strict = true`)
-5. `uv run --offline pytest --disable-socket -q` (100% offline, 159+ tests across unit + 4 validation tiers)
-6. `npm --prefix web test` (CARA `cara_01`–`cara_08` Python-to-TypeScript $P_c$ / $P_{c,\max}$ parity + CDM/OEM parser safety-cap tests)
-7. `npm --prefix web run build` (`tsc --noEmit && vite build`) + `npm --prefix web audit --audit-level=high` in CI
+5. `uv run --offline pytest --disable-socket -q` (100% offline, 196+ tests across unit + 4 validation tiers + 5-pillar benchmark schema/regression checks)
+6. `npm --prefix web test` (CARA `cara_01`–`cara_08` Python-to-TypeScript $P_c$ / $P_{c,\max}$ parity + CDM/OEM parser safety-cap + SoA/GPU-picking tests)
+7. `npm --prefix web run build` (`tsc --noEmit && vite build`) + `npm --prefix web audit --audit-level=high` in CI + nightly `.github/workflows/benchmarks.yml` (`>15%` regression gate)

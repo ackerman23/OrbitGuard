@@ -1,0 +1,61 @@
+name: Nightly 5-Pillar Benchmarks
+
+on:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: "Run faster CI-sized workload"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmarks:
+    name: 5-Pillar Benchmark & Regression Gate (>15%)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --frozen --extra dev --python 3.12
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web bundle for Pillar 4 size check
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+      - name: Run 5-pillar suite and check for >15% regressions
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ github.event.inputs.quick }}" = "true" ]; then
+            EXTRA_ARGS="--quick"
+          fi
+          uv run python -m benchmarks.run_benchmarks $EXTRA_ARGS \
+            --out-dir benchmarks/results/nightly \
+            --markdown-out benchmarks/results/nightly/leaderboard.md \
+            --check-regression benchmarks/results/latest/leaderboard.json \
+            --max-regression-pct 15.0
+
+      - name: Upload nightly benchmark report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: orbitguard-benchmarks-nightly
+          path: benchmarks/results/nightly/

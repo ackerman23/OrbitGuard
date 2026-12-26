@@ -57,7 +57,7 @@ All earlier milestones (`M0`–`M12`, issues `#1`–`#79`) are shipped and close
 ## Performance & Native Acceleration Timing
 
 I'm keeping speed optimizations sequenced in four deliberate stages so every speedup is measured against a real baseline:
-1. **Pure-Python Algorithmic Scaling (`#83`, Step 05/16):** Hoots 3-filter, anisotropic RIC/Mahalanobis volumes, and memory-bounded `17k -> 50k` screening in Python/NumPy/SciPy.
-2. **Baseline Benchmarks (`#87`, Step 08/16):** Lock reproducible pure-Python + peer-tool baselines (NASA CARA, SOCRATES Plus, Orekit, `satkit`, `skyfield`) before any rewrite.
-3. **Single-Source-of-Truth Rust Core (`#88`, Step 09/16):** Build `orbitguard-core` (`pyo3` + `maturin` prebuilt wheels + `wasm32` for `web/`) for **10–50×** multi-core CPU screening speedup and **5–15×** faster browser propagation with zero Python-to-TS drift.
+1. **Pure-Python Algorithmic Scaling (`#83`, Step 05/16):** Hoots 3-filter, anisotropic RIC/Mahalanobis volumes, and memory-bounded `17k -> 50k` screening in Python/NumPy/SciPy. *(shipped)*
+2. **Baseline Benchmarks (`#87`, Step 08/16):** Lock reproducible pure-Python + peer-tool baselines in [`docs/benchmarks/leaderboard.md`](benchmarks/leaderboard.md) before any rewrite. *(shipped)*
+3. **Single-Source-of-Truth Rust Core (`#88`, Step 09/16):** Build `orbitguard-core` (`pyo3` + `maturin` prebuilt wheels + `wasm32` for `web/`) for **10–50×** multi-core CPU screening speedup and **5–15×** faster browser propagation with zero Python-to-TS drift — see [`docs/benchmarks/rust_acceleration_plan.md`](benchmarks/rust_acceleration_plan.md) for projected vs. measured targets and peer comparison protocol.
 4. **GPU Compute (`#94`, Step 15/16):** Add WebGPU/WGSL compute only once we target `50k–100k+` live objects and `10^6`-sample Monte Carlo $P_c$.

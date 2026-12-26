@@ -210,7 +210,17 @@ For covariance preprocessing and uncertainty sensitivity:
 - **Casali (2018) cross-correlation (`combine_covariances_casali`):** combines correlated covariances via either scalar correlation $\rho \in (-1, 1)$ ($C_{\text{comb}} = C_1 + C_2 - \rho(C_1^{1/2} C_2^{1/2} + C_2^{1/2} C_1^{1/2})$) or CCSDS CDM Density Consider Parameter (DCP) sensitivity vectors ($C_{\text{comb}} = C_1 + C_2 - \sigma_{\text{dcp}}^2 (\mathbf{g}_1 \mathbf{g}_2^\top + \mathbf{g}_2 \mathbf{g}_1^\top)$).
 - **Dilution curve (`compute_pc_dilution_curve`):** sweeps $P_c(k \cdot \sigma)$ across covariance scale factors $k$ and flags when an encounter is in the probability-dilution regime.
 
-### 9.4 Alfano Maximum Collision Probability ($P_{c,\max}$)
+### 9.4 3D Boundary-Flux $P_c$/$N_c$ (`Pc3D_Hall` / Coppola), Importance-Sampled MC & Covariance Realism (`#89`)
+When relative speed is low ($v_{\text{rel}} \le 100\text{ m/s}$), velocity uncertainty is non-negligible ($\sigma_v / v_{\text{rel}} > 5\%$), or the encounter spans a meaningful fraction of an orbit (GEO drift, co-orbital formation flight, HEO apogee), the 2D rectilinear B-plane assumption breaks down:
+- **Automatic validity gate (`assess_rectilinear_validity`):** `compute_pc_2d` automatically checks these criteria and attaches `rectilinear_warning = "2D_RECTILINEAR_INVALID"` so OrbitGuard never silently returns an invalid 2D $P_c$.
+- **3D boundary-flux $N_c$ & $P_{c,3D}$ (`compute_pc_3d_hall`):** Integrates Coppola (2012) / Hall (2019) inward probability flux across the HBR sphere over $[-T, +T]$ with full 6×6 position-velocity covariances and optional curvilinear Clohessy-Wiltshire STM dynamics:
+
+  $$N_c = \int_{-T}^{T} \iint_{\|\hat{\mathbf{n}}\|=1} R_{\text{HBR}}^2 \, p_{\mathbf{r}}(R_{\text{HBR}}\hat{\mathbf{n}}; t)\, \mathbb{E}\!\left[\max(0, -\mathbf{v}\cdot\hat{\mathbf{n}}) \mid \mathbf{r} = R_{\text{HBR}}\hat{\mathbf{n}}\right] d\Omega\,dt, \qquad P_{c,3D} = 1 - e^{-N_c}$$
+
+- **Importance-sampled 3D Monte Carlo (`compute_pc_monte_carlo`):** Shifts the 3D position proposal mean to the collision-sphere origin with exact target/proposal likelihood-ratio weights, resolving rare $10^{-10}$ deep-tail events (`cara_07`) with reproducible seeds and 95% confidence intervals.
+- **Covariance realism suite (`assess_covariance_realism`, `calibrate_covariance_scale`):** Tests observed Mahalanobis $d_M^2 = \mathbf{e}^\top P^{-1} \mathbf{e}$ against $\chi^2_d$ using Kolmogorov-Smirnov (KS) and Cramér-von Mises (CvM) goodness-of-fit tests and computes the empirical scale calibration factor $k = \sqrt{\frac{1}{Nd}\sum d_{M,i}^2}$.
+
+### 9.5 Alfano Maximum Collision Probability ($P_{c,\max}$)
 When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD computes the exact unbounded Alfano upper bound across all 2D positive-definite covariance ellipses (the 1D degenerate-ellipse limit along the miss vector):
 
 $$\sigma^* = \sqrt{\frac{2\,d_{\min}\,R_{\text{HBR}}}{\ln\!\left(\frac{d_{\min} + R_{\text{HBR}}}{d_{\min} - R_{\text{HBR}}}\right)}}, \qquad P_{c,\max} = \frac{1}{2}\!\left[\operatorname{erfc}\!\left(\frac{d_{\min} - R_{\text{HBR}}}{\sqrt{2}\,\sigma^*}\right) - \operatorname{erfc}\!\left(\frac{d_{\min} + R_{\text{HBR}}}{\sqrt{2}\,\sigma^*}\right)\right]$$

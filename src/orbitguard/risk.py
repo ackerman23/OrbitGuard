@@ -17,6 +17,7 @@ from numpy.typing import ArrayLike, NDArray
 from scipy.integrate import quad
 from scipy.optimize import minimize_scalar
 from scipy.special import erf, erfc
+from scipy.stats import chi2, cramervonmises, kstest
 
 from orbitguard._native import rust_pc_2d_serra_principal
 
@@ -55,6 +56,7 @@ class CollisionProbabilityResult:
     miss_distance_km: float
     bplane: BPlaneProjection
     method: PcMethod = "foster"
+    rectilinear_warning: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -937,12 +939,20 @@ def compute_pc_2d(
         raise ValueError(msg)
 
     miss_km = float(np.linalg.norm(_as_vec3(rel_pos_km, "rel_pos_km")))
+    validity = assess_rectilinear_validity(
+        rel_pos_km,
+        rel_vel_kms,
+        combined_cov_km2,
+        hbr_km=hbr_km,
+    )
+    warning_tag = validity.warnings[0] if not validity.is_valid and validity.warnings else None
     return CollisionProbabilityResult(
         pc=pc,
         hbr_km=hbr_km,
         miss_distance_km=miss_km,
         bplane=bplane,
         method=method,
+        rectilinear_warning=warning_tag,
     )
 
 
@@ -1164,3 +1174,474 @@ def evaluate_maneuver_trade_study(
         new_miss_km=float(np.linalg.norm(r_new)),
         pc_after=pc_after,
     )
+
+
+# ---------------------------------------------------------------------------
+# OG-49: 3D Pc/Nc (Coppola 2012 / Hall 2019), Importance-Sampled MC & Realism
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RectilinearValidityResult:
+    """Diagnostic assessing whether the 2D short-term rectilinear Pc assumption holds."""
+
+    is_valid: bool
+    warnings: tuple[str, ...]
+    relative_speed_kms: float
+    encounter_duration_s: float
+    velocity_uncertainty_ratio: float
+
+
+def assess_rectilinear_validity(
+    rel_pos_km: ArrayLike,
+    rel_vel_kms: ArrayLike,
+    combined_cov_km2: ArrayLike,
+    *,
+    hbr_km: float = 0.02,
+    cov_vel_kms2: ArrayLike | None = None,
+    orbital_period_s: float = 5400.0,
+    min_vrel_kms: float = 0.1,
+) -> RectilinearValidityResult:
+    """Detect low-v_rel, extended-duration, or high-velocity-uncertainty encounters.
+
+    Flags ``2D_RECTILINEAR_INVALID`` whenever the 2D short-term rectilinear B-plane
+    assumption breaks down (e.g., v_rel <= 100 m/s, GEO drift, or extended dwell).
+    """
+    _ = _as_vec3(rel_pos_km, "rel_pos_km")
+    v_vec = _as_vec3(rel_vel_kms, "rel_vel_kms")
+    v_rel = float(np.linalg.norm(v_vec))
+
+    cov_arr = np.asarray(combined_cov_km2, dtype=np.float64)
+    p_vv: FloatArray | None = None
+    if cov_arr.shape == (6, 6):
+        p_rr = cov_arr[:3, :3]
+        p_vv = cov_arr[3:, 3:]
+    elif cov_arr.shape == (3, 3):
+        p_rr = cov_arr
+        p_vv = np.asarray(cov_vel_kms2, dtype=np.float64) if cov_vel_kms2 is not None else None
+    else:
+        msg = f"combined_cov_km2 must have shape (3, 3) or (6, 6), got {cov_arr.shape}"
+        raise ValueError(msg)
+
+    eig_r = np.linalg.eigvalsh(0.5 * (p_rr + p_rr.T))
+    sigma_max = math.sqrt(max(0.0, float(eig_r[-1])))
+    char_length = 2.0 * math.sqrt(9.0 * sigma_max * sigma_max + hbr_km * hbr_km)
+    enc_dur_s = char_length / v_rel if v_rel > 1e-12 else float("inf")
+
+    vel_ratio = 0.0
+    if p_vv is not None:
+        eig_v = np.linalg.eigvalsh(0.5 * (p_vv + p_vv.T))
+        sigma_v_max = math.sqrt(max(0.0, float(eig_v[-1])))
+        vel_ratio = sigma_v_max / v_rel if v_rel > 1e-12 else float("inf")
+
+    warnings_list: list[str] = []
+    if v_rel <= min_vrel_kms or enc_dur_s > 0.05 * orbital_period_s or vel_ratio > 0.05:
+        warnings_list.append("2D_RECTILINEAR_INVALID")
+
+    return RectilinearValidityResult(
+        is_valid=len(warnings_list) == 0,
+        warnings=tuple(warnings_list),
+        relative_speed_kms=v_rel,
+        encounter_duration_s=enc_dur_s,
+        velocity_uncertainty_ratio=vel_ratio,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Pc3DResult:
+    """3D boundary-flux expected collisions Nc and Hall (2019) Pc3D result."""
+
+    pc_3d: float
+    nc: float
+    window_half_s: float
+    hbr_km: float
+    rectilinear_valid: bool
+    warnings: tuple[str, ...]
+
+
+def _as_cov6(cov6: ArrayLike) -> FloatArray:
+    arr = np.asarray(cov6, dtype=np.float64)
+    if arr.shape == (3, 3):
+        out = np.zeros((6, 6), dtype=np.float64)
+        out[:3, :3] = 0.5 * (arr + arr.T)
+        return out
+    if arr.shape != (6, 6):
+        msg = f"Expected (6, 6) or (3, 3) covariance matrix, got {arr.shape}"
+        raise ValueError(msg)
+    return 0.5 * (arr + arr.T)
+
+
+def _cw_stm_6x6(dt_s: float, n_rad_s: float) -> FloatArray:
+    """6x6 Clohessy-Wiltshire state transition matrix for curvilinear relative motion."""
+    if abs(n_rad_s) < 1e-12:
+        phi = np.eye(6, dtype=np.float64)
+        phi[0, 3] = dt_s
+        phi[1, 4] = dt_s
+        phi[2, 5] = dt_s
+        return phi
+    nt = n_rad_s * dt_s
+    c = math.cos(nt)
+    s = math.sin(nt)
+    inv_n = 1.0 / n_rad_s
+    phi = np.zeros((6, 6), dtype=np.float64)
+    phi[0, 0] = 4.0 - 3.0 * c
+    phi[1, 0] = 6.0 * (s - nt)
+    phi[1, 1] = 1.0
+    phi[2, 2] = c
+    phi[0, 3] = s * inv_n
+    phi[0, 4] = 2.0 * (1.0 - c) * inv_n
+    phi[1, 3] = 2.0 * (c - 1.0) * inv_n
+    phi[1, 4] = (4.0 * s - 3.0 * nt) * inv_n
+    phi[2, 5] = s * inv_n
+    phi[3, 0] = 3.0 * n_rad_s * s
+    phi[4, 0] = 6.0 * n_rad_s * (c - 1.0)
+    phi[5, 2] = -n_rad_s * s
+    phi[3, 3] = c
+    phi[3, 4] = 2.0 * s
+    phi[4, 3] = -2.0 * s
+    phi[4, 4] = 4.0 * c - 3.0
+    phi[5, 5] = c
+    return phi
+
+
+def compute_pc_3d_hall(
+    rel_pos_km: ArrayLike,
+    rel_vel_kms: ArrayLike,
+    combined_cov_6x6: ArrayLike,
+    *,
+    hbr_km: float = 0.02,
+    window_half_s: float | None = None,
+    mean_motion_rad_s: float = 0.0,
+    n_time_nodes: int = 48,
+    n_theta: int = 16,
+    n_phi: int = 24,
+) -> Pc3DResult:
+    """Compute 3D boundary-flux Nc and Pc3D (Coppola 2012 / Hall 2019 `Pc3D_Hall`).
+
+    Integrates the exact inward probability flux across the HBR sphere over
+    ``[-window_half_s, +window_half_s]`` around TCA, supporting both rectilinear
+    (``mean_motion_rad_s == 0``) and curvilinear Clohessy-Wiltshire relative motion
+    (``mean_motion_rad_s > 0``) as well as full 6x6 position-velocity covariances.
+    """
+    r0 = _as_vec3(rel_pos_km, "rel_pos_km")
+    v0 = _as_vec3(rel_vel_kms, "rel_vel_kms")
+    if hbr_km <= 0.0 or not math.isfinite(hbr_km):
+        msg = f"hbr_km must be positive and finite, got {hbr_km}"
+        raise ValueError(msg)
+
+    p0 = _as_cov6(combined_cov_6x6)
+    x0 = np.concatenate([r0, v0])
+    orbital_period_s = (2.0 * math.pi / mean_motion_rad_s) if mean_motion_rad_s > 0.0 else 5400.0
+    validity = assess_rectilinear_validity(
+        r0, v0, p0, hbr_km=hbr_km, orbital_period_s=orbital_period_s
+    )
+
+    if window_half_s is None:
+        v_rel = float(np.linalg.norm(v0))
+        eig_r = np.linalg.eigvalsh(p0[:3, :3])
+        sig_max = math.sqrt(max(1e-12, float(eig_r[-1])))
+        eig_v = np.linalg.eigvalsh(p0[3:, 3:])
+        sig_v = math.sqrt(max(0.0, float(eig_v[-1])))
+        v_eff = max(v_rel, sig_v, 1e-4)
+        half_span = min(
+            0.5 * orbital_period_s,
+            max(1e-3, (8.0 * sig_max + 2.0 * hbr_km + float(np.linalg.norm(r0))) / v_eff),
+        )
+    else:
+        if window_half_s <= 0.0:
+            msg = f"window_half_s must be positive, got {window_half_s}"
+            raise ValueError(msg)
+        half_span = float(window_half_s)
+
+    mu_nodes, mu_weights = np.polynomial.legendre.leggauss(n_theta)
+    sin_theta = np.sqrt(np.maximum(0.0, 1.0 - mu_nodes * mu_nodes))
+    phi_nodes = np.linspace(0.0, 2.0 * math.pi, n_phi, endpoint=False)
+    d_phi = (2.0 * math.pi) / n_phi
+
+    st_grid, ph_grid = np.meshgrid(sin_theta, phi_nodes, indexing="ij")
+    ct_grid, _ = np.meshgrid(mu_nodes, phi_nodes, indexing="ij")
+    w_grid, _ = np.meshgrid(mu_weights * d_phi, phi_nodes, indexing="ij")
+    n_hat = np.stack(
+        [
+            (st_grid * np.cos(ph_grid)).ravel(),
+            (st_grid * np.sin(ph_grid)).ravel(),
+            ct_grid.ravel(),
+        ],
+        axis=1,
+    )
+    omega_w = w_grid.ravel()
+    r_surf = hbr_km * n_hat
+
+    t_u, t_w = np.polynomial.legendre.leggauss(n_time_nodes)
+    t_nodes = half_span * t_u
+    t_weights = half_span * t_w
+
+    inv_sqrt2pi = _INV_SQRT2PI
+    r2 = hbr_km * hbr_km
+    nc_total = 0.0
+
+    for dt_s, w_t in zip(t_nodes.tolist(), t_weights.tolist(), strict=True):
+        phi_mat = _cw_stm_6x6(dt_s, mean_motion_rad_s)
+        xt = phi_mat @ x0
+        pt = phi_mat @ p0 @ phi_mat.T
+        pt = 0.5 * (pt + pt.T)
+
+        mu_r = xt[:3]
+        mu_v = xt[3:]
+        p_rr = pt[:3, :3]
+        p_vr = pt[3:, :3]
+        p_vv = pt[3:, 3:]
+
+        eig_rr, vec_rr = np.linalg.eigh(p_rr)
+        if float(eig_rr[-1]) <= 0.0:
+            continue
+        floor_rr = max(1e-18, 1e-12 * float(eig_rr[-1]))
+        eig_rr_safe = np.maximum(eig_rr, floor_rr)
+        p_rr_inv = (vec_rr * (1.0 / eig_rr_safe)) @ vec_rr.T
+        det_p_rr = float(np.prod(eig_rr_safe))
+        norm_const = 1.0 / math.sqrt(((2.0 * math.pi) ** 3) * det_p_rr)
+
+        dr = r_surf - mu_r[None, :]
+        maha2 = np.einsum("mi,ij,mj->m", dr, p_rr_inv, dr)
+        if float(np.min(maha2)) > 1400.0:
+            continue
+        pdf_r = norm_const * np.exp(-0.5 * np.minimum(maha2, 1400.0))
+
+        gain = p_vr @ p_rr_inv
+        mu_v_cond = mu_v[None, :] + dr @ gain.T
+        p_vv_cond = p_vv - gain @ p_vr.T
+        p_vv_cond = 0.5 * (p_vv_cond + p_vv_cond.T)
+
+        nu = -np.einsum("mi,mi->m", mu_v_cond, n_hat)
+        var_vn = np.maximum(0.0, np.einsum("mi,ij,mj->m", n_hat, p_vv_cond, n_hat))
+        std_vn = np.sqrt(var_vn)
+
+        safe_std = np.maximum(std_vn, 1e-30)
+        e_inward = np.where(
+            std_vn > 1e-14,
+            std_vn * inv_sqrt2pi * np.exp(-0.5 * np.minimum((nu / safe_std) ** 2, 700.0))
+            + 0.5 * nu * erfc(-nu / (_SQRT2 * safe_std)),
+            np.maximum(0.0, nu),
+        )
+
+        rate_t = r2 * float(np.dot(omega_w, pdf_r * e_inward))
+        nc_total += w_t * rate_t
+
+    nc_clamped = max(0.0, nc_total)
+    pc_3d = float(min(1.0, max(0.0, -math.expm1(-nc_clamped))))
+    return Pc3DResult(
+        pc_3d=pc_3d,
+        nc=nc_clamped,
+        window_half_s=half_span,
+        hbr_km=hbr_km,
+        rectilinear_valid=validity.is_valid,
+        warnings=validity.warnings,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MonteCarloPcResult:
+    """Reproducible crude or importance-sampled 3D Monte Carlo Pc estimate with 95% CI."""
+
+    pc: float
+    std_error: float
+    ci_low_95: float
+    ci_high_95: float
+    num_samples: int
+    hits: int
+    effective_sample_size: float
+    method: Literal["crude", "importance"]
+    seed: int
+
+
+def compute_pc_monte_carlo(
+    rel_pos_km: ArrayLike,
+    rel_vel_kms: ArrayLike,
+    combined_cov_6x6: ArrayLike,
+    *,
+    hbr_km: float = 0.02,
+    num_samples: int = 50_000,
+    method: Literal["crude", "importance"] = "importance",
+    window_half_s: float | None = None,
+    mean_motion_rad_s: float = 0.0,
+    seed: int = 42,
+) -> MonteCarloPcResult:
+    """Estimate 3D Pc via reproducible crude or importance-sampled Monte Carlo.
+
+    In ``importance`` mode, shifts the 3D position proposal distribution to the origin
+    (collision sphere center) with exact target/proposal likelihood-ratio weights so
+    even rare ``1e-8`` encounters achieve tight confidence intervals in ~50k samples.
+    """
+    r0 = _as_vec3(rel_pos_km, "rel_pos_km")
+    v0 = _as_vec3(rel_vel_kms, "rel_vel_kms")
+    if hbr_km <= 0.0 or not math.isfinite(hbr_km):
+        msg = f"hbr_km must be positive and finite, got {hbr_km}"
+        raise ValueError(msg)
+    if num_samples < 100:
+        msg = f"num_samples must be >= 100, got {num_samples}"
+        raise ValueError(msg)
+
+    p0 = _as_cov6(combined_cov_6x6)
+    x_mean = np.concatenate([r0, v0])
+    rng = np.random.default_rng(seed)
+
+    eigvals, eigvecs = np.linalg.eigh(p0)
+    eigvals_pos = np.maximum(eigvals, 0.0)
+    sqrt_p = eigvecs * np.sqrt(eigvals_pos)[None, :]
+
+    if method == "importance":
+        p_rr = p0[:3, :3]
+        eig_r, vec_r = np.linalg.eigh(p_rr)
+        tol_r = max(1e-18, 1e-12 * float(eig_r[-1]))
+        inv_eig_r = np.where(eig_r > tol_r, 1.0 / np.maximum(eig_r, tol_r), 0.0)
+        p_rr_pinv = (vec_r * inv_eig_r[None, :]) @ vec_r.T
+        shift_6d = -(p0[:, :3] @ (p_rr_pinv @ r0))
+        prop_mean = x_mean + shift_6d
+    else:
+        p_rr_pinv = np.zeros((3, 3), dtype=np.float64)
+        prop_mean = x_mean
+
+    z_std = rng.standard_normal((num_samples, 6))
+    samples = prop_mean[None, :] + z_std @ sqrt_p.T
+
+    r_s = samples[:, :3]
+    v_s = samples[:, 3:]
+
+    if abs(mean_motion_rad_s) < 1e-12:
+        v2 = np.einsum("mi,mi->m", v_s, v_s)
+        rv = np.einsum("mi,mi->m", r_s, v_s)
+        t_star = np.where(v2 > 1e-24, -rv / np.maximum(v2, 1e-24), 0.0)
+        if window_half_s is not None:
+            t_star = np.clip(t_star, -window_half_s, window_half_s)
+        r_min = r_s + t_star[:, None] * v_s
+        d2_min = np.einsum("mi,mi->m", r_min, r_min)
+        hit_mask = d2_min <= hbr_km * hbr_km
+    else:
+        half_s = (
+            window_half_s if window_half_s is not None else min(1800.0, math.pi / mean_motion_rad_s)
+        )
+        # Non-skipping segment closest-approach across curvilinear CW trajectory
+        t_grid = np.linspace(-half_s, half_s, 81)
+        d2_min = np.full(num_samples, float("inf"), dtype=np.float64)
+        phi_prev = _cw_stm_6x6(float(t_grid[0]), mean_motion_rad_s)[:3, :]
+        r_prev = samples @ phi_prev.T
+        d2_min = np.minimum(d2_min, np.einsum("mi,mi->m", r_prev, r_prev))
+        for dt_s in t_grid[1:].tolist():
+            phi_r = _cw_stm_6x6(dt_s, mean_motion_rad_s)[:3, :]
+            r_curr = samples @ phi_r.T
+            seg = r_curr - r_prev
+            seg2 = np.einsum("mi,mi->m", seg, seg)
+            s_param = np.clip(
+                -np.einsum("mi,mi->m", r_prev, seg) / np.maximum(seg2, 1e-24), 0.0, 1.0
+            )
+            closest = r_prev + s_param[:, None] * seg
+            d2_min = np.minimum(d2_min, np.einsum("mi,mi->m", closest, closest))
+            r_prev = r_curr
+        hit_mask = d2_min <= hbr_km * hbr_km
+
+    hits = int(np.count_nonzero(hit_mask))
+    if method == "importance":
+        dr_target = r_s - r0[None, :]
+        q_target = np.einsum("mi,ij,mj->m", dr_target, p_rr_pinv, dr_target)
+        q_prop = np.einsum("mi,ij,mj->m", r_s, p_rr_pinv, r_s)
+        log_w = -0.5 * (q_target - q_prop)
+        weights = np.exp(np.clip(log_w, -700.0, 700.0))
+        y = np.where(hit_mask, weights, 0.0)
+        pc_est = float(np.mean(y))
+        se = float(np.std(y, ddof=1) / math.sqrt(num_samples))
+        w_sum = float(np.sum(weights))
+        w_sq_sum = float(np.sum(weights * weights))
+        ess = (w_sum * w_sum) / w_sq_sum if w_sq_sum > 0.0 else 0.0
+    else:
+        pc_est = hits / num_samples
+        se = math.sqrt(pc_est * (1.0 - pc_est) / num_samples)
+        ess = float(num_samples)
+
+    ci_lo = max(0.0, pc_est - 1.96 * se)
+    ci_hi = min(1.0, pc_est + 1.96 * se)
+    return MonteCarloPcResult(
+        pc=float(min(1.0, max(0.0, pc_est))),
+        std_error=se,
+        ci_low_95=ci_lo,
+        ci_high_95=ci_hi,
+        num_samples=num_samples,
+        hits=hits,
+        effective_sample_size=ess,
+        method=method,
+        seed=seed,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CovarianceRealismResult:
+    """Chi-squared, KS, and Cramér-von Mises covariance realism diagnostics."""
+
+    num_samples: int
+    dimension: int
+    mean_mahalanobis_sq: float
+    expected_mean: float
+    scale_factor_recommended: float
+    ks_statistic: float
+    ks_pvalue: float
+    cvm_statistic: float
+    cvm_pvalue: float
+    is_realistic: bool
+
+
+def assess_covariance_realism(
+    residuals: ArrayLike,
+    covariances: ArrayLike,
+    *,
+    alpha: float = 0.05,
+) -> CovarianceRealismResult:
+    """Assess covariance realism via Mahalanobis d_M^2 chi-squared, KS, and CvM tests."""
+    res_arr = np.asarray(residuals, dtype=np.float64)
+    if res_arr.ndim != 2 or res_arr.shape[0] < 5:
+        msg = f"residuals must have shape (N >= 5, d), got {res_arr.shape}"
+        raise ValueError(msg)
+    n_samples, dim = res_arr.shape
+
+    cov_arr = np.asarray(covariances, dtype=np.float64)
+    if cov_arr.shape == (dim, dim):
+        cov_batch = np.broadcast_to(cov_arr[None, :, :], (n_samples, dim, dim))
+    elif cov_arr.shape == (n_samples, dim, dim):
+        cov_batch = cov_arr
+    else:
+        msg = f"covariances must have shape ({dim}, {dim}) or ({n_samples}, {dim}, {dim})"
+        raise ValueError(msg)
+
+    d2 = np.empty(n_samples, dtype=np.float64)
+    for i in range(n_samples):
+        p_sym = 0.5 * (cov_batch[i] + cov_batch[i].T)
+        sol = np.linalg.solve(p_sym, res_arr[i])
+        val = float(np.dot(res_arr[i], sol))
+        if val < 0.0:
+            msg = f"Covariance at index {i} produced negative Mahalanobis distance squared ({val})"
+            raise ValueError(msg)
+        d2[i] = val
+
+    mean_d2 = float(np.mean(d2))
+    scale_rec = math.sqrt(mean_d2 / dim)
+    ks_res = kstest(d2, chi2(df=dim).cdf)
+    cvm_res = cramervonmises(d2, chi2(df=dim).cdf)
+
+    return CovarianceRealismResult(
+        num_samples=n_samples,
+        dimension=dim,
+        mean_mahalanobis_sq=mean_d2,
+        expected_mean=float(dim),
+        scale_factor_recommended=scale_rec,
+        ks_statistic=float(ks_res.statistic),
+        ks_pvalue=float(ks_res.pvalue),
+        cvm_statistic=float(cvm_res.statistic),
+        cvm_pvalue=float(cvm_res.pvalue),
+        is_realistic=bool(ks_res.pvalue >= alpha and cvm_res.pvalue >= alpha),
+    )
+
+
+def calibrate_covariance_scale(
+    residuals: ArrayLike,
+    covariances: ArrayLike,
+) -> float:
+    """Compute historical ephemeris-overlap scalar scale factor k restoring E[d_M^2] = d."""
+    return assess_covariance_realism(residuals, covariances).scale_factor_recommended

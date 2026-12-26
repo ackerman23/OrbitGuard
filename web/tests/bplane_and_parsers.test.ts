@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { computeAlfanoPcMaxUnbounded, computePc2dPrincipal } from "../src/lib/bplanePc";
-import { computeCdmPc, parseCdm, SAMPLE_CCSDS_CDM_KVN } from "../src/lib/cdmParser";
+import {
+  computeCdmPc,
+  computeEventId,
+  groupCdmSequences,
+  parseCdm,
+  SAMPLE_CCSDS_CDM_KVN,
+} from "../src/lib/cdmParser";
 import { interpolateOemEci, parseCcsdsOem } from "../src/lib/oemParser";
 import { decodePickIdRgb, encodePickIdRgb, findNearestPickIdInPatch } from "../src/lib/picking";
 import {
@@ -216,4 +222,55 @@ test("PackedCatalogSoA packs and round-trips CatalogObject with transferable Arr
   assert.equal(roundTripped.NORAD_CAT_ID_STR, "25544");
   assert.equal(roundTripped.MEAN_MOTION, 15.5);
   assert.equal(roundTripped.REGIME, "LEO");
+});
+
+test("groupCdmSequences links sequential CDMs by deterministic CONJUNCTION_EVENT_ID", () => {
+  const base = parseCdm(SAMPLE_CCSDS_CDM_KVN);
+  const id = computeEventId(base);
+  assert.equal(id, "OG-EVT-25544-49863-20261225T0420Z");
+
+  const early = {
+    ...base,
+    messageId: "SEQ-1",
+    creationDate: "2026-12-23T12:00:00.000Z",
+    missDistanceM: 900,
+    relPosRtnM: [-200, 400, 780] as [number, number, number],
+    object1: {
+      ...base.object1,
+      covPosM2: base.object1.covPosM2.map((v) => v * 4) as typeof base.object1.covPosM2,
+    },
+    object2: {
+      ...base.object2,
+      covPosM2: base.object2.covPosM2.map((v) => v * 4) as typeof base.object2.covPosM2,
+    },
+    combinedSigmaRtnM: base.combinedSigmaRtnM.map((v) => v * 2) as [number, number, number],
+  };
+  const late = {
+    ...base,
+    messageId: "SEQ-2",
+    creationDate: "2026-12-24T12:00:00.000Z",
+    missDistanceM: 120,
+    relPosRtnM: [-30, 50, 105] as [number, number, number],
+    object1: {
+      ...base.object1,
+      covPosM2: base.object1.covPosM2.map((v) => v * 0.4) as typeof base.object1.covPosM2,
+    },
+    object2: {
+      ...base.object2,
+      covPosM2: base.object2.covPosM2.map((v) => v * 0.4) as typeof base.object2.covPosM2,
+    },
+    combinedSigmaRtnM: base.combinedSigmaRtnM.map((v) => v * Math.sqrt(0.4)) as [
+      number,
+      number,
+      number,
+    ],
+  };
+
+  const seqs = groupCdmSequences([late, early], 20, 1.0);
+  assert.equal(seqs.length, 1);
+  assert.equal(seqs[0].eventId, id);
+  assert.equal(seqs[0].points.length, 2);
+  assert.equal(seqs[0].points[0].cdm.messageId, "SEQ-1");
+  assert.equal(seqs[0].points[1].cdm.messageId, "SEQ-2");
+  assert.equal(seqs[0].trend, "CONVERGING_THREAT");
 });

@@ -990,3 +990,129 @@ def validate_socrates(
     typer.echo(format_socrates_summary(validation))
     if out_json is not None:
         typer.echo(f"JSON output:  {out_json}")
+
+
+@app.command("track-cdms")
+def track_cdms_command(
+    paths: Annotated[
+        list[Path],
+        typer.Argument(
+            help="One or more CCSDS CDM files (.cdm/.kvn/.xml) or directories containing CDMs."
+        ),
+    ],
+    hbr_m: Annotated[
+        float,
+        typer.Option("--hbr-m", help="Hard-body radius in meters when CDM omits Pc."),
+    ] = 20.0,
+    tca_tol_s: Annotated[
+        float,
+        typer.Option("--tca-tol-s", help="Max TCA drift (seconds) to link CDMs into one event."),
+    ] = 300.0,
+    out_json: Annotated[
+        Path | None,
+        typer.Option("--out-json", help="Optional path to write tracked event evolution JSON."),
+    ] = None,
+    state_file: Annotated[
+        Path | None,
+        typer.Option("--state-file", help="Optional JSON state file for deduplicated alerting."),
+    ] = None,
+    webhook_url: Annotated[
+        str | None,
+        typer.Option("--webhook-url", help="Optional generic JSON webhook URL for alerts."),
+    ] = None,
+    slack_url: Annotated[
+        str | None,
+        typer.Option("--slack-url", help="Optional Slack Incoming Webhook URL for alerts."),
+    ] = None,
+    discord_url: Annotated[
+        str | None,
+        typer.Option("--discord-url", help="Optional Discord Webhook URL for alerts."),
+    ] = None,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable DEBUG-level logging."),
+    ] = False,
+) -> None:
+    """Ingest a sequence of CCSDS CDMs, track evolution per CONJUNCTION_EVENT_ID, and alert."""
+    from orbitguard.ccsds import CCSDSParseError, CCSDSValidationError, parse_cdm_text
+    from orbitguard.events import (
+        AlertSink,
+        AlertStateStore,
+        DiscordAlertSink,
+        EventTracker,
+        SlackAlertSink,
+        WebhookAlertSink,
+        dispatch_alerts,
+    )
+
+    _apply_subcommand_verbosity(verbose=verbose, debug=debug)
+    if hbr_m <= 0.0 or tca_tol_s <= 0.0:
+        typer.echo("Error: --hbr-m and --tca-tol-s must be > 0.", err=True)
+        raise typer.Exit(code=2)
+
+    cdm_files: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            cdm_files.extend(
+                sorted(
+                    f
+                    for f in p.iterdir()
+                    if f.is_file() and f.suffix.lower() in {".cdm", ".kvn", ".xml", ".txt"}
+                )
+            )
+        elif p.is_file():
+            cdm_files.append(p)
+        else:
+            typer.echo(f"Error: CDM path not found: {p}", err=True)
+            raise typer.Exit(code=1)
+
+    if not cdm_files:
+        typer.echo("Error: no CDM files found.", err=True)
+        raise typer.Exit(code=1)
+
+    cdms = []
+    for fp in cdm_files:
+        try:
+            cdms.append(parse_cdm_text(fp.read_text(encoding="utf-8")))
+        except (OSError, CCSDSParseError, CCSDSValidationError, ValueError) as exc:
+            typer.echo(f"Error parsing CDM {fp}: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    tracker = EventTracker(tca_tolerance_s=tca_tol_s)
+    events = tracker.ingest_cdms(cdms, hbr_m=hbr_m)
+
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(tracker.to_json(), encoding="utf-8")
+
+    sinks: list[AlertSink] = []
+    if webhook_url:
+        sinks.append(WebhookAlertSink(webhook_url))
+    if slack_url:
+        sinks.append(SlackAlertSink(slack_url))
+    if discord_url:
+        sinks.append(DiscordAlertSink(discord_url))
+
+    store = AlertStateStore.load(state_file) if state_file is not None else AlertStateStore()
+    decisions = dispatch_alerts(events, sinks, state_store=store)
+    if state_file is not None:
+        store.save(state_file)
+
+    for ev, dec in zip(events, decisions, strict=True):
+        latest = ev.SNAPSHOTS[-1]
+        pc_str = (
+            f"{latest.COLLISION_PROBABILITY:.2e}"
+            if latest.COLLISION_PROBABILITY is not None
+            else "N/A"
+        )
+        typer.echo(
+            f"{ev.CONJUNCTION_EVENT_ID} | {ev.CURRENT_TIER:5s} | "
+            f"CDMs={len(ev.SNAPSHOTS):2d} | miss={latest.MISS_DISTANCE_M:7.1f}m | "
+            f"Pc={pc_str} | {ev.TREND.CLASSIFICATION} | alert={dec.REASON}"
+        )
+    if out_json is not None:
+        typer.echo(f"JSON output:  {out_json}")

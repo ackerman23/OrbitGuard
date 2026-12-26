@@ -306,6 +306,172 @@ export function buildCovScaleSensitivity(cdm: ParsedCdm, hbrM: number): PcSensit
   return scales.map((s) => ({ x: s, pc: computeCdmPc(cdm, hbrM, s) }));
 }
 
+export type RiskTier = "GREEN" | "AMBER" | "RED";
+export type TrendClass =
+  | "CONVERGING_THREAT"
+  | "DILUTING_FALSE_ALARM"
+  | "STABLE"
+  | "INSUFFICIENT_DATA";
+
+export interface CdmSequencePoint {
+  cdm: ParsedCdm;
+  creationEpochMs: number;
+  tcaEpochMs: number;
+  pc: number;
+  missDistanceM: number;
+  sigmaNormM: number;
+  covTraceM2: number;
+  mahalanobis: number | null;
+  tier: RiskTier;
+}
+
+export interface CdmEventSequence {
+  eventId: string;
+  object1Name: string;
+  object1Designator: string;
+  object2Name: string;
+  object2Designator: string;
+  currentTier: RiskTier;
+  trend: TrendClass;
+  trendSummary: string;
+  points: CdmSequencePoint[];
+}
+
+function parseIsoUtcMs(iso: string): number {
+  const cleaned = iso.trim();
+  const normalized = /([zZ]|[+-]\d{2}:\d{2})$/.test(cleaned) ? cleaned : `${cleaned}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** Deterministic CONJUNCTION_EVENT_ID matching Python's orbitguard.events.conjunction_event_id. */
+export function computeEventId(cdm: ParsedCdm, bucketSeconds = 600): string {
+  const a = cdm.object1.designator.trim().toUpperCase();
+  const b = cdm.object2.designator.trim().toUpperCase();
+  const [lo, hi] = a <= b ? [a, b] : [b, a];
+  const tcaSec = parseIsoUtcMs(cdm.tca) / 1000;
+  const bucketMs = Math.round(tcaSec / bucketSeconds) * bucketSeconds * 1000;
+  const d = new Date(bucketMs);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const stamp =
+    `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}` +
+    `T${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}Z`;
+  return `OG-EVT-${lo}-${hi}-${stamp}`;
+}
+
+function classifyPcTier(pc: number, prevTier: RiskTier | null): RiskTier {
+  const raw: RiskTier = pc >= 1e-4 ? "RED" : pc >= 1e-5 ? "AMBER" : "GREEN";
+  if (prevTier === "RED" && raw !== "RED" && pc >= 5e-5) return "RED";
+  if (prevTier === "AMBER" && raw === "GREEN" && pc >= 5e-6) return "AMBER";
+  return raw;
+}
+
+function approxMahalanobis(cdm: ParsedCdm, covScale: number): number | null {
+  const s = cdm.combinedSigmaRtnM;
+  const r = cdm.relPosRtnM;
+  const scale = Math.max(1e-6, covScale);
+  const v =
+    (r[0] / (s[0] * scale)) ** 2 +
+    (r[1] / (s[1] * scale)) ** 2 +
+    (r[2] / (s[2] * scale)) ** 2;
+  return Number.isFinite(v) ? Math.sqrt(Math.max(0, v)) : null;
+}
+
+/** Group multiple parsed CDMs into per-event evolution sequences. */
+export function groupCdmSequences(
+  cdms: ParsedCdm[],
+  hbrM: number,
+  covScale = 1.0,
+  tcaToleranceMs = 300_000,
+): CdmEventSequence[] {
+  const sorted = [...cdms].sort(
+    (a, b) => parseIsoUtcMs(a.creationDate) - parseIsoUtcMs(b.creationDate),
+  );
+  const clusters: { eventId: string; pairKey: string; latestTcaMs: number; items: ParsedCdm[] }[] =
+    [];
+
+  for (const cdm of sorted) {
+    const a = cdm.object1.designator.trim().toUpperCase();
+    const b = cdm.object2.designator.trim().toUpperCase();
+    const pairKey = a <= b ? `${a}::${b}` : `${b}::${a}`;
+    const tcaMs = parseIsoUtcMs(cdm.tca);
+    const match = clusters.find(
+      (c) => c.pairKey === pairKey && Math.abs(tcaMs - c.latestTcaMs) <= tcaToleranceMs,
+    );
+    if (match) {
+      match.items.push(cdm);
+      match.latestTcaMs = tcaMs;
+    } else {
+      clusters.push({
+        eventId: computeEventId(cdm),
+        pairKey,
+        latestTcaMs: tcaMs,
+        items: [cdm],
+      });
+    }
+  }
+
+  return clusters.map((cluster) => {
+    let prevTier: RiskTier | null = null;
+    const points: CdmSequencePoint[] = cluster.items.map((cdm) => {
+      const pc = computeCdmPc(cdm, hbrM, covScale);
+      const tier = classifyPcTier(pc, prevTier);
+      prevTier = tier;
+      const s = cdm.combinedSigmaRtnM;
+      const covTraceM2 = (s[0] ** 2 + s[1] ** 2 + s[2] ** 2) * covScale * covScale;
+      return {
+        cdm,
+        creationEpochMs: parseIsoUtcMs(cdm.creationDate),
+        tcaEpochMs: parseIsoUtcMs(cdm.tca),
+        pc,
+        missDistanceM: cdm.missDistanceM,
+        sigmaNormM: Math.sqrt(covTraceM2),
+        covTraceM2,
+        mahalanobis: approxMahalanobis(cdm, covScale),
+        tier,
+      };
+    });
+
+    let trend: TrendClass = "INSUFFICIENT_DATA";
+    let trendSummary = "Single CDM; load 2+ CDMs for the same event to track evolution.";
+    if (points.length >= 2) {
+      const first = points[0];
+      const last = points[points.length - 1];
+      const pcRatio = last.pc / Math.max(first.pc, 1e-15);
+      const covRatio = last.covTraceM2 / Math.max(first.covTraceM2, 1e-6);
+      const missDelta = last.missDistanceM - first.missDistanceM;
+
+      if (
+        (pcRatio >= 1.5 && last.pc >= 1e-6) ||
+        (missDelta < -0.15 * Math.max(first.missDistanceM, 1) && last.tier !== "GREEN")
+      ) {
+        trend = "CONVERGING_THREAT";
+      } else if (pcRatio <= 0.5 || missDelta > 0.25 * Math.max(first.missDistanceM, 1)) {
+        trend = "DILUTING_FALSE_ALARM";
+      } else {
+        trend = "STABLE";
+      }
+      trendSummary =
+        `Miss ${first.missDistanceM.toFixed(0)} m -> ${last.missDistanceM.toFixed(0)} m | ` +
+        `1σ ${first.sigmaNormM.toFixed(0)} m -> ${last.sigmaNormM.toFixed(0)} m ` +
+        `(${(covRatio * 100).toFixed(0)}% var) | Pc ${pcRatio.toFixed(2)}x`;
+    }
+
+    const latest = points[points.length - 1];
+    return {
+      eventId: cluster.eventId,
+      object1Name: latest.cdm.object1.name,
+      object1Designator: latest.cdm.object1.designator,
+      object2Name: latest.cdm.object2.name,
+      object2Designator: latest.cdm.object2.designator,
+      currentTier: latest.tier,
+      trend,
+      trendSummary,
+      points,
+    };
+  });
+}
+
 export const SAMPLE_CCSDS_CDM_KVN = `CCSDS_CDM_VERS = 1.0
 CREATION_DATE = 2026-12-24T12:00:00.000
 ORIGINATOR = ORBITGUARD-DEMO

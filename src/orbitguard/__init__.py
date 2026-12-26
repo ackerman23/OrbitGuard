@@ -20,13 +20,25 @@ from orbitguard.connectors import (
     SpaceTrackSource,
     TraCSSSource,
 )
+from orbitguard.events import (
+    AlertPolicy,
+    AlertStateStore,
+    ConjunctionEvent,
+    EventTracker,
+    conjunction_event_id,
+    dispatch_alerts,
+)
 from orbitguard.models import ConjunctionCandidate, OMMRecord, ScreeningConfig
 
 __all__ = [
+    "AlertPolicy",
+    "AlertStateStore",
     "CatalogSource",
     "CelesTrakSource",
     "ConjunctionCandidate",
+    "ConjunctionEvent",
     "EUSSTSource",
+    "EventTracker",
     "LocalFileSource",
     "OMMRecord",
     "ScreeningConfig",
@@ -35,6 +47,8 @@ __all__ = [
     "TraCSSSource",
     "__version__",
     "candidate_to_cdm",
+    "conjunction_event_id",
+    "dispatch_alerts",
     "load_catalog",
     "parse_cdm_text",
     "parse_ephemeris_any",

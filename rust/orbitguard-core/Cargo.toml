@@ -1,0 +1,28 @@
+[package]
+name = "orbitguard-core"
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+description = "Single-source-of-truth Rust astrodynamics core (PyO3 + wasm32) for OrbitGuard."
+
+[lib]
+name = "_orbitguard_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3", "dep:numpy", "dep:rayon"]
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+libm = "0.2"
+sgp4 = "2.3"
+rayon = { version = "1.10", optional = true }
+pyo3 = { version = "0.23", features = ["extension-module"], optional = true }
+numpy = { version = "0.23", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

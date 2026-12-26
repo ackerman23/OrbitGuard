@@ -5,7 +5,7 @@
     "python_version": "3.12.15",
     "platform": "Darwin arm64",
     "cpu_count": 10,
-    "generated_utc": "2026-12-26T16:26:20.276519Z"
+    "generated_utc": "2026-12-26T16:58:40.950679Z"
   },
   "pillar1_pc_accuracy": {
     "cara_cases": 8,
@@ -14,35 +14,35 @@
         "method": "foster",
         "cases_evaluated": 8,
         "max_rel_err_vs_foster": 0.0,
-        "median_us_per_call": 508.54,
+        "median_us_per_call": 654.04,
         "passed": true
       },
       {
         "method": "elrod",
         "cases_evaluated": 8,
         "max_rel_err_vs_foster": 2.587870807221763e-12,
-        "median_us_per_call": 177.04,
+        "median_us_per_call": 267.21,
         "passed": true
       },
       {
         "method": "hall",
         "cases_evaluated": 8,
         "max_rel_err_vs_foster": 8.171262559405461e-14,
-        "median_us_per_call": 136.44,
+        "median_us_per_call": 194.73,
         "passed": true
       },
       {
         "method": "serra",
         "cases_evaluated": 8,
         "max_rel_err_vs_foster": 7.189798062046705e-15,
-        "median_us_per_call": 90.65,
+        "median_us_per_call": 122.62,
         "passed": true
       },
       {
         "method": "chan",
         "cases_evaluated": 8,
         "max_rel_err_vs_foster": 0.257270865254542,
-        "median_us_per_call": 83.65,
+        "median_us_per_call": 122.69,
         "passed": true
       }
     ],
@@ -69,8 +69,8 @@
       "num_objects": 1000,
       "window_hours": 72.0,
       "coarse_step_s": 30.0,
-      "wall_time_s": 14.78,
-      "peak_rss_mb": 649.0,
+      "wall_time_s": 4.748,
+      "peak_rss_mb": 662.0,
       "encounters_found": 44,
       "grid_propagations": 8641000
     },
@@ -80,8 +80,8 @@
       "num_objects": 17000,
       "window_hours": 72.0,
       "coarse_step_s": 30.0,
-      "wall_time_s": 7.106,
-      "peak_rss_mb": 456.4,
+      "wall_time_s": 1.322,
+      "peak_rss_mb": 545.8,
       "encounters_found": 2,
       "grid_propagations": 23078200
     },
@@ -91,8 +91,8 @@
       "num_objects": 50000,
       "window_hours": 72.0,
       "coarse_step_s": 30.0,
-      "wall_time_s": 19.762,
-      "peak_rss_mb": 441.0,
+      "wall_time_s": 3.695,
+      "peak_rss_mb": 629.1,
       "encounters_found": 15,
       "grid_propagations": 67573980
     }
@@ -100,8 +100,8 @@
   "pillar4_web_perf": {
     "dist_total_raw_kb": 993.0,
     "dist_total_gzip_kb": 289.8,
-    "soa_pack_50k_ms": 2.228,
-    "gpu_pick_decode_50k_ms": 1.573,
+    "soa_pack_50k_ms": 2.154,
+    "gpu_pick_decode_50k_ms": 1.61,
     "cdp_script_path": "benchmarks/web_cdp_bench.mjs"
   },
   "pillar5_ccsds_conformance": {

@@ -18,6 +18,8 @@ from scipy.integrate import quad
 from scipy.optimize import minimize_scalar
 from scipy.special import erf, erfc
 
+from orbitguard._native import rust_pc_2d_serra_principal
+
 FloatArray = NDArray[np.float64]
 PcMethod = Literal["foster", "chan", "elrod", "hall", "serra"]
 MissingCovariancePolicy = Literal["raise", "pc_max", "default_diagonal"]
@@ -845,6 +847,10 @@ def compute_pc_2d_serra(
     degenerate = _validate_principal_inputs(x_m, y_m, sigma_x, sigma_y, hbr_km)
     if degenerate is not None:
         return degenerate
+
+    rust_val = rust_pc_2d_serra_principal(x_m, y_m, sigma_x, sigma_y, hbr_km)
+    if rust_val is not None:
+        return rust_val
 
     # Order axes so sig_max >= sig_min > 0
     if sigma_x >= sigma_y:

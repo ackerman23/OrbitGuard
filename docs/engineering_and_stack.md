@@ -39,6 +39,10 @@ Pure validated schemas with zero I/O, HTTP, or propagation code:
 - Isolated astrodynamics frame & time module (zero HTTP, UI, or SGP4 imports, enforced in `tests/unit/test_package_layout.py`).
 - Wraps `pyerfa` (SOFA/ERFA C library) for `UTC`, `TAI`, `TT`, `TDB`, `GPS`, and `UT1` conversions, IAU-2006/2000A CIO frame transforms (`GCRF`, `EME2000`/`J2000`, `MOD`, `TOD`, `TEME`, `ITRF`/`ECEF` with $\boldsymbol{\omega}_E \times \mathbf{r}$ Coriolis velocity term), local orbital frames (`RTN`/`UVW`/`NTW`/`TNW`/`VNC`), and offline-safe `EOPTable` (`finals2000A.all` + CSV).
 
+### `_native.py` & `rust/orbitguard-core/` — Optional Rust Core (`pyo3` + `wasm32`, `#88`)
+- Single-source-of-truth Rust crate (`rust/orbitguard-core/`) compiling to both native Python wheels (`pyo3` + `rayon` + `rust-numpy` via `maturin`) and browser WebAssembly (`wasm32-unknown-unknown` + `wasm-bindgen`).
+- Accelerates WGS-72 SGP4 batch propagation (`propagate_sgp4_batch`), multi-epoch 3D spatial-hash + Hoots + range-rate broad-phase (`screen_chunk_broadphase`), and Serra 2D $P_c$ / Alfano $P_{c,\max}$, with automatic fallback to pure Python (`ORBITGUARD_BACKEND=auto|rust|python`) and CI wheel builds in `.github/workflows/rust-core.yml`.
+
 ### `propagator.py` — Pluggable `Propagator` Protocol (`python-sgp4`)
 Wraps all propagation behind a minimal `Propagator` protocol (`num_objects`, `propagate_grid`, `propagate_pair`):
 - `SGP4Propagator`: Compiled C++ `SatrecArray` locked to `WGS72`, stepping split Julian Dates `(jd0, fr0 + dt / 86400.0)` and masking any non-zero SGP4 error codes (`e != 0`).

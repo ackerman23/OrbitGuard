@@ -48,3 +48,8 @@ web/.vite/
 # Local AI agent skills
 .agents/
 skills-lock.json
+
+# Rust build artifacts
+rust/**/target/
+*.so
+*.pyd

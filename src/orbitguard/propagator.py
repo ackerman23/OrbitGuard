@@ -15,6 +15,7 @@ from sgp4 import omm
 from sgp4.api import WGS72, Satrec, SatrecArray
 from sgp4.conveniences import jday_datetime
 
+from orbitguard._native import rust_propagate_sgp4_batch
 from orbitguard.frames import EOPTable, frame_rotation_matrices_jd, gcrf_to_frame_matrix
 from orbitguard.models import EphemerisSegment, OMMRecord
 
@@ -103,9 +104,64 @@ class SGP4Propagator:
             raise ValueError(msg)
         self._sats: list[Satrec] = list(sats)
         self._sat_array = SatrecArray(self._sats)
+        self._soa_cache: (
+            tuple[
+                FloatArray,
+                FloatArray,
+                FloatArray,
+                FloatArray,
+                FloatArray,
+                FloatArray,
+                FloatArray,
+                FloatArray,
+                FloatArray,
+            ]
+            | None
+        ) = None
         self._last_t0: datetime | None = None
         self._last_jd0: float = 0.0
         self._last_fr0: float = 0.0
+
+    def _get_soa_elements(
+        self,
+    ) -> tuple[
+        FloatArray,
+        FloatArray,
+        FloatArray,
+        FloatArray,
+        FloatArray,
+        FloatArray,
+        FloatArray,
+        FloatArray,
+        FloatArray,
+    ]:
+        """Lazily extract contiguous SoA OMM arrays from Satrec list for Rust Rayon batch SGP4."""
+        if self._soa_cache is not None:
+            return self._soa_cache
+        rad2deg = 180.0 / math.pi
+        rad_min_to_rev_day = 720.0 / math.pi
+        n = len(self._sats)
+        ep_jd = np.empty(n, dtype=np.float64)
+        ep_fr = np.empty(n, dtype=np.float64)
+        mm = np.empty(n, dtype=np.float64)
+        ecc = np.empty(n, dtype=np.float64)
+        inc = np.empty(n, dtype=np.float64)
+        raan = np.empty(n, dtype=np.float64)
+        argp = np.empty(n, dtype=np.float64)
+        ma = np.empty(n, dtype=np.float64)
+        bs = np.empty(n, dtype=np.float64)
+        for i, s in enumerate(self._sats):
+            ep_jd[i] = float(s.jdsatepoch)
+            ep_fr[i] = float(s.jdsatepochF)
+            mm[i] = float(s.no_kozai) * rad_min_to_rev_day
+            ecc[i] = float(s.ecco)
+            inc[i] = float(s.inclo) * rad2deg
+            raan[i] = float(s.nodeo) * rad2deg
+            argp[i] = float(s.argpo) * rad2deg
+            ma[i] = float(s.mo) * rad2deg
+            bs[i] = float(s.bstar)
+        self._soa_cache = (ep_jd, ep_fr, mm, ecc, inc, raan, argp, ma, bs)
+        return self._soa_cache
 
     @classmethod
     def from_omm_records(cls, records: Sequence[OMMRecord]) -> SGP4Propagator:
@@ -212,6 +268,11 @@ class SGP4Propagator:
         """Propagate all N objects at exact split Julian Dates (jd, fr) in TEME (km, km/s)."""
         jd_arr = np.asarray(jd, dtype=np.float64)
         fr_arr = np.asarray(fr, dtype=np.float64)
+        if len(self._sats) >= 32:
+            soa = self._get_soa_elements()
+            rust_out = rust_propagate_sgp4_batch(*soa, jd_arr, fr_arr)
+            if rust_out is not None:
+                return GridState(r=rust_out[0], v=rust_out[1], errors=rust_out[2])
         e, r, v = self._sat_array.sgp4(jd_arr, fr_arr)
 
         errors = np.asarray(e, dtype=np.int32)
@@ -252,8 +313,26 @@ class SGP4Propagator:
             )
         if len(idx_list) == len(self._sats):
             return self.propagate_grid(t0, offsets_s)
-        sub_array = SatrecArray([self._sats[i] for i in idx_list])
         jd, fr = _split_jd(t0, np.asarray(offsets_s, dtype=np.float64))
+        if len(idx_list) >= 32:
+            idx_arr = np.asarray(idx_list, dtype=np.intp)
+            ep_jd, ep_fr, mm, ecc, inc, raan, argp, ma, bs = self._get_soa_elements()
+            rust_out = rust_propagate_sgp4_batch(
+                ep_jd[idx_arr],
+                ep_fr[idx_arr],
+                mm[idx_arr],
+                ecc[idx_arr],
+                inc[idx_arr],
+                raan[idx_arr],
+                argp[idx_arr],
+                ma[idx_arr],
+                bs[idx_arr],
+                jd,
+                fr,
+            )
+            if rust_out is not None:
+                return GridState(r=rust_out[0], v=rust_out[1], errors=rust_out[2])
+        sub_array = SatrecArray([self._sats[i] for i in idx_list])
         e, r, v = sub_array.sgp4(jd, fr)
         errors = np.asarray(e, dtype=np.int32)
         r_arr = np.asarray(r, dtype=np.float64)

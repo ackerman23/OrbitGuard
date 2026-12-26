@@ -16,6 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import brentq, minimize_scalar
 
+from orbitguard._native import rust_screen_chunk_broadphase
 from orbitguard.models import (
     MU_WGS72_KM3_S2,
     ConjunctionCandidate,
@@ -1250,6 +1251,7 @@ def screen_catalog(
         pairs_first_local: list[tuple[int, int]] = []
         pairs_last_local: list[tuple[int, int]] = []
 
+        rust_chunk_intervals: list[tuple[int, int, int]] | None = None
         if use_vectorized_primary_chunk:
             # Vectorized chunk-wide distance check against each primary (zero cKDTree rebuilds)
             r_grid_all = grid.r  # (N_sub, T_chunk, 3)
@@ -1308,31 +1310,48 @@ def screen_catalog(
                 if hoots_bounds is not None
                 else None
             )
-            for k in range(chunk_len):
-                pairs_k = _query_epoch_pairs(grid, k, r_coarse, local_hoots, local_primary_mask)
-                if chunk_idx == 0 and k == 0:
-                    pairs_first_local = [(int(a), int(b)) for a, b in pairs_k]
-                if chunk_idx == len(chunks) - 1 and k == chunk_len - 1:
-                    pairs_last_local = [(int(a), int(b)) for a, b in pairs_k]
+            rust_res = (
+                rust_screen_chunk_broadphase(
+                    grid.r, grid.v, grid.errors, chunk_offsets, r_coarse, local_hoots
+                )
+                if local_primary_mask is None
+                else None
+            )
+            if rust_res is not None:
+                rust_chunk_intervals, r_first, r_last = rust_res
+                if chunk_idx == 0:
+                    pairs_first_local = r_first
+                if chunk_idx == len(chunks) - 1:
+                    pairs_last_local = r_last
+            else:
+                for k in range(chunk_len):
+                    pairs_k = _query_epoch_pairs(grid, k, r_coarse, local_hoots, local_primary_mask)
+                    if chunk_idx == 0 and k == 0:
+                        pairs_first_local = [(int(a), int(b)) for a, b in pairs_k]
+                    if chunk_idx == len(chunks) - 1 and k == chunk_len - 1:
+                        pairs_last_local = [(int(a), int(b)) for a, b in pairs_k]
 
-                for idx_a_raw, idx_b_raw in pairs_k:
-                    la = int(idx_a_raw)
-                    lb = int(idx_b_raw)
-                    if k > 0 and grid.errors[la, k - 1] == 0 and grid.errors[lb, k - 1] == 0:
-                        flagged_local_intervals.add((la, lb, k - 1))
-                    if (
-                        k < chunk_len - 1
-                        and grid.errors[la, k + 1] == 0
-                        and grid.errors[lb, k + 1] == 0
-                    ):
-                        flagged_local_intervals.add((la, lb, k))
+                    for idx_a_raw, idx_b_raw in pairs_k:
+                        la = int(idx_a_raw)
+                        lb = int(idx_b_raw)
+                        if k > 0 and grid.errors[la, k - 1] == 0 and grid.errors[lb, k - 1] == 0:
+                            flagged_local_intervals.add((la, lb, k - 1))
+                        if (
+                            k < chunk_len - 1
+                            and grid.errors[la, k + 1] == 0
+                            and grid.errors[lb, k + 1] == 0
+                        ):
+                            flagged_local_intervals.add((la, lb, k))
 
-        total_flagged_intervals += len(flagged_local_intervals)
+        total_flagged_intervals += (
+            len(rust_chunk_intervals)
+            if rust_chunk_intervals is not None
+            else len(flagged_local_intervals)
+        )
         r_grid = grid.r
         v_grid = grid.v
 
         # Vectorized endpoint range-rate filter before launching brentq tasks
-        sorted_flagged = sorted(flagged_local_intervals)
         refine_tasks: list[
             tuple[
                 _CountingPropagator,
@@ -1347,28 +1366,8 @@ def screen_catalog(
                 PairState,
             ]
         ] = []
-        if sorted_flagged:
-            arr_flag = np.asarray(sorted_flagged, dtype=np.intp)
-            la_arr = arr_flag[:, 0]
-            lb_arr = arr_flag[:, 1]
-            k_arr = arr_flag[:, 2]
-            dt_arr = chunk_offsets[k_arr + 1] - chunk_offsets[k_arr]
-            dr_l_arr = r_grid[lb_arr, k_arr] - r_grid[la_arr, k_arr]
-            dv_l_arr = v_grid[lb_arr, k_arr] - v_grid[la_arr, k_arr]
-            f_l_arr = np.einsum("ij,ij->i", dr_l_arr, dv_l_arr)
-            dr_r_arr = r_grid[lb_arr, k_arr + 1] - r_grid[la_arr, k_arr + 1]
-            dv_r_arr = v_grid[lb_arr, k_arr + 1] - v_grid[la_arr, k_arr + 1]
-            f_r_arr = np.einsum("ij,ij->i", dr_r_arr, dv_r_arr)
-
-            skip_mask = (dt_arr <= 300.0) & (
-                ((f_l_arr < -1e-8) & (f_r_arr < -1e-8))
-                | ((f_l_arr > 1e-8) & (f_r_arr > 1e-8))
-                | ((f_l_arr > 1e-8) & (f_r_arr < -1e-8))
-            )
-            for idx_item in np.flatnonzero(~skip_mask):
-                la = int(la_arr[idx_item])
-                lb = int(lb_arr[idx_item])
-                k = int(k_arr[idx_item])
+        if rust_chunk_intervals is not None:
+            for la, lb, k in rust_chunk_intervals:
                 ga = int(local_to_global[la])
                 gb = int(local_to_global[lb])
                 if ga > gb:
@@ -1388,6 +1387,49 @@ def screen_catalog(
                         _pair_state_from_grid(grid, la, lb, k + 1),
                     )
                 )
+        else:
+            sorted_flagged = sorted(flagged_local_intervals)
+            if sorted_flagged:
+                arr_flag = np.asarray(sorted_flagged, dtype=np.intp)
+                la_arr = arr_flag[:, 0]
+                lb_arr = arr_flag[:, 1]
+                k_arr = arr_flag[:, 2]
+                dt_arr = chunk_offsets[k_arr + 1] - chunk_offsets[k_arr]
+                dr_l_arr = r_grid[lb_arr, k_arr] - r_grid[la_arr, k_arr]
+                dv_l_arr = v_grid[lb_arr, k_arr] - v_grid[la_arr, k_arr]
+                f_l_arr = np.einsum("ij,ij->i", dr_l_arr, dv_l_arr)
+                dr_r_arr = r_grid[lb_arr, k_arr + 1] - r_grid[la_arr, k_arr + 1]
+                dv_r_arr = v_grid[lb_arr, k_arr + 1] - v_grid[la_arr, k_arr + 1]
+                f_r_arr = np.einsum("ij,ij->i", dr_r_arr, dv_r_arr)
+
+                skip_mask = (dt_arr <= 300.0) & (
+                    ((f_l_arr < -1e-8) & (f_r_arr < -1e-8))
+                    | ((f_l_arr > 1e-8) & (f_r_arr > 1e-8))
+                    | ((f_l_arr > 1e-8) & (f_r_arr < -1e-8))
+                )
+                for idx_item in np.flatnonzero(~skip_mask):
+                    la = int(la_arr[idx_item])
+                    lb = int(lb_arr[idx_item])
+                    k = int(k_arr[idx_item])
+                    ga = int(local_to_global[la])
+                    gb = int(local_to_global[lb])
+                    if ga > gb:
+                        ga, gb = gb, ga
+                        la, lb = lb, la
+                    refine_tasks.append(
+                        (
+                            counting_prop,
+                            ga,
+                            gb,
+                            config.t_start,
+                            float(chunk_offsets[k]),
+                            float(chunk_offsets[k + 1]),
+                            xtol,
+                            eff_thresh,
+                            _pair_state_from_grid(grid, la, lb, k),
+                            _pair_state_from_grid(grid, la, lb, k + 1),
+                        )
+                    )
 
         if max_workers > 1 and len(refine_tasks) > 4:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:

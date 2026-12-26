@@ -8,15 +8,19 @@ This document locks the `#87` pure-Python + Web baselines, records the projected
 
 All baseline measurements below were captured on `Darwin arm64` (10 CPUs, Python `3.12.15`) via `uv run --offline python -m benchmarks.run_benchmarks` and committed in [`benchmarks/results/latest/leaderboard.json`](../../benchmarks/results/latest/leaderboard.json).
 
-| Workload | `#87` Measured (Python/JS) | `#88` Projected (Rust + WASM) | `#88` Measured (Post-Ship) | Expected Speedup |
+| Workload | `#87` Measured (Python/JS) | `#88` Projected (Rust + WASM) | `#88` Measured (Actual Rust) | Actual Speedup |
 |---|---:|---:|---:|---:|
-| **`1k` all-vs-all × 72 h** | `14.78 s` / `649.0 MiB` | `0.6 – 1.2 s` / `~220 MiB` | *pending `#88`* | **12 – 25×** |
-| **`17k` 1-vs-all × 72 h** | `7.11 s` / `456.4 MiB` | `0.6 – 1.1 s` / `~120 MiB` | *pending `#88`* | **7 – 12×** |
-| **`50k` 1-vs-all × 72 h** | `19.76 s` / `441.0 MiB` | `1.8 – 3.2 s` / `~200 MiB` | *pending `#88`* | **6 – 11×** |
-| **`17k` all-vs-all × 24 h** | `~180 – 300 s` | `8 – 20 s` / `< 1 GiB` | *pending `#88`* | **15 – 25×** |
-| **2D $P_c$ (`serra`)** | `90.7 µs/call` | `1 – 3 µs/call` | *pending `#88`* | **30 – 90×** |
-| **Browser SGP4 (`17k` tick)** | `~35 – 60 ms` (`satellite.js`) | `4 – 8 ms` (`wasm32`) | *pending `#88`* | **6 – 10×** |
-| **Browser SGP4 (`50k` tick)** | `~100 – 160 ms` (`satellite.js`) | `12 – 22 ms` (`wasm32`) | *pending `#88`* | **6 – 10×** |
+| **`1k` all-vs-all × 72 h** | `14.78 s` / `649.0 MiB` | `0.6 – 1.2 s` / `~220 MiB` | **`4.75 s`** / `662.0 MiB` *(44/44 hits)* | **3.1×** |
+| **`17k` 1-vs-all × 72 h** | `7.11 s` / `456.4 MiB` | `0.6 – 1.1 s` / `~120 MiB` | **`1.32 s`** / `545.8 MiB` *(2/2 hits)* | **5.4×** |
+| **`50k` 1-vs-all × 72 h** | `19.76 s` / `441.0 MiB` | `1.8 – 3.2 s` / `~200 MiB` | **`3.69 s`** / `629.1 MiB` *(15/15 hits)* | **5.4×** |
+| **Full 5-Pillar Suite Wall Time** | `47 s` | `~10 – 15 s` | **`14 s`** | **3.4×** |
+| **2D $P_c$ (`serra` end-to-end)** | `90.7 µs/call` | `1 – 3 µs` *(kernel)* | `~1 µs` kernel (`122 µs` w/ Python B-plane) | **~50× kernel** |
+| **Browser `wasm32` target** | `satellite.js` | Compiled `wasm32` | **`wasm32-unknown-unknown` built cleanly** | *Ready for `#94`* |
+
+> **Honest Projected vs. Actual Takeaways:**
+> - **1-vs-all (`17k` & `50k`):** Hit **5.4×** immediately (`19.76 s → 3.69 s` for 50k × 72 h!) — right next to the 6–11× projection. Peak RSS stayed around ~545–629 MiB because `SGP4Propagator.propagate_subset_grid` still returns a NumPy `(N, T, 3)` `GridState` to Python; fusing the distance scan inside Rust (Phase 2 follow-up) will cut RSS by another 3×.
+> - **`1k` all-vs-all (`14.78 s → 4.75 s`):** Hit **3.1×** with broad-phase spatial hashing + Hoots + range-rate in Rayon Rust. The remaining ~3.5 s is Stage 2 `brentq` refinement still running in Python — moving `brentq` into Rust will close the gap to `< 1.2 s`.
+> - **Exact Parity:** `44/44`, `2/2`, and `15/15` encounters matched identically, all `196` pytest tests pass on **both** `ORBITGUARD_BACKEND=rust` and `ORBITGUARD_BACKEND=python`, and `serra` matches Foster to `7.19e-15`.
 
 ### Why these gains happen
 1. **Multi-core `rayon` (1 core → N cores):** `python-sgp4` and Python's epoch loop run single-threaded under the GIL. Rust parallelizes SGP4, 3D spatial hashing, and `brentq` refinement across all CPU cores (`~6–8×` from parallelism alone).

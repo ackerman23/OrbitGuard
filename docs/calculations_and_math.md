@@ -220,6 +220,17 @@ When relative speed is low ($v_{\text{rel}} \le 100\text{ m/s}$), velocity uncer
 - **Importance-sampled 3D Monte Carlo (`compute_pc_monte_carlo`):** Shifts the 3D position proposal mean to the collision-sphere origin with exact target/proposal likelihood-ratio weights, resolving rare $10^{-10}$ deep-tail events (`cara_07`) with reproducible seeds and 95% confidence intervals.
 - **Covariance realism suite (`assess_covariance_realism`, `calibrate_covariance_scale`):** Tests observed Mahalanobis $d_M^2 = \mathbf{e}^\top P^{-1} \mathbf{e}$ against $\chi^2_d$ using Kolmogorov-Smirnov (KS) and Cramér-von Mises (CvM) goodness-of-fit tests and computes the empirical scale calibration factor $k = \sqrt{\frac{1}{Nd}\sum d_{M,i}^2}$.
 
+### 9.4.1 Impulsive CAM Optimization, Yamanaka-Ankersen STM & Gates Dispersion (`#90`)
+Implemented in `src/orbitguard/maneuver.py` to upgrade circular CW trade curves into an operational "Should I Burn?" decision workflow:
+- **Yamanaka-Ankersen (2002) Eccentric STM (`yamanaka_ankersen_stm`):** Maps impulsive RIC velocity changes $\Delta \mathbf{v}_b$ applied at true anomaly $\nu_b$ across any elliptical orbit ($0 \le e < 1$, smoothly reducing to exact CW as $e \to 0$) to post-burn position and velocity shifts $[\Delta \mathbf{r}, \Delta \mathbf{v}]^\top = \Phi_{\text{YA}}(\nu_b \to \nu_{\text{TCA}})[0, \Delta\mathbf{v}_b]^\top$.
+- **Re-solved post-burn TCA & Gates (1963) dispersion (`evaluate_impulsive_burn`):** Re-solves the shifted closest-approach time $\Delta t_{\text{TCA}} = -(\mathbf{r}_{\text{rel},0} \cdot \mathbf{v}_{\text{rel}}') / \|\mathbf{v}_{\text{rel}}'\|^2$, updates $\mathbf{v}_{\text{rel}}'$, and adds Gates thruster execution covariance propagated through $\Phi_{rv}$:
+
+  $$C_{\Delta v} = \left(\sigma_{\text{mag,f}}^2 + (\sigma_{\text{mag,p}}\|\Delta \mathbf{v}\|)^2\right)\hat{\mathbf{u}}\hat{\mathbf{u}}^\top + \left(\sigma_{\text{pnt,f}}^2 + (\sigma_{\text{pnt,p}}\|\Delta \mathbf{v}\|)^2\right)(I_3 - \hat{\mathbf{u}}\hat{\mathbf{u}}^\top), \qquad C_{\text{post}} = C_{\text{base}} + \sum_k \Phi_{rv,k} C_{\Delta v,k} \Phi_{rv,k}^\top$$
+
+- **Minimum-$\Delta v$ SLSQP optimizer & secondary re-screen (`optimize_cam`, `rescreen_post_burn_catalog`):** Solves single-burn and multi-burn minimum-$\Delta v$ problems subject to $P_{c,\text{post}} \le P_{c,\text{req}}$ and thruster/keep-out constraints, sweeps the $(\Delta v, P_c)$ Pareto frontier, wraps the perturbed primary in `BurnPerturbedPropagator` to catch any newly created `< 5 km` secondary encounters across the remaining window, and signs the Go/No-Go ground-pass briefing with SHA-256.
+
+*References:* Yamanaka, K., & Ankersen, F. (2002), *"New State Transition Matrix for Relative Motion on an Arbitrary Elliptical Orbit,"* JGCD 25(1), 60–66; Gates, C. R. (1963), *"A Simplified Model of Midcourse Maneuver Execution Errors,"* JPL TR 32-504.
+
 ### 9.5 Alfano Maximum Collision Probability ($P_{c,\max}$)
 When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD computes the exact unbounded Alfano upper bound across all 2D positive-definite covariance ellipses (the 1D degenerate-ellipse limit along the miss vector):
 

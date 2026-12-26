@@ -1116,3 +1116,163 @@ def track_cdms_command(
         )
     if out_json is not None:
         typer.echo(f"JSON output:  {out_json}")
+
+
+@app.command("cam")
+def cam_command(
+    cdm_path: Annotated[
+        Path,
+        typer.Argument(help="CCSDS 508.0-B-1 CDM file (.cdm/.kvn/.xml) to plan a CAM against."),
+    ],
+    pc_req: Annotated[
+        float,
+        typer.Option("--pc-req", help="Target post-burn collision probability ceiling."),
+    ] = 1e-5,
+    lead_orbits: Annotated[
+        float,
+        typer.Option("--lead-orbits", help="Burn lead time in primary orbits before TCA."),
+    ] = 0.5,
+    hbr_m: Annotated[
+        float,
+        typer.Option("--hbr-m", help="Combined hard-body radius in meters."),
+    ] = 20.0,
+    max_dv_ms: Annotated[
+        float,
+        typer.Option("--max-dv-ms", help="Maximum allowed Delta-v budget in m/s."),
+    ] = 5.0,
+    in_track_only: Annotated[
+        bool,
+        typer.Option(
+            "--in-track-only", help="Restrict thrust to along-track (prograde/retrograde)."
+        ),
+    ] = False,
+    catalog: Annotated[
+        Path | None,
+        typer.Option(
+            "--catalog", help="Optional catalog snapshot for secondary <5 km re-screening."
+        ),
+    ] = None,
+    rescreen_hours: Annotated[
+        float,
+        typer.Option("--rescreen-hours", help="Post-TCA hours to re-screen against --catalog."),
+    ] = 24.0,
+    out_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--out-json", help="Optional path to write SHA-256 signed CAM audit briefing."
+        ),
+    ] = None,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
+    ] = False,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable DEBUG-level logging."),
+    ] = False,
+) -> None:
+    """Optimize an impulsive CAM from a CCSDS CDM with Gates dispersion and optional re-screen."""
+    import math
+
+    import numpy as np
+
+    from orbitguard.ccsds import CCSDSParseError, CCSDSValidationError, parse_cdm_text
+    from orbitguard.events import conjunction_event_id
+    from orbitguard.maneuver import (
+        CamConstraints,
+        SecondaryEncounterWarning,
+        evaluate_should_i_burn,
+        optimize_cam,
+        rescreen_post_burn_catalog,
+        state_to_kepler_planar,
+    )
+
+    _apply_subcommand_verbosity(verbose=verbose, debug=debug)
+    try:
+        cdm = parse_cdm_text(cdm_path.read_text(encoding="utf-8"))
+    except (OSError, CCSDSParseError, CCSDSValidationError, ValueError) as exc:
+        typer.echo(f"Error parsing CDM {cdm_path}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    a_km, ecc, nu_tca, n_rad_s = state_to_kepler_planar(
+        cdm.OBJECT1.POSITION_KM, cdm.OBJECT1.VELOCITY_KMS
+    )
+    period_s = 2.0 * math.pi / n_rad_s
+    lead_s = max(60.0, lead_orbits * period_s)
+
+    c1 = np.asarray(cdm.OBJECT1.COVARIANCE_RTN_M2, dtype=np.float64)[:3, :3]
+    c2 = np.asarray(cdm.OBJECT2.COVARIANCE_RTN_M2, dtype=np.float64)[:3, :3]
+    cov_km2 = (c1 + c2) * 1e-6
+    rel_pos_km = tuple(v * 1e-3 for v in cdm.RELATIVE_POSITION_RTN_M)
+    rel_vel_kms = tuple(v * 1e-3 for v in cdm.RELATIVE_VELOCITY_RTN_MS)
+
+    constraints = CamConstraints(
+        pc_req=pc_req,
+        max_dv_ms=max_dv_ms,
+        in_track_only=in_track_only,
+    )
+    event_id = conjunction_event_id(
+        cdm.OBJECT1.OBJECT_DESIGNATOR, cdm.OBJECT2.OBJECT_DESIGNATOR, cdm.TCA
+    )
+
+    sec_warnings: list[SecondaryEncounterWarning] = []
+    if catalog is not None:
+        opt_pre = optimize_cam(
+            rel_pos_km,
+            rel_vel_kms,
+            cov_km2,
+            lead_times_s=(lead_s,),
+            a_km=a_km,
+            ecc=ecc,
+            nu_tca_rad=nu_tca,
+            hbr_km=hbr_m * 1e-3,
+            tca_utc=cdm.TCA,
+            constraints=constraints,
+        )
+        loaded = load_snapshot(catalog, verify_checksum=False)
+        id_to_idx = {r.NORAD_CAT_ID: i for i, r in enumerate(loaded.records)}
+        p_idx = id_to_idx.get(cdm.OBJECT1.OBJECT_DESIGNATOR)
+        s_idx = id_to_idx.get(cdm.OBJECT2.OBJECT_DESIGNATOR)
+        if p_idx is not None and opt_pre.feasible and opt_pre.evaluation.total_dv_ms > 0.0:
+            prop = SGP4Propagator.from_omm_records(loaded.records)
+            sec_warnings = rescreen_post_burn_catalog(
+                prop,
+                primary_index=p_idx,
+                burns=opt_pre.evaluation.burns,
+                tca_utc=cdm.TCA,
+                window_end_utc=cdm.TCA + timedelta(hours=rescreen_hours),
+                a_km=a_km,
+                ecc=ecc,
+                nu_tca_rad=nu_tca,
+                records=loaded.records,
+                ignore_secondary_index=s_idx,
+            )
+
+    briefing = evaluate_should_i_burn(
+        rel_pos_km,
+        rel_vel_kms,
+        cov_km2,
+        tca_utc=cdm.TCA,
+        lead_times_s=(lead_s,),
+        a_km=a_km,
+        ecc=ecc,
+        nu_tca_rad=nu_tca,
+        hbr_km=hbr_m * 1e-3,
+        constraints=constraints,
+        secondary_warnings=sec_warnings,
+        event_id=event_id,
+    )
+
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(briefing.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    ev = briefing.OPTIMIZATION.evaluation
+    typer.echo(
+        f"{event_id} | {briefing.DECISION} | dv={ev.total_dv_ms:.3f} m/s | "
+        f"Pc {ev.nominal_pc:.2e} -> {ev.post_burn_pc:.2e} | "
+        f"miss {ev.nominal_miss_km:.3f} -> {ev.post_burn_miss_km:.3f} km | "
+        f"dTCA={ev.tca_shift_s:+.2f} s | secondary_hits={len(briefing.SECONDARY_WARNINGS)}"
+    )
+    if out_json is not None:
+        typer.echo(f"Signed JSON:  {out_json} (sha256={briefing.BRIEFING_SHA256[:12]}...)")

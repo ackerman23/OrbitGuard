@@ -1,0 +1,37 @@
+# Example: Zero-Upload Private Fleet Conjunction Ops in ~15 Lines of YAML
+# Copy into your private repository's `.github/workflows/fleet-screening.yml`.
+name: Private Fleet Conjunction Screening
+
+on:
+  schedule:
+    - cron: "0 */2 * * *" # Every 2 hours UTC (matches CelesTrak GP refresh)
+  workflow_dispatch:
+
+jobs:
+  screen-fleet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore deduplicated alert state
+        uses: actions/cache@v4
+        with:
+          path: out/orbitguard/alert_state.json
+          key: orbitguard-alert-state-${{ github.run_id }}
+          restore-keys: orbitguard-alert-state-
+
+      - name: Run OrbitGuard locally (zero third-party cloud upload)
+        uses: ackerman23/OrbitGuard@main
+        with:
+          watchlist: fleet/watchlist.txt
+          ephemeris: fleet/latest.oem
+          catalog-group: active
+          hours: "72"
+          threshold-km: "5.0"
+          slack-webhook-url: ${{ secrets.OPS_SLACK_WEBHOOK }}
+
+      - name: Upload Parquet archive & screening report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbitguard-fleet-archive
+          path: out/orbitguard/

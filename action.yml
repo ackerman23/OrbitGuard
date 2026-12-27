@@ -1,0 +1,145 @@
+name: "OrbitGuard Fleet Screening Action"
+description: "Zero-upload, local-first satellite conjunction screening, Parquet/DuckDB archival, and deduplicated alerting."
+author: "Jihad Garti"
+
+inputs:
+  primary-ids:
+    description: "Comma-separated NORAD catalog IDs for your fleet (or use watchlist)."
+    required: false
+    default: ""
+  watchlist:
+    description: "Path to a private watchlist file (one NORAD ID per line)."
+    required: false
+    default: ""
+  ephemeris:
+    description: "Optional path to private CCSDS OEM/OCM ephemeris file(s)."
+    required: false
+    default: ""
+  catalog-group:
+    description: "CelesTrak GP catalog group to screen against (e.g. active, stations)."
+    required: false
+    default: "active"
+  hours:
+    description: "Screening window duration in hours."
+    required: false
+    default: "72"
+  threshold-km:
+    description: "Close-approach threshold in kilometers."
+    required: false
+    default: "5.0"
+  out-dir:
+    description: "Output directory for JSON/CSV reports, Parquet archive, and alert state."
+    required: false
+    default: "out/orbitguard"
+  slack-webhook-url:
+    description: "Optional Slack Incoming Webhook URL for deduplicated Amber/Red alerts."
+    required: false
+    default: ""
+  webhook-url:
+    description: "Optional generic JSON webhook URL for deduplicated Amber/Red alerts."
+    required: false
+    default: ""
+
+outputs:
+  report-json:
+    description: "Path to the generated OrbitGuard JSON screening report."
+    value: ${{ steps.run-screen.outputs.report_json }}
+  archive-dir:
+    description: "Path to the partitioned Parquet/DuckDB archive directory."
+    value: ${{ steps.run-screen.outputs.archive_dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python 3.12
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      with:
+        python-version: "3.12"
+
+    - name: Install OrbitGuard with fetch, CLI, and archive extras
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install "${{ github.action_path }}[fetch,cli,archive]"
+
+    - name: Fetch catalog, screen fleet, archive to Parquet, and dispatch alerts
+      id: run-screen
+      shell: bash
+      env:
+        OG_PRIMARY_IDS: ${{ inputs.primary-ids }}
+        OG_WATCHLIST: ${{ inputs.watchlist }}
+        OG_EPHEMERIS: ${{ inputs.ephemeris }}
+        OG_GROUP: ${{ inputs.catalog-group }}
+        OG_HOURS: ${{ inputs.hours }}
+        OG_THRESHOLD: ${{ inputs.threshold-km }}
+        OG_OUT_DIR: ${{ inputs.out-dir }}
+        OG_SLACK_URL: ${{ inputs.slack-webhook-url }}
+        OG_WEBHOOK_URL: ${{ inputs.webhook-url }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${OG_OUT_DIR}/snapshots" "${OG_OUT_DIR}/archive"
+        orbitguard fetch --group "${OG_GROUP}" --out-dir "${OG_OUT_DIR}/snapshots"
+        LATEST_SNAP=$(ls -1dt "${OG_OUT_DIR}/snapshots"/* | head -n 1)
+
+        SCREEN_ARGS=(
+          --snapshot "${LATEST_SNAP}"
+          --hours "${OG_HOURS}"
+          --threshold "${OG_THRESHOLD}"
+          --out-json "${OG_OUT_DIR}/report.json"
+          --out-csv "${OG_OUT_DIR}/report.csv"
+        )
+        if [[ -n "${OG_PRIMARY_IDS}" ]]; then
+          SCREEN_ARGS+=(--primary-ids "${OG_PRIMARY_IDS}")
+        fi
+        if [[ -n "${OG_WATCHLIST}" ]]; then
+          SCREEN_ARGS+=(--watchlist "${OG_WATCHLIST}")
+        fi
+        if [[ -n "${OG_EPHEMERIS}" ]]; then
+          SCREEN_ARGS+=(--ephemeris "${OG_EPHEMERIS}")
+        fi
+
+        orbitguard screen "${SCREEN_ARGS[@]}"
+
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        from orbitguard.archive import ParquetArchive
+        from orbitguard.events import (
+            AlertStateStore,
+            EventTracker,
+            SlackAlertSink,
+            WebhookAlertSink,
+            dispatch_alerts,
+        )
+        from orbitguard.reporting import load_json_report
+
+        out_dir = Path(os.environ["OG_OUT_DIR"])
+        report = load_json_report(out_dir / "report.json")
+        tracker = EventTracker()
+        ev_ids = []
+        for cand in report.CANDIDATES:
+            ev = tracker.ingest_candidate(cand, creation_date=report.SUMMARY.CREATION_DATE)
+            ev_ids.append(ev.CONJUNCTION_EVENT_ID)
+
+        archive = ParquetArchive(out_dir / "archive", allow_jsonl_fallback=True)
+        archive.write_candidates(
+            report.CANDIDATES,
+            run_utc=report.SUMMARY.CREATION_DATE,
+            event_ids=ev_ids,
+        )
+
+        sinks = []
+        if os.environ.get("OG_SLACK_URL"):
+            sinks.append(SlackAlertSink(os.environ["OG_SLACK_URL"]))
+        if os.environ.get("OG_WEBHOOK_URL"):
+            sinks.append(WebhookAlertSink(os.environ["OG_WEBHOOK_URL"]))
+
+        state_path = out_dir / "alert_state.json"
+        store = AlertStateStore.load(state_path)
+        decisions = dispatch_alerts(tracker.events(), sinks, state_store=store)
+        store.save(state_path)
+        print(f"Archived {len(report.CANDIDATES)} candidates; evaluated {len(decisions)} events.")
+        PY
+
+        echo "report_json=${OG_OUT_DIR}/report.json" >> "$GITHUB_OUTPUT"
+        echo "archive_dir=${OG_OUT_DIR}/archive" >> "$GITHUB_OUTPUT"

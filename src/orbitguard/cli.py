@@ -1276,3 +1276,23 @@ def cam_command(
     )
     if out_json is not None:
         typer.echo(f"Signed JSON:  {out_json} (sha256={briefing.BRIEFING_SHA256[:12]}...)")
+
+
+@app.command("mcp")
+def mcp_command(
+    list_tools: Annotated[
+        bool,
+        typer.Option("--list-tools", help="Print registered MCP tools as JSON and exit."),
+    ] = False,
+) -> None:
+    """Run the OrbitGuard Model Context Protocol (MCP) stdio server for AI agents."""
+    from orbitguard.mcp_server import list_mcp_tools, run_mcp_stdio
+
+    if list_tools:
+        typer.echo(json.dumps(list_mcp_tools(), indent=2))
+        return
+    try:
+        run_mcp_stdio()
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc

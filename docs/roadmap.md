@@ -28,6 +28,7 @@ What's shipped and what I'm building next.
 - **`#91` (`OG-51`) Multi-CDM Sequence Evolution Tracker, Stable Event IDs & Deduplicated Alerting (`M14` Step 11/16):** Added `src/orbitguard/events.py` (`conjunction_event_id`, `EventTracker`, `AlertPolicy`, `AlertStateStore`, `evaluate_alert`, `dispatch_alerts`, and pluggable Webhook/Slack/Discord/PagerDuty/Email SMTP `AlertSink` adapters with Green/Amber/Red hysteresis deduplication), CLI `orbitguard track-cdms`, and multi-CDM upload + $P_c(t_{\text{creation}})$ / miss-distance / RTN $1\sigma$ shrinkage trendlines in the browser CDM inspector (`web/src/components/CdmInspectorModal.tsx`).
 - **`#90` (`OG-50`) End-to-End "Should I Burn?" Workflow & Impulsive CAM Optimizer (`M14` Step 12/16):** Added `src/orbitguard/maneuver.py` with Yamanaka-Ankersen (2002) eccentric STM, re-solved post-burn TCA & updated B-plane $\mathbf{v}_{\text{rel}}$, Gates (1963) burn-execution covariance dispersion (cross-verified via 3D Monte Carlo), single/multi-burn `SLSQP` minimum-$\Delta v$ optimizer + Pareto tradespace, `BurnPerturbedPropagator` secondary `< 5 km` catalog re-screening, ground-station commit deadlines, SHA-256 signed JSON briefings, and CLI `orbitguard cam`.
 - **`#92` (`OG-52`) Zero-Upload Fleet Ops (`orbitguard-action`, DuckDB Archive) + MCP Server & Jupyter `anywidget` (`M14` Step 13/16 — completes `M14` / `v3.5`):** Shipped reusable root `action.yml` + `examples/workflows/private-fleet-ops.yml`, date-partitioned Parquet/DuckDB archive + Postgres/TimescaleDB sink (`src/orbitguard/archive.py`), five provenance-hashed MCP tools (`src/orbitguard/mcp_server.py` + `orbitguard mcp`), and interactive 3D RIC B-plane Jupyter `anywidget` (`src/orbitguard/widget.py` + `orbitguard[notebook]`).
+- **`#93` (`OG-53`) High-Fidelity Numerical (SP) Propagator, Variational STM Covariance & Orekit Bridge (`M15` Step 14/16):** Added `src/orbitguard/numerical.py` with `NumericalPropagator` (`DOP853` with J2–J4 gravity, $F_{10.7}/A_p$ rotating drag, conical-eclipse SRP, Sun/Moon third-body) implementing the `Propagator` protocol, 42-state variational STM + SNC process-noise covariance propagation, space-weather CSV parser, and optional zero-JVM `OrekitPropagator` (`orekit-jpype`) bridge.
 
 ---
 
@@ -53,7 +54,7 @@ All earlier milestones (`M0`–`M12`, issues `#1`–`#79`) are shipped and close
 13. ~~**[`#92` (`OG-52`)](https://github.com/ackerman23/OrbitGuard/issues/92)** — Zero-upload fleet ops (`orbitguard-action`, DuckDB/Parquet archive) + MCP server & Jupyter `anywidget`~~ *(shipped — `M14` complete!)*
 
 ### `M15` — Phase 3: Commercial-Parity Moonshots (`v4.0+`, Gated)
-14. **[`#93` (`OG-53`)](https://github.com/ackerman23/OrbitGuard/issues/93)** — High-fidelity numerical (SP) propagator bridge (Orekit/Rust) & STM covariance *(after `#81`, `#82`)*
+14. ~~**[`#93` (`OG-53`)](https://github.com/ackerman23/OrbitGuard/issues/93)** — High-fidelity numerical (SP) propagator bridge (Orekit/Rust) & STM covariance~~ *(shipped)*
 15. **[`#94` (`OG-54`)](https://github.com/ackerman23/OrbitGuard/issues/94)** — Continuous low-thrust & differential-drag CAM + WebGPU 100k compute engine *(after `#88`, `#90`, `#93`)*
 16. **[`#95` (`OG-55`)](https://github.com/ackerman23/OrbitGuard/issues/95)** — ML CDM evolution forecasting (PyTorch) & OD/UCT/breakup screening bridge *(after `#87`, `#91`, `#93`)*
 

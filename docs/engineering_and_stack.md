@@ -4,12 +4,12 @@ How I structured ORBITGUARD to keep the astrodynamics math clean, testable offli
 
 ---
 
-## 1. Python Package Layout (20 Modules, One-Way DAG)
+## 1. Python Package Layout (21 Modules, One-Way DAG)
 
-Everything under `src/orbitguard/` follows a flat **20-module** layout with a strict one-way dependency graph:
+Everything under `src/orbitguard/` follows a flat **21-module** layout with a strict one-way dependency graph:
 
 ```text
-models.py  <--  {_native.py, frames.py, ccsds.py, catalog.py, ephemeris.py, propagator.py, risk.py}  <--  {screening.py, events.py, maneuver.py}  <--  reporting.py  <--  {plotting.py, connectors.py, api.py, archive.py, mcp_server.py, widget.py, server.py, cli.py}
+models.py  <--  {_native.py, frames.py, ccsds.py, catalog.py, ephemeris.py, propagator.py, numerical.py, risk.py}  <--  {screening.py, events.py, maneuver.py}  <--  reporting.py  <--  {plotting.py, connectors.py, api.py, archive.py, mcp_server.py, widget.py, server.py, cli.py}
 ```
 
 **The main rule I enforce:** Third-party libraries stay inside the single module that owns them. `sgp4`, `requests_cache`, `plotly`, and `typer` never leak across boundaries. Between modules, data moves strictly as Pydantic v2 models (`models.py`) or plain NumPy `float64` arrays. This is verified automatically in `tests/unit/test_package_layout.py` via AST import checks.
@@ -49,6 +49,7 @@ Wraps all propagation behind a minimal `Propagator` protocol (`num_objects`, `pr
 - `EphemerisPropagator`: Cached local cubic Hermite / high-order Lagrange interpolation over `EphemerisSegment` tables with optional IAU-76/FK5 `EME2000` $\to$ `TEME` rotation; returns error code `101` + `NaN` outside the valid span.
 - `CompositePropagator`: Mixes operator OEM/OCM ephemerides with CelesTrak SGP4 objects in one screening run with zero changes to `screening.py`.
 - `AnalyticalPropagator`: Exact closed-form two-body / linear orbits used by Tier-2 tests.
+- `numerical.py` (`NumericalPropagator` & `OrekitPropagator`, `#93`): 8th-order `DOP853` SP propagator (J2–J4 zonal gravity, $F_{10.7}/A_p$-scaled rotating drag, conical-eclipse SRP, Sun/Moon third-body), 42-state variational STM + SNC process-noise covariance propagation, CelesTrak space-weather CSV parser, and lazy zero-JVM `OrekitPropagator` bridge (`orekit-jpype`).
 
 ### `risk.py` — Isolated 2D Collision Probability Engine (`numpy`, `scipy`)
 Strictly isolated (no `sgp4`, no HTTP, no UI). Implements:

@@ -231,6 +231,12 @@ Implemented in `src/orbitguard/maneuver.py` to upgrade circular CW trade curves 
 
 *References:* Yamanaka, K., & Ankersen, F. (2002), *"New State Transition Matrix for Relative Motion on an Arbitrary Elliptical Orbit,"* JGCD 25(1), 60–66; Gates, C. R. (1963), *"A Simplified Model of Midcourse Maneuver Execution Errors,"* JPL TR 32-504.
 
+### 9.4.2 High-Fidelity Numerical (SP) Propagator & Variational STM Covariance (`#93`)
+Implemented in `src/orbitguard/numerical.py` behind OrbitGuard's `Propagator` protocol while keeping core `pip install orbitguard` 100% zero-JVM:
+- **Special Perturbations Force Model (`NumericalPropagator`, `DOP853`):** Integrates $\ddot{\mathbf{r}} = \mathbf{a}_{\text{2B}} + \mathbf{a}_{J_2..J_4} + \mathbf{a}_{\text{drag}}(F_{10.7}, A_p) + \mathbf{a}_{\text{SRP}}(\nu_{\text{conical}}) + \mathbf{a}_{\odot} + \mathbf{a}_{\text{Moon}}$ using 8th-order Dormand-Prince (`rtol=1e-11`, `atol=1e-13`).
+- **42-State Variational STM & SNC Process Noise (`propagate_state_and_covariance`):** Jointly integrates $\dot{\Phi}(t, t_0) = A(t)\,\Phi(t, t_0)$ with $[\mathbf{r}, \mathbf{v}]$ and propagates 6×6 covariance via $P(t) = \Phi P_0 \Phi^\top + Q_{\text{SNC}}(\Delta t, Q_{\text{acc}})$.
+- **Optional Orekit Bridge (`OrekitPropagator`):** Lazy-imported `orekit-jpype` adapter forwarding EGM2008 spherical harmonics, NRLMSISE-00 drag, conical SRP, JPL DE440 Sun/Moon, and solid Earth tides.
+
 ### 9.5 Alfano Maximum Collision Probability ($P_{c,\max}$)
 When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD computes the exact unbounded Alfano upper bound across all 2D positive-definite covariance ellipses (the 1D degenerate-ellipse limit along the miss vector):
 

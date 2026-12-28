@@ -44,6 +44,15 @@ from orbitguard.maneuver import (
 )
 from orbitguard.mcp_server import create_mcp_server, invoke_mcp_tool, list_mcp_tools
 from orbitguard.models import ConjunctionCandidate, OMMRecord, ScreeningConfig
+from orbitguard.numerical import (
+    ForceModelConfig,
+    NumericalPropagator,
+    NumericalStateInput,
+    OrekitPropagator,
+    SpacecraftProperties,
+    SpaceWeather,
+    parse_space_weather_csv,
+)
 from orbitguard.widget import RicBPlaneWidgetSpec, create_ric_bplane_widget
 
 __all__ = [
@@ -58,16 +67,22 @@ __all__ = [
     "ConjunctionEvent",
     "EUSSTSource",
     "EventTracker",
+    "ForceModelConfig",
     "GatesModel",
     "GroundPassWindow",
     "LocalFileSource",
+    "NumericalPropagator",
+    "NumericalStateInput",
     "OMMRecord",
+    "OrekitPropagator",
     "ParquetArchive",
     "PostgresTimescaleSink",
     "RicBPlaneWidgetSpec",
     "ScreeningConfig",
     "ScreeningRun",
     "SpaceTrackSource",
+    "SpaceWeather",
+    "SpacecraftProperties",
     "TraCSSSource",
     "__version__",
     "candidate_to_cdm",
@@ -86,6 +101,7 @@ __all__ = [
     "parse_ephemeris_any",
     "parse_omm_text",
     "parse_opm_text",
+    "parse_space_weather_csv",
     "pc",
     "pc_max",
     "query_archive_duckdb",

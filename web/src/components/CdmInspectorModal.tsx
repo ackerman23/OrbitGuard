@@ -24,6 +24,30 @@ function formatPc(pc: number): string {
   return `${(pc * 100).toFixed(3)}%`;
 }
 
+function formatTrendLabel(trend: CdmEventSequence["trend"]): string {
+  switch (trend) {
+    case "CONVERGING_THREAT":
+      return "Converging threat";
+    case "DILUTING_FALSE_ALARM":
+      return "Diluting false alarm";
+    case "STABLE":
+      return "Stable";
+    case "INSUFFICIENT_DATA":
+      return "Single CDM";
+  }
+}
+
+function mergeCdms(existing: ParsedCdm[], incoming: ParsedCdm[]): ParsedCdm[] {
+  const byKey = new Map<string, ParsedCdm>();
+  for (const item of existing) {
+    byKey.set(`${item.messageId}::${item.creationDate}`, item);
+  }
+  for (const item of incoming) {
+    byKey.set(`${item.messageId}::${item.creationDate}`, item);
+  }
+  return Array.from(byKey.values());
+}
+
 function buildSampleSequence(): ParsedCdm[] {
   const base = parseCdm(SAMPLE_CCSDS_CDM_KVN);
   const steps = [
@@ -73,6 +97,7 @@ function SensitivitySparkChart({
   formatX,
   formatY,
   stroke = "#38bdf8",
+  logY = false,
 }: {
   title: string;
   xLabel: string;
@@ -80,6 +105,7 @@ function SensitivitySparkChart({
   formatX: (x: number) => string;
   formatY?: (y: number) => string;
   stroke?: string;
+  logY?: boolean;
 }) {
   const w = 280;
   const h = 110;
@@ -96,9 +122,27 @@ function SensitivitySparkChart({
   const spanX = Math.max(1e-6, maxX - minX);
   const fmtY = formatY ?? ((v: number) => v.toExponential(0));
 
+  let minLog = -12;
+  let maxLog = 0;
+  if (logY && points.length > 0) {
+    const logVals = points.map((p) => Math.log10(Math.min(1, Math.max(1e-12, p.pc))));
+    minLog = Math.max(-12, Math.floor(Math.min(...logVals)));
+    maxLog = Math.min(0, Math.ceil(Math.max(...logVals)));
+    if (maxLog - minLog < 1) {
+      minLog = Math.max(-12, maxLog - 1);
+      if (maxLog - minLog < 1) {
+        maxLog = Math.min(0, minLog + 1);
+      }
+    }
+  }
+  const spanLog = Math.max(1e-6, maxLog - minLog);
+
   const coords = points.map((p) => {
     const cx = padL + ((p.x - minX) / spanX) * innerW;
-    const cy = padT + innerH - (p.pc / maxY) * innerH;
+    const normY = logY
+      ? (Math.log10(Math.min(1, Math.max(1e-12, p.pc))) - minLog) / spanLog
+      : p.pc / maxY;
+    const cy = padT + innerH - Math.max(0, Math.min(1, normY)) * innerH;
     return { cx, cy, ...p };
   });
   const pathD = coords.map((c, i) => `${i === 0 ? "M" : "L"}${c.cx.toFixed(1)},${c.cy.toFixed(1)}`).join(" ");
@@ -116,10 +160,10 @@ function SensitivitySparkChart({
           stroke="rgba(148,163,184,0.25)"
         />
         <text x={padL - 5} y={padT + 8} textAnchor="end" className="cdm-axis-txt">
-          {fmtY(maxY)}
+          {logY ? `1e${maxLog}` : fmtY(maxY)}
         </text>
         <text x={padL - 5} y={padT + innerH} textAnchor="end" className="cdm-axis-txt">
-          0
+          {logY ? `1e${minLog}` : "0"}
         </text>
         <text x={padL} y={h - 5} textAnchor="start" className="cdm-axis-txt">
           {formatX(minX)}
@@ -160,12 +204,13 @@ export function CdmInspectorModal({ onOpenRicBPlane, onClose }: CdmInspectorModa
     }
   };
 
-  const handleFiles = async (fileList: FileList | null | undefined) => {
-    if (!fileList || fileList.length === 0) return;
+  const handleFiles = async (files: FileList | File[] | null | undefined) => {
+    const fileArray = files ? Array.from(files) : [];
+    if (fileArray.length === 0) return;
     setError(null);
     const parsed: ParsedCdm[] = [];
     const errors: string[] = [];
-    for (const file of Array.from(fileList)) {
+    for (const file of fileArray) {
       try {
         const text = await file.text();
         parsed.push(parseCdm(text));
@@ -174,8 +219,7 @@ export function CdmInspectorModal({ onOpenRicBPlane, onClose }: CdmInspectorModa
       }
     }
     if (parsed.length > 0) {
-      setLoadedCdms(parsed);
-      setSelectedEventId(null);
+      setLoadedCdms((prev) => mergeCdms(prev, parsed));
     }
     if (errors.length > 0) {
       setError(errors.join(" | "));
@@ -246,8 +290,8 @@ export function CdmInspectorModal({ onOpenRicBPlane, onClose }: CdmInspectorModa
           <div>
             <h2>CCSDS CDM Inspector (508.0-B-1)</h2>
             <p className="field-sub">
-              100% local in your browser &middot; zero upload &middot; supports single or multi-CDM
-              sequence KVN/XML uploads.
+              Runs locally in your browser &middot; no files uploaded &middot; supports single or
+              multi-CDM sequence KVN/XML files.
             </p>
           </div>
           <button
@@ -282,7 +326,11 @@ export function CdmInspectorModal({ onOpenRicBPlane, onClose }: CdmInspectorModa
                   multiple
                   accept=".cdm,.kvn,.xml,.txt"
                   style={{ display: "none" }}
-                  onChange={(e) => void handleFiles(e.target.files)}
+                  onChange={(e) => {
+                    const selected = Array.from(e.target.files ?? []);
+                    e.target.value = "";
+                    void handleFiles(selected);
+                  }}
                 />
               </label>
               <button
@@ -303,6 +351,20 @@ export function CdmInspectorModal({ onOpenRicBPlane, onClose }: CdmInspectorModa
               >
                 Load 4-CDM sequence
               </button>
+              {loadedCdms.length > 0 || rawText.trim() ? (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    setLoadedCdms([]);
+                    setSelectedEventId(null);
+                    setRawText("");
+                    setError(null);
+                  }}
+                >
+                  Clear
+                </button>
+              ) : null}
             </div>
             <textarea
               className="tle-textarea mono"
@@ -380,6 +442,7 @@ export function CdmInspectorModal({ onOpenRicBPlane, onClose }: CdmInspectorModa
                   </strong>
                   <span className="field-sub mono">
                     1&sigma; RTN: {cdm.combinedSigmaRtnM.map((v) => `${v.toFixed(0)}m`).join(" / ")}
+                    {cdm.cdmPc != null ? ` · CDM Pc ${formatPc(cdm.cdmPc)}` : ""}
                   </span>
                 </div>
               </div>
@@ -387,17 +450,18 @@ export function CdmInspectorModal({ onOpenRicBPlane, onClose }: CdmInspectorModa
               {activeSequence.points.length >= 2 ? (
                 <div className="cdm-results" style={{ gap: 8 }}>
                   <div className="field-sub mono">
-                    <strong>{activeSequence.trend.replaceAll("_", " ")}</strong> ({activeSequence.points.length}{" "}
+                    <strong>{formatTrendLabel(activeSequence.trend)}</strong> ({activeSequence.points.length}{" "}
                     CDMs) &mdash; {activeSequence.trendSummary}
                   </div>
                   <div className="cdm-charts-grid">
                     <SensitivitySparkChart
-                      title="Pc(t_creation) Evolution"
+                      title="Pc Evolution"
                       xLabel="CDM #"
                       points={activeSequence.points.map((p, idx) => ({ x: idx + 1, pc: p.pc }))}
                       formatX={(x) => `#${x}`}
                       formatY={(y) => formatPc(y)}
                       stroke="#fb7185"
+                      logY
                     />
                     <SensitivitySparkChart
                       title="Miss Distance Trend (m)"

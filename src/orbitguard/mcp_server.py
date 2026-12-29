@@ -19,10 +19,11 @@ import json
 import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from orbitguard.api import screen
 from orbitguard.ccsds import parse_cdm_text
@@ -51,12 +52,24 @@ def _parse_utc(raw: str) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def _validate_cov_3x3(value: list[list[float]]) -> list[list[float]]:
+    if len(value) != 3 or any(len(row) != 3 for row in value):
+        msg = "Covariance matrix must be 3x3"
+        raise ValueError(msg)
+    for row in value:
+        for entry in row:
+            if not math.isfinite(float(entry)):
+                msg = "Covariance matrix entries must be finite numbers"
+                raise ValueError(msg)
+    return value
+
+
 class ScreenCatalogToolInput(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     catalog_path: str
     hours: float = Field(default=24.0, gt=0.0, le=168.0)
-    threshold_km: float = Field(default=5.0, gt=0.0)
+    threshold_km: float = Field(default=5.0, gt=0.0, le=500.0)
     primary_ids: list[str] | None = None
     start_utc: str | None = None
 
@@ -70,11 +83,18 @@ class ComputePcToolInput(BaseModel):
     hbr_km: float = Field(default=0.02, gt=0.0)
     method: str = "serra"
 
+    @field_validator("combined_cov_km2")
+    @classmethod
+    def _check_cov_3x3(cls, value: list[list[float]] | None) -> list[list[float]] | None:
+        if value is None:
+            return None
+        return _validate_cov_3x3(value)
+
 
 class TrackCdmsToolInput(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
-    cdm_texts: list[str] = Field(min_length=1)
+    cdm_texts: list[str] = Field(min_length=1, max_length=50)
     hbr_m: float = Field(default=20.0, gt=0.0)
 
 
@@ -91,6 +111,11 @@ class PlanCamToolInput(BaseModel):
     ecc: float = Field(default=0.001, ge=0.0, lt=0.95)
     hbr_km: float = Field(default=0.02, gt=0.0)
     in_track_only: bool = False
+
+    @field_validator("combined_cov_ric_km2")
+    @classmethod
+    def _check_cov_ric_3x3(cls, value: list[list[float]]) -> list[list[float]]:
+        return _validate_cov_3x3(value)
 
 
 class PredictPassToolInput(BaseModel):
@@ -134,11 +159,32 @@ def _site_ecef_and_enu(
     return r_site, enu
 
 
-def _tool_screen_catalog(args: dict[str, Any]) -> dict[str, Any]:
+def _resolve_confined_catalog_path(catalog_path: str, allowed_root: Path | None) -> str:
+    if allowed_root is None:
+        return catalog_path
+    root_resolved = Path(allowed_root).resolve()
+    raw_path = Path(catalog_path)
+    if not raw_path.is_absolute() and ".." in raw_path.parts:
+        msg = f"Path traversal ('..') is not allowed in catalog_path: {catalog_path!r}"
+        raise ValueError(msg)
+    candidate = raw_path if raw_path.is_absolute() else (root_resolved / raw_path)
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        msg = f"catalog_path {catalog_path!r} resolves outside allowed_root {str(root_resolved)!r}"
+        raise ValueError(msg)
+    return str(resolved)
+
+
+def _tool_screen_catalog(
+    args: dict[str, Any],
+    *,
+    allowed_root: Path | None = None,
+) -> dict[str, Any]:
     req = ScreenCatalogToolInput.model_validate(args)
+    catalog_path = _resolve_confined_catalog_path(req.catalog_path, allowed_root)
     t0 = _parse_utc(req.start_utc) if req.start_utc else None
     run = screen(
-        req.catalog_path,
+        catalog_path,
         start=t0,
         hours=req.hours,
         threshold_km=req.threshold_km,
@@ -332,8 +378,15 @@ def list_mcp_tools() -> list[dict[str, Any]]:
     ]
 
 
-def invoke_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+def invoke_mcp_tool(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    allowed_root: Path | None = None,
+) -> dict[str, Any]:
     """Validate arguments and invoke a registered OrbitGuard MCP tool."""
+    if name == "screen_catalog":
+        return _tool_screen_catalog(arguments, allowed_root=allowed_root)
     entry = _TOOL_REGISTRY.get(name)
     if entry is None:
         msg = f"Unknown OrbitGuard MCP tool: {name!r}"
@@ -342,7 +395,11 @@ def invoke_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return handler(arguments)
 
 
-def create_mcp_server(*, name: str = "orbitguard") -> Any:
+def create_mcp_server(
+    *,
+    name: str = "orbitguard",
+    allowed_root: Path | None = None,
+) -> Any:
     """Build an official FastMCP server exposing all OrbitGuard tools (`orbitguard[mcp]`)."""
     try:
         fastmcp_mod = importlib.import_module("mcp.server.fastmcp")
@@ -352,20 +409,123 @@ def create_mcp_server(*, name: str = "orbitguard") -> Any:
 
     server = fastmcp_mod.FastMCP(name)
 
-    def _register(tool_name: str, desc: str) -> None:
-        def _fn(arguments: dict[str, Any]) -> dict[str, Any]:
-            return invoke_mcp_tool(tool_name, arguments)
+    def screen_catalog(
+        catalog_path: str,
+        hours: float = 24.0,
+        threshold_km: float = 5.0,
+        primary_ids: list[str] | None = None,
+        start_utc: str | None = None,
+    ) -> dict[str, Any]:
+        return invoke_mcp_tool(
+            "screen_catalog",
+            {
+                "catalog_path": catalog_path,
+                "hours": hours,
+                "threshold_km": threshold_km,
+                "primary_ids": primary_ids,
+                "start_utc": start_utc,
+            },
+            allowed_root=allowed_root,
+        )
 
-        _fn.__name__ = tool_name
-        _fn.__doc__ = desc
-        server.tool(name=tool_name, description=desc)(_fn)
+    def compute_pc(
+        rel_pos_km: tuple[float, float, float],
+        rel_vel_kms: tuple[float, float, float],
+        combined_cov_km2: list[list[float]] | None = None,
+        hbr_km: float = 0.02,
+        method: str = "serra",
+    ) -> dict[str, Any]:
+        return invoke_mcp_tool(
+            "compute_pc",
+            {
+                "rel_pos_km": rel_pos_km,
+                "rel_vel_kms": rel_vel_kms,
+                "combined_cov_km2": combined_cov_km2,
+                "hbr_km": hbr_km,
+                "method": method,
+            },
+        )
 
-    for t_name, (t_desc, _, _) in _TOOL_REGISTRY.items():
-        _register(t_name, t_desc)
+    def track_cdms(
+        cdm_texts: list[str],
+        hbr_m: float = 20.0,
+    ) -> dict[str, Any]:
+        return invoke_mcp_tool(
+            "track_cdms",
+            {
+                "cdm_texts": cdm_texts,
+                "hbr_m": hbr_m,
+            },
+        )
+
+    def plan_cam(
+        rel_pos_ric_km: tuple[float, float, float],
+        rel_vel_ric_kms: tuple[float, float, float],
+        combined_cov_ric_km2: list[list[float]],
+        tca_utc: str,
+        pc_req: float = 1e-5,
+        lead_time_s: float = 2700.0,
+        a_km: float = 6800.0,
+        ecc: float = 0.001,
+        hbr_km: float = 0.02,
+        in_track_only: bool = False,
+    ) -> dict[str, Any]:
+        return invoke_mcp_tool(
+            "plan_cam",
+            {
+                "rel_pos_ric_km": rel_pos_ric_km,
+                "rel_vel_ric_kms": rel_vel_ric_kms,
+                "combined_cov_ric_km2": combined_cov_ric_km2,
+                "tca_utc": tca_utc,
+                "pc_req": pc_req,
+                "lead_time_s": lead_time_s,
+                "a_km": a_km,
+                "ecc": ecc,
+                "hbr_km": hbr_km,
+                "in_track_only": in_track_only,
+            },
+        )
+
+    def predict_pass(
+        omm: dict[str, Any],
+        site_lat_deg: float,
+        site_lon_deg: float,
+        start_utc: str,
+        site_alt_km: float = 0.0,
+        hours: float = 24.0,
+        min_elevation_deg: float = 10.0,
+        step_s: float = 30.0,
+    ) -> dict[str, Any]:
+        return invoke_mcp_tool(
+            "predict_pass",
+            {
+                "omm": omm,
+                "site_lat_deg": site_lat_deg,
+                "site_lon_deg": site_lon_deg,
+                "site_alt_km": site_alt_km,
+                "start_utc": start_utc,
+                "hours": hours,
+                "min_elevation_deg": min_elevation_deg,
+                "step_s": step_s,
+            },
+        )
+
+    tool_funcs: tuple[tuple[str, Callable[..., dict[str, Any]]], ...] = (
+        ("screen_catalog", screen_catalog),
+        ("compute_pc", compute_pc),
+        ("track_cdms", track_cdms),
+        ("plan_cam", plan_cam),
+        ("predict_pass", predict_pass),
+    )
+    for t_name, t_fn in tool_funcs:
+        t_desc = _TOOL_REGISTRY[t_name][0]
+        t_fn.__doc__ = t_desc
+        server.tool(name=t_name, description=t_desc)(t_fn)
+
     return server
 
 
-def run_mcp_stdio() -> None:
+def run_mcp_stdio(*, allowed_root: Path | None = None) -> None:
     """Start the OrbitGuard MCP server over stdio transport."""
-    server = create_mcp_server()
+    server = create_mcp_server(allowed_root=allowed_root)
     server.run(transport="stdio")

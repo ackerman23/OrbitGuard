@@ -25,6 +25,8 @@ export interface ParsedCdm {
   tca: string;
   missDistanceM: number;
   relativeSpeedMs: number;
+  /** Optional CDM-provided collision probability (COLLISION_PROBABILITY) */
+  cdmPc?: number | null;
   /** Relative position in RTN (RIC) in meters */
   relPosRtnM: [number, number, number];
   /** Relative velocity in RTN (RIC) in m/s */
@@ -69,28 +71,76 @@ function toMetersSq(raw: string | undefined): number {
   return unit.includes("km") ? value * 1e6 : value;
 }
 
-function extractXmlText(root: Element | Document, tag: string): string | undefined {
+function parseOptionalNumber(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const { value } = parseNumericWithUnit(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+interface XmlElementLike {
+  textContent: string | null;
+  getAttribute(name: string): string | null;
+  getElementsByTagName(tag: string): ArrayLike<XmlElementLike>;
+}
+
+function makeXmlNodeFallback(xml: string, attrStr = ""): XmlElementLike {
+  return {
+    textContent: xml,
+    getAttribute(name: string): string | null {
+      const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(attrStr);
+      return m ? (m[1] ?? m[2] ?? null) : null;
+    },
+    getElementsByTagName(tag: string): XmlElementLike[] {
+      const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`<${escaped}(?:\\s+([^>]*))?>([\\s\\S]*?)<\\/${escaped}>`, "g");
+      const out: XmlElementLike[] = [];
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(xml)) !== null) {
+        out.push(makeXmlNodeFallback(match[2], match[1] ?? ""));
+      }
+      return out;
+    },
+  };
+}
+
+function parseXmlDocument(text: string): XmlElementLike {
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(text, "application/xml");
+    if (doc.getElementsByTagName("parsererror").length > 0) {
+      throw new Error("Invalid XML document in CDM file.");
+    }
+    return doc as unknown as XmlElementLike;
+  }
+  return makeXmlNodeFallback(text);
+}
+
+function extractXmlText(root: XmlElementLike, tag: string): string | undefined {
   const el = root.getElementsByTagName(tag)[0];
   return el?.textContent?.trim() || undefined;
 }
 
+function extractXmlWithUnits(root: XmlElementLike, tag: string): string | undefined {
+  const el = root.getElementsByTagName(tag)[0];
+  const text = el?.textContent?.trim();
+  if (!text) return undefined;
+  const units = el.getAttribute("units")?.trim();
+  return units ? `${text} [${units}]` : text;
+}
+
 function parseCdmXml(text: string): ParsedCdm {
-  const doc = new DOMParser().parseFromString(text, "application/xml");
-  if (doc.getElementsByTagName("parsererror").length > 0) {
-    throw new Error("Invalid XML document in CDM file.");
-  }
+  const doc = parseXmlDocument(text);
   const segments = Array.from(doc.getElementsByTagName("segment"));
   if (segments.length < 2) {
     throw new Error("CCSDS XML CDM must contain at least two <segment> blocks (OBJECT1 & OBJECT2).");
   }
 
-  const readObj = (seg: Element, fallbackName: string): CdmObjectData => {
-    const x = Number(extractXmlText(seg, "X") ?? NaN);
-    const y = Number(extractXmlText(seg, "Y") ?? NaN);
-    const z = Number(extractXmlText(seg, "Z") ?? NaN);
-    const vx = Number(extractXmlText(seg, "X_DOT") ?? NaN);
-    const vy = Number(extractXmlText(seg, "Y_DOT") ?? NaN);
-    const vz = Number(extractXmlText(seg, "Z_DOT") ?? NaN);
+  const readObj = (seg: XmlElementLike, fallbackName: string): CdmObjectData => {
+    const x = toMeters(extractXmlWithUnits(seg, "X"), "km") / 1000;
+    const y = toMeters(extractXmlWithUnits(seg, "Y"), "km") / 1000;
+    const z = toMeters(extractXmlWithUnits(seg, "Z"), "km") / 1000;
+    const vx = toMetersPerSec(extractXmlWithUnits(seg, "X_DOT"), "km/s") / 1000;
+    const vy = toMetersPerSec(extractXmlWithUnits(seg, "Y_DOT"), "km/s") / 1000;
+    const vz = toMetersPerSec(extractXmlWithUnits(seg, "Z_DOT"), "km/s") / 1000;
     return {
       name: extractXmlText(seg, "OBJECT_NAME") ?? fallbackName,
       designator: extractXmlText(seg, "OBJECT_DESIGNATOR") ?? "00000",
@@ -99,12 +149,12 @@ function parseCdmXml(text: string): ParsedCdm {
       posKm: Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? [x, y, z] : null,
       velKms: Number.isFinite(vx) && Number.isFinite(vy) && Number.isFinite(vz) ? [vx, vy, vz] : null,
       covPosM2: [
-        toMetersSq(extractXmlText(seg, "CR_R")),
-        toMetersSq(extractXmlText(seg, "CT_R")),
-        toMetersSq(extractXmlText(seg, "CT_T")),
-        toMetersSq(extractXmlText(seg, "CN_R")),
-        toMetersSq(extractXmlText(seg, "CN_T")),
-        toMetersSq(extractXmlText(seg, "CN_N")),
+        toMetersSq(extractXmlWithUnits(seg, "CR_R")),
+        toMetersSq(extractXmlWithUnits(seg, "CT_R")),
+        toMetersSq(extractXmlWithUnits(seg, "CT_T")),
+        toMetersSq(extractXmlWithUnits(seg, "CN_R")),
+        toMetersSq(extractXmlWithUnits(seg, "CN_T")),
+        toMetersSq(extractXmlWithUnits(seg, "CN_N")),
       ],
       hasVelocityCov: Boolean(extractXmlText(seg, "CRDOT_RDOT")),
     };
@@ -113,23 +163,24 @@ function parseCdmXml(text: string): ParsedCdm {
   const obj1 = readObj(segments[0], "OBJECT1");
   const obj2 = readObj(segments[1], "OBJECT2");
   const relPosRtnM: [number, number, number] = [
-    toMeters(extractXmlText(doc, "RELATIVE_POSITION_R")) || 0,
-    toMeters(extractXmlText(doc, "RELATIVE_POSITION_T")) || 0,
-    toMeters(extractXmlText(doc, "RELATIVE_POSITION_N")) || 0,
+    toMeters(extractXmlWithUnits(doc, "RELATIVE_POSITION_R")) || 0,
+    toMeters(extractXmlWithUnits(doc, "RELATIVE_POSITION_T")) || 0,
+    toMeters(extractXmlWithUnits(doc, "RELATIVE_POSITION_N")) || 0,
   ];
   const relVelRtnMs: [number, number, number] = [
-    toMetersPerSec(extractXmlText(doc, "RELATIVE_VELOCITY_R")) || 0,
-    toMetersPerSec(extractXmlText(doc, "RELATIVE_VELOCITY_T")) || 0,
-    toMetersPerSec(extractXmlText(doc, "RELATIVE_VELOCITY_N")) || 0,
+    toMetersPerSec(extractXmlWithUnits(doc, "RELATIVE_VELOCITY_R")) || 0,
+    toMetersPerSec(extractXmlWithUnits(doc, "RELATIVE_VELOCITY_T")) || 0,
+    toMetersPerSec(extractXmlWithUnits(doc, "RELATIVE_VELOCITY_N")) || 0,
   ];
-  const missRaw = toMeters(extractXmlText(doc, "MISS_DISTANCE"));
+  const missRaw = toMeters(extractXmlWithUnits(doc, "MISS_DISTANCE"));
   const missDistanceM = Number.isFinite(missRaw)
     ? missRaw
     : Math.hypot(relPosRtnM[0], relPosRtnM[1], relPosRtnM[2]);
-  const speedRaw = toMetersPerSec(extractXmlText(doc, "RELATIVE_SPEED"));
+  const speedRaw = toMetersPerSec(extractXmlWithUnits(doc, "RELATIVE_SPEED"));
   const relativeSpeedMs = Number.isFinite(speedRaw)
     ? speedRaw
     : Math.hypot(relVelRtnMs[0], relVelRtnMs[1], relVelRtnMs[2]);
+  const cdmPc = parseOptionalNumber(extractXmlText(doc, "COLLISION_PROBABILITY"));
 
   const combinedSigmaRtnM: [number, number, number] = [
     Math.sqrt(Math.max(1, obj1.covPosM2[0] + obj2.covPosM2[0])),
@@ -147,6 +198,7 @@ function parseCdmXml(text: string): ParsedCdm {
     tca,
     missDistanceM,
     relativeSpeedMs,
+    cdmPc,
     relPosRtnM,
     relVelRtnMs,
     object1: obj1,
@@ -232,6 +284,7 @@ function parseCdmKvn(text: string): ParsedCdm {
   const relativeSpeedMs = Number.isFinite(speedRaw)
     ? speedRaw
     : Math.hypot(relVelRtnMs[0], relVelRtnMs[1], relVelRtnMs[2]);
+  const cdmPc = parseOptionalNumber(header.COLLISION_PROBABILITY);
 
   const combinedSigmaRtnM: [number, number, number] = [
     Math.sqrt(Math.max(1, obj1.covPosM2[0] + obj2.covPosM2[0])),
@@ -246,6 +299,7 @@ function parseCdmKvn(text: string): ParsedCdm {
     tca,
     missDistanceM,
     relativeSpeedMs,
+    cdmPc,
     relPosRtnM,
     relVelRtnMs,
     object1: obj1,

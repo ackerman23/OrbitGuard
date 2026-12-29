@@ -549,12 +549,19 @@ def optimize_cam(
         reshaped = x.reshape(k_burns, 3)
         return float(np.sum(np.sqrt(np.sum(reshaped * reshaped, axis=1) + 1e-10)))
 
+    last_x: FloatArray | None = None
+    last_ev: PostBurnEvaluation | None = None
+
     def _eval_cached(x: FloatArray) -> PostBurnEvaluation:
-        return evaluate_impulsive_burn(
+        nonlocal last_x, last_ev
+        x_arr = np.asarray(x, dtype=np.float64)
+        if last_x is not None and last_ev is not None and np.array_equal(x_arr, last_x):
+            return last_ev
+        ev = evaluate_impulsive_burn(
             rel_pos_ric_km,
             rel_vel_ric_kms,
             combined_cov_ric_km2,
-            _vec_to_burns(x),
+            _vec_to_burns(x_arr),
             a_km=a_km,
             ecc=ecc,
             nu_tca_rad=nu_tca_rad,
@@ -562,6 +569,9 @@ def optimize_cam(
             tca_utc=tca_utc,
             gates=gates,
         )
+        last_x = x_arr.copy()
+        last_ev = ev
+        return ev
 
     ineq_constraints: list[dict[str, object]] = [
         {
@@ -636,7 +646,9 @@ def optimize_cam(
             best_eval = ev
             best_msg = f"Infeasible ({res.message})"
 
-    assert best_eval is not None
+    if best_eval is None:
+        msg = "CAM optimization produced no candidate evaluations"
+        raise RuntimeError(msg)
     return CamOptimizationResult(
         feasible=best_feasible,
         message=best_msg,
@@ -713,6 +725,21 @@ def _ric_basis_from_rv(r_km: FloatArray, v_kms: FloatArray) -> FloatArray:
     return np.column_stack((r_hat, i_hat, c_hat))
 
 
+def _apply_ric_perturbation(
+    r_ref: FloatArray,
+    v_ref: FloatArray,
+    dr_ric: FloatArray,
+    dv_ric: FloatArray,
+) -> tuple[FloatArray, FloatArray]:
+    """Rotate RIC (dr, dv) to inertial frame including transport theorem omega_ric x dr_ric."""
+    q = _ric_basis_from_rv(r_ref, v_ref)
+    r_norm_sq = float(np.dot(r_ref, r_ref))
+    h_norm = float(np.linalg.norm(np.cross(r_ref, v_ref)))
+    omega_ric = np.array([0.0, 0.0, h_norm / r_norm_sq], dtype=np.float64)
+    dv_inertial_ric = dv_ric + np.cross(omega_ric, dr_ric)
+    return r_ref + q @ dr_ric, v_ref + q @ dv_inertial_ric
+
+
 class BurnPerturbedPropagator:
     """Propagator wrapper applying impulsive YA burn perturbations to one primary object."""
 
@@ -773,9 +800,9 @@ class BurnPerturbedPropagator:
             dr_ric, dv_ric = self._perturbation_ric_at(t0_utc + timedelta(seconds=float(off)))
             if float(np.dot(dr_ric, dr_ric)) == 0.0 and float(np.dot(dv_ric, dv_ric)) == 0.0:
                 continue
-            q = _ric_basis_from_rv(r_out[p, j], v_out[p, j])
-            r_out[p, j] += q @ dr_ric
-            v_out[p, j] += q @ dv_ric
+            r_out[p, j], v_out[p, j] = _apply_ric_perturbation(
+                r_out[p, j], v_out[p, j], dr_ric, dv_ric
+            )
         return GridState(r=r_out, v=v_out, errors=grid.errors)
 
     def propagate_pair(
@@ -794,13 +821,9 @@ class BurnPerturbedPropagator:
             return ps
         r_a, v_a, r_b, v_b = ps.r_a.copy(), ps.v_a.copy(), ps.r_b.copy(), ps.v_b.copy()
         if idx_a == self._primary_index and ps.err_a == 0:
-            q = _ric_basis_from_rv(r_a, v_a)
-            r_a += q @ dr_ric
-            v_a += q @ dv_ric
+            r_a, v_a = _apply_ric_perturbation(r_a, v_a, dr_ric, dv_ric)
         if idx_b == self._primary_index and ps.err_b == 0:
-            q = _ric_basis_from_rv(r_b, v_b)
-            r_b += q @ dr_ric
-            v_b += q @ dv_ric
+            r_b, v_b = _apply_ric_perturbation(r_b, v_b, dr_ric, dv_ric)
         return PairState(r_a=r_a, v_a=v_a, r_b=r_b, v_b=v_b, err_a=ps.err_a, err_b=ps.err_b)
 
 
@@ -1112,6 +1135,36 @@ class LowThrustCamResult(BaseModel):
     segments: list[LowThrustSegment]
 
 
+def _correlated_scale_cov_ric_km2(
+    burns: Sequence[BurnCommand],
+    *,
+    sigma_rel: float,
+    a_km: float,
+    ecc: float,
+    nu_tca_rad: float,
+) -> FloatArray:
+    """Compute correlated rank-1 execution covariance ``sigma_rel^2 * (J @ J^T)`` in km^2.
+
+    For continuous low-thrust or differential-drag arcs split into N segments, a
+    systematic thrust-scale or thermospheric-density bias is correlated across all
+    segments. Summing ``J = sum_k (Phi_rv_k @ dv_k)`` before squaring keeps the
+    resulting execution covariance invariant to the discretization ``num_segments``.
+    """
+    if sigma_rel <= 0.0:
+        return np.zeros((3, 3), dtype=np.float64)
+    n_rad_s = math.sqrt(MU_EARTH_KM3_S2 / (a_km**3))
+    m_tca = _true_to_mean_anomaly(nu_tca_rad, ecc)
+    j_vec = np.zeros(3, dtype=np.float64)
+    for b in burns:
+        dv_kms = np.asarray(b.dv_ric_ms, dtype=np.float64) * 1e-3
+        if float(np.dot(dv_kms, dv_kms)) <= 0.0:
+            continue
+        nu_b = _mean_to_true_anomaly(m_tca - n_rad_s * b.lead_time_s, ecc)
+        phi_rv = yamanaka_ankersen_stm(a_km, ecc, nu_b, b.lead_time_s)[:3, 3:6]
+        j_vec += phi_rv @ dv_kms
+    return (sigma_rel * sigma_rel) * np.outer(j_vec, j_vec)
+
+
 def optimize_low_thrust_cam(
     rel_pos_ric_km: Sequence[float],
     rel_vel_ric_kms: Sequence[float],
@@ -1124,11 +1177,17 @@ def optimize_low_thrust_cam(
     tca_utc: datetime | None = None,
     config: LowThrustConfig | None = None,
 ) -> LowThrustCamResult:
-    """Optimize a continuous low-thrust EP arc with eclipse shutdowns and thrust covariance."""
+    """Optimize a continuous low-thrust EP arc with eclipse shutdowns and correlated covariance."""
     cfg = config or LowThrustConfig()
     n_rad_s = math.sqrt(MU_EARTH_KM3_S2 / (a_km**3))
     period_s = 2.0 * math.pi / n_rad_s
     dt_seg = cfg.arc_duration_s / cfg.num_segments
+    cov_base = ensure_psd_covariance(
+        np.asarray(combined_cov_ric_km2, dtype=np.float64).reshape(3, 3)
+    ).matrix
+    nominal_pc = compute_pc_2d(
+        rel_pos_ric_km, rel_vel_ric_kms, cov_base, hbr_km=hbr_km, method="serra"
+    ).pc
 
     # Mark segments falling inside the orbital-phase eclipse window as shutdown (thrust = 0)
     seg_leads: list[float] = []
@@ -1141,14 +1200,14 @@ def optimize_low_thrust_cam(
         half_ecl = 0.5 * cfg.eclipse_fraction
         seg_eclipse.append(abs(phase - 0.5) < half_ecl)
 
-    gates = GatesModel(
+    zero_gates = GatesModel(
         sigma_mag_fixed_ms=0.0,
-        sigma_mag_prop=cfg.thrust_sigma_rel,
+        sigma_mag_prop=0.0,
         sigma_point_fixed_ms=0.0,
-        sigma_point_prop_rad=cfg.thrust_sigma_rel * 0.5,
+        sigma_point_prop_rad=0.0,
     )
 
-    def _eval_scale(u_scale: float) -> tuple[PostBurnEvaluation, list[LowThrustSegment]]:
+    def _eval_scale(u_scale: float) -> tuple[PostBurnEvaluation, list[LowThrustSegment], float]:
         """Evaluate along-track bang-bang/scaled thrust profile over sunlit segments."""
         burns: list[BurnCommand] = []
         segs: list[LowThrustSegment] = []
@@ -1169,40 +1228,47 @@ def optimize_low_thrust_cam(
                 burns.append(BurnCommand(lead_time_s=lead_s, dv_ric_ms=(0.0, dv_i, 0.0)))
         if not burns:
             burns = [BurnCommand(lead_time_s=seg_leads[0], dv_ric_ms=(0.0, 0.0, 0.0))]
+        cov_exec = _correlated_scale_cov_ric_km2(
+            burns,
+            sigma_rel=cfg.thrust_sigma_rel,
+            a_km=a_km,
+            ecc=ecc,
+            nu_tca_rad=nu_tca_rad,
+        )
         ev = evaluate_impulsive_burn(
             rel_pos_ric_km,
             rel_vel_ric_kms,
-            combined_cov_ric_km2,
+            cov_base + cov_exec,
             burns,
             a_km=a_km,
             ecc=ecc,
             nu_tca_rad=nu_tca_rad,
             hbr_km=hbr_km,
             tca_utc=tca_utc,
-            gates=gates,
+            gates=zero_gates,
         )
-        return ev, segs
+        return ev, segs, float(np.trace(cov_exec))
 
     # Pick better sign (+prograde vs -retrograde) and find minimum thrust fraction in [0, 1]
-    ev_zero, segs_zero = _eval_scale(0.0)
+    ev_zero, segs_zero, tr_zero = _eval_scale(0.0)
     if ev_zero.post_burn_pc <= cfg.pc_req:
-        best_ev, best_segs, feasible = ev_zero, segs_zero, True
+        best_ev, best_segs, best_tr, feasible = ev_zero, segs_zero, tr_zero, True
     else:
-        ev_pos, _ = _eval_scale(1.0)
-        ev_neg, _ = _eval_scale(-1.0)
+        ev_pos, _, _ = _eval_scale(1.0)
+        ev_neg, _, _ = _eval_scale(-1.0)
         sign = 1.0 if ev_pos.post_burn_pc <= ev_neg.post_burn_pc else -1.0
-        ev_full, segs_full = _eval_scale(sign)
+        ev_full, segs_full, tr_full = _eval_scale(sign)
         if ev_full.post_burn_pc > cfg.pc_req:
-            best_ev, best_segs, feasible = ev_full, segs_full, False
+            best_ev, best_segs, best_tr, feasible = ev_full, segs_full, tr_full, False
         else:
             lo, hi = 0.0, 1.0
-            best_ev, best_segs = ev_full, segs_full
+            best_ev, best_segs, best_tr = ev_full, segs_full, tr_full
             for _ in range(24):
                 mid = 0.5 * (lo + hi)
-                ev_m, segs_m = _eval_scale(sign * mid)
+                ev_m, segs_m, tr_m = _eval_scale(sign * mid)
                 if ev_m.post_burn_pc <= cfg.pc_req:
                     hi = mid
-                    best_ev, best_segs = ev_m, segs_m
+                    best_ev, best_segs, best_tr = ev_m, segs_m, tr_m
                 else:
                     lo = mid
             feasible = True
@@ -1214,12 +1280,12 @@ def optimize_low_thrust_cam(
         total_dv_ms=best_ev.total_dv_ms,
         active_thrust_s=active_s,
         eclipse_shutdown_s=eclipse_s,
-        nominal_pc=best_ev.nominal_pc,
+        nominal_pc=nominal_pc,
         post_burn_pc=best_ev.post_burn_pc,
         nominal_miss_km=best_ev.nominal_miss_km,
         post_burn_miss_km=best_ev.post_burn_miss_km,
         tca_shift_s=best_ev.tca_shift_s,
-        gates_cov_trace_km2=best_ev.gates_cov_trace_km2,
+        gates_cov_trace_km2=best_tr,
         segments=best_segs,
     )
 
@@ -1256,6 +1322,7 @@ class DifferentialDragResult(BaseModel):
     nominal_miss_km: float
     post_burn_miss_km: float
     tca_shift_s: float
+    gates_cov_trace_km2: float = 0.0
 
 
 def optimize_differential_drag_cam(
@@ -1274,6 +1341,13 @@ def optimize_differential_drag_cam(
     from orbitguard.numerical import R_EARTH_KM, SpaceWeather, _atmosphere_density_kg_m3
 
     cfg = config or DifferentialDragConfig()
+    cov_base = ensure_psd_covariance(
+        np.asarray(combined_cov_ric_km2, dtype=np.float64).reshape(3, 3)
+    ).matrix
+    nominal_pc = compute_pc_2d(
+        rel_pos_ric_km, rel_vel_ric_kms, cov_base, hbr_km=hbr_km, method="serra"
+    ).pc
+
     alt_km = max(150.0, a_km - R_EARTH_KM)
     rho = _atmosphere_density_kg_m3(alt_km, SpaceWeather(f107=cfg.f107, ap=cfg.ap))
     v_orb_ms = math.sqrt(MU_EARTH_KM3_S2 / a_km) * 1000.0
@@ -1282,14 +1356,16 @@ def optimize_differential_drag_cam(
     a_drag_ms2 = 0.5 * rho * (cfg.cd * delta_area / cfg.mass_kg) * (v_orb_ms**2)
 
     max_lead_s = cfg.max_lead_hours * 3600.0
-    gates_drag = GatesModel(
+    # ~15% thermospheric density bias is correlated across all drag segments
+    density_sigma_rel = 0.15
+    zero_gates = GatesModel(
         sigma_mag_fixed_ms=0.0,
-        sigma_mag_prop=0.15,  # ~15% thermospheric density uncertainty
+        sigma_mag_prop=0.0,
         sigma_point_fixed_ms=0.0,
-        sigma_point_prop_rad=0.02,
+        sigma_point_prop_rad=0.0,
     )
 
-    def _eval_fraction(frac: float) -> PostBurnEvaluation:
+    def _eval_fraction(frac: float) -> tuple[PostBurnEvaluation, float]:
         dur_s = max(0.0, min(1.0, frac)) * max_lead_s
         if dur_s <= 1e-6 or a_drag_ms2 <= 0.0:
             burns = [BurnCommand(lead_time_s=max_lead_s, dv_ric_ms=(0.0, 0.0, 0.0))]
@@ -1303,35 +1379,43 @@ def optimize_differential_drag_cam(
                 )
                 for k in range(cfg.num_segments)
             ]
-        return evaluate_impulsive_burn(
+        cov_exec = _correlated_scale_cov_ric_km2(
+            burns,
+            sigma_rel=density_sigma_rel,
+            a_km=a_km,
+            ecc=ecc,
+            nu_tca_rad=nu_tca_rad,
+        )
+        ev = evaluate_impulsive_burn(
             rel_pos_ric_km,
             rel_vel_ric_kms,
-            combined_cov_ric_km2,
+            cov_base + cov_exec,
             burns,
             a_km=a_km,
             ecc=ecc,
             nu_tca_rad=nu_tca_rad,
             hbr_km=hbr_km,
             tca_utc=tca_utc,
-            gates=gates_drag,
+            gates=zero_gates,
         )
+        return ev, float(np.trace(cov_exec))
 
-    ev_zero = _eval_fraction(0.0)
+    ev_zero, tr_zero = _eval_fraction(0.0)
     if ev_zero.post_burn_pc <= cfg.pc_req:
-        best_frac, best_ev, feasible = 0.0, ev_zero, True
+        best_frac, best_ev, best_tr, feasible = 0.0, ev_zero, tr_zero, True
     else:
-        ev_full = _eval_fraction(1.0)
+        ev_full, tr_full = _eval_fraction(1.0)
         if ev_full.post_burn_pc > cfg.pc_req:
-            best_frac, best_ev, feasible = 1.0, ev_full, False
+            best_frac, best_ev, best_tr, feasible = 1.0, ev_full, tr_full, False
         else:
             lo, hi = 0.0, 1.0
-            best_frac, best_ev = 1.0, ev_full
+            best_frac, best_ev, best_tr = 1.0, ev_full, tr_full
             for _ in range(24):
                 mid = 0.5 * (lo + hi)
-                ev_m = _eval_fraction(mid)
+                ev_m, tr_m = _eval_fraction(mid)
                 if ev_m.post_burn_pc <= cfg.pc_req:
                     hi = mid
-                    best_frac, best_ev = mid, ev_m
+                    best_frac, best_ev, best_tr = mid, ev_m, tr_m
                 else:
                     lo = mid
             feasible = True
@@ -1347,9 +1431,10 @@ def optimize_differential_drag_cam(
         high_drag_hours=high_drag_s / 3600.0,
         altitude_loss_m=alt_loss_m,
         rho_kg_m3=rho,
-        nominal_pc=best_ev.nominal_pc,
+        nominal_pc=nominal_pc,
         post_burn_pc=best_ev.post_burn_pc,
         nominal_miss_km=best_ev.nominal_miss_km,
         post_burn_miss_km=best_ev.post_burn_miss_km,
         tca_shift_s=best_ev.tca_shift_s,
+        gates_cov_trace_km2=best_tr,
     )

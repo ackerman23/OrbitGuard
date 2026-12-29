@@ -154,11 +154,12 @@ def test_numerical_propagator_plugs_into_screen_catalog_and_orekit_bridge() -> N
     assert len(res.encounters) >= 1
     assert res.encounters[0].miss_distance_km < 2.0
 
-    # Orekit bridge manifest & zero-JVM error check
+    # Orekit bridge manifest & zero-JVM error check (must honestly report scaffolding status)
     orekit_prop = OrekitPropagator([s1], force_model=ForceModelConfig(gravity_degree=20))
     manifest = orekit_prop.force_model_manifest()
     assert manifest["backend"] == "orekit-jpype"
-    assert manifest["gravity"] == "EGM2008_20x0"
+    assert manifest["status"] == "experimental_scaffolding_delegates_to_scipy_dop853"
+    assert manifest["effective_gravity"] == "ZONAL_J2_J4"
     with pytest.raises(RuntimeError, match="orekit-jpype"):
         orekit_prop.propagate_grid(t0, np.array([0.0]))
 
@@ -167,3 +168,57 @@ def test_numerical_propagator_plugs_into_screen_catalog_and_orekit_bridge() -> N
     parsed_sw = parse_space_weather_csv(sw_csv)
     assert "2026-12-25" in parsed_sw
     assert abs(parsed_sw["2026-12-25"].f107 - 162.4) < 1e-6
+
+
+def test_numerical_propagator_warnings_backward_snc_and_dense_cache() -> None:
+    t0 = datetime(2026, 12, 25, 0, 0, 0, tzinfo=UTC)
+    a_km = 6800.0
+    v_circ = math.sqrt(MU_EARTH_KM3_S2 / a_km)
+    st = NumericalStateInput(
+        object_id="WARN-SAT",
+        epoch_utc=t0,
+        position_km=(a_km, 0.0, 0.0),
+        velocity_kms=(0.0, v_circ, 0.0),
+    )
+
+    # Warning emitted when unsupported gravity degree/order or solid tides requested
+    with pytest.warns(UserWarning, match="zonal harmonics J2-J4"):
+        NumericalPropagator([st], force_model=ForceModelConfig(gravity_degree=8))
+    with pytest.warns(UserWarning, match="zonal harmonics J2-J4"):
+        NumericalPropagator([st], force_model=ForceModelConfig(include_solid_tides=True))
+
+    # Backward SNC must preserve negative dt_s sign on P_rv cross-term and remain PSD
+    fm_2b = ForceModelConfig(
+        gravity_degree=0,
+        include_drag=False,
+        include_srp=False,
+        include_third_body=False,
+    )
+    prop = NumericalPropagator([st], force_model=fm_2b)
+    p0 = np.zeros((6, 6), dtype=np.float64)
+    res_back = prop.propagate_state_and_covariance(
+        0,
+        t0 - timedelta(seconds=120.0),
+        initial_cov_6x6_km=p0,
+        process_noise_acc_kms2=(1e-6, 1e-6, 1e-6),
+    )
+    assert res_back.cov_6x6_km is not None
+    cov_b = np.asarray(res_back.cov_6x6_km, dtype=np.float64)
+    assert cov_b[0, 3] < 0.0
+    assert cov_b[3, 0] == pytest.approx(cov_b[0, 3])
+    assert float(np.min(np.linalg.eigvalsh(cov_b))) > 0.0
+
+    # Dense-output cache populated by propagate_grid matches direct integration in propagate_pair
+    st2 = NumericalStateInput(
+        object_id="WARN-SAT-2",
+        epoch_utc=t0,
+        position_km=(a_km + 2.0, 0.0, 0.0),
+        velocity_kms=(0.0, 0.0, v_circ),
+    )
+    prop_pair = NumericalPropagator([st, st2], force_model=fm_2b)
+    prop_pair.propagate_grid(t0, np.array([-60.0, 0.0, 60.0]))
+    ps_cached = prop_pair.propagate_pair(0, 1, t0, 23.5)
+    prop_fresh = NumericalPropagator([st, st2], force_model=fm_2b)
+    ps_fresh = prop_fresh.propagate_pair(0, 1, t0, 23.5)
+    assert np.allclose(ps_cached.r_a, ps_fresh.r_a, rtol=1e-10, atol=1e-9)
+    assert np.allclose(ps_cached.v_b, ps_fresh.v_b, rtol=1e-10, atol=1e-9)

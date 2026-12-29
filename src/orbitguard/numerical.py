@@ -16,6 +16,7 @@ import csv
 import importlib
 import io
 import math
+import warnings
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -30,7 +31,7 @@ from orbitguard.propagator import GridState, PairState
 
 FloatArray = NDArray[np.float64]
 
-MU_EARTH_KM3_S2: float = 398600.4415
+MU_EARTH_KM3_S2: float = 398600.4418
 R_EARTH_KM: float = 6378.1363
 OMEGA_EARTH_RAD_S: float = 7.2921151467e-5
 J2_EARTH: float = 1.08262668e-3
@@ -396,6 +397,22 @@ class NumericalPropagator:
             raise ValueError(msg)
         self._states = list(states)
         self.force_model = force_model or ForceModelConfig()
+        self._dense_cache: dict[int, list[tuple[float, float, Any]]] = {}
+        if (
+            self.force_model.gravity_degree > 4
+            or self.force_model.gravity_order > 0
+            or self.force_model.include_solid_tides
+        ):
+            warnings.warn(
+                "NumericalPropagator integrates zonal harmonics J2-J4 without tesseral terms "
+                "or solid Earth tides; requested "
+                f"gravity_degree={self.force_model.gravity_degree}, "
+                f"gravity_order={self.force_model.gravity_order}, "
+                f"include_solid_tides={self.force_model.include_solid_tides} will be clamped to "
+                "zonal J2-J4 without solid tides.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     @property
     def num_objects(self) -> int:
@@ -405,6 +422,8 @@ class NumericalPropagator:
         self,
         state: NumericalStateInput,
         target_epochs: Sequence[datetime],
+        *,
+        cache_index: int | None = None,
     ) -> tuple[FloatArray, FloatArray, NDArray[np.int32]]:
         t_ref = state.epoch_utc
         jd_ref1, jd_ref2 = datetime_to_jd_utc(t_ref)
@@ -423,6 +442,7 @@ class NumericalPropagator:
             )
             return np.concatenate((y[3:6], a))
 
+        dense_segments: list[tuple[float, float, Any]] = []
         for sign in (-1, 1):
             mask = (dts < 0.0) if sign < 0 else (dts >= 0.0)
             idxs = np.flatnonzero(mask)
@@ -442,6 +462,7 @@ class NumericalPropagator:
                 y0,
                 method="DOP853",
                 t_eval=sorted_dts,
+                dense_output=(cache_index is not None),
                 rtol=self.force_model.rtol,
                 atol=self.force_model.atol,
             )
@@ -451,7 +472,27 @@ class NumericalPropagator:
             target_idxs = idxs[order]
             r_out[target_idxs] = sol.y[:3, :].T
             v_out[target_idxs] = sol.y[3:6, :].T
+            if cache_index is not None and sol.sol is not None:
+                dense_segments.append((min(0.0, t_end), max(0.0, t_end), sol.sol))
+        if cache_index is not None:
+            self._dense_cache[cache_index] = dense_segments
         return r_out, v_out, err_out
+
+    def _eval_single(self, idx: int, epoch_utc: datetime) -> tuple[FloatArray, FloatArray, int]:
+        st = self._states[idx]
+        dt = (epoch_utc - st.epoch_utc).total_seconds()
+        if abs(dt) < 1e-12:
+            return (
+                np.asarray(st.position_km, dtype=np.float64),
+                np.asarray(st.velocity_kms, dtype=np.float64),
+                0,
+            )
+        for lo, hi, sol_fn in self._dense_cache.get(idx, ()):
+            if lo - 1e-9 <= dt <= hi + 1e-9:
+                y = sol_fn(min(hi, max(lo, dt)))
+                return y[:3].astype(np.float64), y[3:6].astype(np.float64), 0
+        r_arr, v_arr, err_arr = self._integrate_single(st, [epoch_utc])
+        return r_arr[0], v_arr[0], int(err_arr[0])
 
     def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:
         t0_u = _norm_utc(t0)
@@ -461,8 +502,9 @@ class NumericalPropagator:
         r_all = np.empty((n_obj, n_t, 3), dtype=np.float64)
         v_all = np.empty((n_obj, n_t, 3), dtype=np.float64)
         err_all = np.zeros((n_obj, n_t), dtype=np.int32)
+        self._dense_cache.clear()
         for i, st in enumerate(self._states):
-            r_i, v_i, e_i = self._integrate_single(st, epochs)
+            r_i, v_i, e_i = self._integrate_single(st, epochs, cache_index=i)
             r_all[i] = r_i
             v_all[i] = v_i
             err_all[i] = e_i
@@ -475,16 +517,16 @@ class NumericalPropagator:
         t0: datetime,
         offset_s: float,
     ) -> PairState:
-        ep = [_norm_utc(t0) + timedelta(seconds=float(offset_s))]
-        ra, va, ea = self._integrate_single(self._states[idx_a], ep)
-        rb, vb, eb = self._integrate_single(self._states[idx_b], ep)
+        ep = _norm_utc(t0) + timedelta(seconds=float(offset_s))
+        ra, va, ea = self._eval_single(idx_a, ep)
+        rb, vb, eb = self._eval_single(idx_b, ep)
         return PairState(
-            r_a=ra[0],
-            v_a=va[0],
-            r_b=rb[0],
-            v_b=vb[0],
-            err_a=int(ea[0]),
-            err_b=int(eb[0]),
+            r_a=ra,
+            v_a=va,
+            r_b=rb,
+            v_b=vb,
+            err_a=ea,
+            err_b=eb,
         )
 
     def propagate_state_and_covariance(
@@ -495,7 +537,17 @@ class NumericalPropagator:
         initial_cov_6x6_km: Sequence[Sequence[float]] | FloatArray | None = None,
         process_noise_acc_kms2: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> NumericalPropagationResult:
-        """Integrate 42-state variational ODE [r, v, Phi] and propagate 6x6 covariance + Q."""
+        """Integrate 42-state variational ODE [r, v, Phi] and propagate 6x6 covariance + Q.
+
+        Args:
+            index: Index of the spacecraft state in this propagator.
+            target_utc: Target propagation epoch (UTC).
+            initial_cov_6x6_km: Optional initial 6x6 state covariance in (km, km/s).
+            process_noise_acc_kms2: Continuous white-noise acceleration PSD root
+                (units: ``km / s^(3/2)`` per axis) for rectilinear State Noise Compensation
+                (SNC). Note that rectilinear ``|dt|^3 / 3`` SNC grows cubically over
+                multi-orbit arcs; for multi-orbit propagation, break into sub-orbit steps.
+        """
         st = self._states[index]
         target_u = _norm_utc(target_utc)
         dt_s = (target_u - st.epoch_utc).total_seconds()
@@ -540,14 +592,24 @@ class NumericalPropagator:
             p0 = np.asarray(initial_cov_6x6_km, dtype=np.float64).reshape(6, 6)
             p_end = phi_end @ p0 @ phi_end.T
             # Continuous white-noise acceleration State Noise Compensation (SNC):
-            # Q_snc = [[dt^3/3 * Q_a, dt^2/2 * Q_a], [dt^2/2 * Q_a, dt * Q_a]]
+            # Q_snc = [[|dt|^3/3 * Q_a, dt*|dt|/2 * Q_a], [dt*|dt|/2 * Q_a, |dt| * Q_a]]
+            # where process_noise_acc_kms2 entries are PSD roots in km / s^(3/2).
             q_acc = np.diag([float(q) ** 2 for q in process_noise_acc_kms2])
             if float(np.trace(q_acc)) > 0.0 and abs(dt_s) > 0.0:
                 ad = abs(dt_s)
+                if ad > 14_400.0:
+                    warnings.warn(
+                        f"Rectilinear SNC applied over a multi-orbit span (|dt|={ad:.1f} s); "
+                        "dt^3/3 position noise may over-inflate covariance. Consider stepping "
+                        "over sub-orbit intervals.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                cross_coeff = dt_s * ad / 2.0
                 q_snc = np.zeros((6, 6), dtype=np.float64)
                 q_snc[0:3, 0:3] = (ad**3 / 3.0) * q_acc
-                q_snc[0:3, 3:6] = (ad**2 / 2.0) * q_acc
-                q_snc[3:6, 0:3] = (ad**2 / 2.0) * q_acc
+                q_snc[0:3, 3:6] = cross_coeff * q_acc
+                q_snc[3:6, 0:3] = cross_coeff * q_acc
                 q_snc[3:6, 3:6] = ad * q_acc
                 p_end = p_end + q_snc
             p_end = 0.5 * (p_end + p_end.T)
@@ -569,11 +631,11 @@ class NumericalPropagator:
 
 
 class OrekitPropagator:
-    """Optional Orekit (`orekit-jpype`) SP propagator bridge implementing `Propagator`.
+    """Experimental Orekit (`orekit-jpype`) scaffolding bridge implementing `Propagator`.
 
-    Forwards EGM2008 spherical harmonics, NRLMSISE-00 drag, conical SRP, JPL DE440 Sun/Moon,
-    and solid Earth tides when `orekit_jpype` + a JVM are installed; core OrbitGuard stays
-    100% zero-JVM.
+    Checks for an installed `orekit_jpype` module and currently delegates integration
+    to `NumericalPropagator` (SciPy DOP853 with zonal J2-J4, CIRA-72 exponential drag,
+    conical SRP, and analytical Vallado Sun/Moon). Core OrbitGuard stays 100% zero-JVM.
     """
 
     def __init__(
@@ -596,15 +658,20 @@ class OrekitPropagator:
         return len(self._states)
 
     def force_model_manifest(self) -> dict[str, object]:
-        """Return the Orekit force-model configuration dictionary for audit/provenance."""
+        """Return an honest force-model provenance manifest for audit/logging."""
         fm = self.force_model
         return {
             "backend": "orekit-jpype",
-            "gravity": f"EGM2008_{fm.gravity_degree}x{fm.gravity_order}",
-            "atmosphere": "NRLMSISE-00" if fm.include_drag else "NONE",
-            "srp": "CONICAL_ECLIPSE" if fm.include_srp else "NONE",
-            "third_body": "JPL_DE440_SUN_MOON" if fm.include_third_body else "NONE",
-            "solid_tides": fm.include_solid_tides,
+            "status": "experimental_scaffolding_delegates_to_scipy_dop853",
+            "effective_gravity": "ZONAL_J2_J4",
+            "effective_atmosphere": "EXPONENTIAL_CIRA72_F107_AP" if fm.include_drag else "NONE",
+            "effective_srp": "CONICAL_ECLIPSE" if fm.include_srp else "NONE",
+            "effective_third_body": (
+                "ANALYTICAL_VALLADO_SUN_MOON" if fm.include_third_body else "NONE"
+            ),
+            "effective_solid_tides": False,
+            "requested_gravity_degree": fm.gravity_degree,
+            "requested_gravity_order": fm.gravity_order,
             "space_weather": fm.space_weather.model_dump(),
         }
 

@@ -1,11 +1,12 @@
 /**
- * WebGPU 100k Compute Engine with f32x2 double-float emulation & automatic CPU fallback (OG-54 / #94).
+ * WebGPU 100k Compute Engine prototype with f32x2 double-float emulation & CPU execution (OG-54 / #94).
  *
- * - WGSL compute shaders (`propagate_catalog` + `bin_spatial_hash`) run 100,000-object
- *   Kepler+J2 propagation and spatial-hash proximity binning in parallel GPU workgroups.
+ * - WGSL compute shader (`propagate_catalog`) is an experimental prototype for GPU
+ *   Kepler+J2 propagation and spatial-hash proximity binning, not yet bound to a GPU pipeline.
  * - Uses Knuth `twoSum` / Dekker `twoProd` f32x2 double-float emulation for precision-sensitive
- *   mean-anomaly accumulation on GPUs without native `f64` WGSL support.
- * - Automatically falls back to the identical CPU algorithm when `navigator.gpu` is unavailable.
+ *   mean-anomaly accumulation and range reduction on GPUs without native `f64` WGSL support.
+ * - `propagateAndBin()` executes on CPU and honestly reports `backend: "cpu-fallback"`,
+ *   while `hasHardwareGpu()` probes whether `navigator.gpu` exposes a hardware WebGPU device.
  */
 
 import type { PackedCatalogSoA } from "./shardLoader";
@@ -65,11 +66,11 @@ export function computeSpatialCellKey(
   cellSizeKm: number,
 ): number {
   const inv = 1 / Math.max(1e-3, cellSizeKm);
-  const ix = Math.floor(xKm * inv) + 1024;
-  const iy = Math.floor(yKm * inv) + 1024;
-  const iz = Math.floor(zKm * inv) + 1024;
+  const ix = Math.max(0, Math.min(1023, Math.floor(xKm * inv) + 512));
+  const iy = Math.max(0, Math.min(1023, Math.floor(yKm * inv) + 512));
+  const iz = Math.max(0, Math.min(1023, Math.floor(zKm * inv) + 512));
   // 10-bit packed 30-bit unsigned cell hash (fits exact safe JS integer & WGSL u32)
-  return ((ix & 0x3ff) << 20) | ((iy & 0x3ff) << 10) | (iz & 0x3ff);
+  return (ix << 20) | (iy << 10) | iz;
 }
 
 /**
@@ -125,6 +126,7 @@ struct SatElement {
 const MU_EARTH: f32 = 398600.4418;
 const R_EARTH: f32 = 6378.137;
 const J2: f32 = 1.08262668e-3;
+const PI: f32 = 3.14159265359;
 const TWO_PI: f32 = 6.28318530718;
 
 @compute @workgroup_size(256)
@@ -138,12 +140,20 @@ fn propagate_catalog(@builtin(global_invocation_id) gid: vec3<u32>) {
   let dt_df = DoubleFloat(params.dt_hi, params.dt_lo);
   let m0_df = DoubleFloat(el.ma_rad_hi, el.ma_rad_lo);
   let m_df = df_add(m0_df, df_mul(n_df, dt_df));
-  let m_raw = m_df.hi + m_df.lo;
-  let m = m_raw - TWO_PI * floor(m_raw / TWO_PI);
+  let df_two_pi = DoubleFloat(6.2831855, -1.7484555e-7);
+  let k = floor(m_df.hi / TWO_PI);
+  let k_two_pi = df_mul(df_two_pi, DoubleFloat(k, 0.0));
+  let m_red = df_add(m_df, DoubleFloat(-k_two_pi.hi, -k_two_pi.lo));
+  var m = m_red.hi + m_red.lo;
+  if (m < 0.0) {
+    m = m + TWO_PI;
+  } else if (m >= TWO_PI) {
+    m = m - TWO_PI;
+  }
 
   let ecc = clamp(el.ecc, 0.0, 0.95);
-  var E = m;
-  for (var iter: u32 = 0u; iter < 6u; iter = iter + 1u) {
+  var E = select(m, PI, ecc > 0.8);
+  for (var iter: u32 = 0u; iter < 8u; iter = iter + 1u) {
     let f = E - ecc * sin(E) - m;
     let fp = 1.0 - ecc * cos(E);
     E = E - f / max(fp, 1e-6);
@@ -174,9 +184,9 @@ fn propagate_catalog(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   // Spatial-hash proximity bin key
   let inv = 1.0 / max(params.cell_size_km, 1e-3);
-  let ix = u32(i32(floor(x * inv)) + 1024) & 0x3ffu;
-  let iy = u32(i32(floor(y * inv)) + 1024) & 0x3ffu;
-  let iz = u32(i32(floor(z * inv)) + 1024) & 0x3ffu;
+  let ix = u32(clamp(i32(floor(x * inv)) + 512, 0, 1023));
+  let iy = u32(clamp(i32(floor(y * inv)) + 512, 0, 1023));
+  let iz = u32(clamp(i32(floor(z * inv)) + 512, 0, 1023));
   out_cell_keys[idx] = (ix << 20u) | (iy << 10u) | iz;
 }
 `;
@@ -211,7 +221,7 @@ export class WebGpuOrbitEngine {
     this.gpuDevice = gpuDevice;
   }
 
-  /** Probe `navigator.gpu` and return a WebGPU engine or automatic CPU fallback. */
+  /** Probe `navigator.gpu` capability while executing propagation on CPU fallback. */
   static async create(): Promise<WebGpuOrbitEngine> {
     const nav = typeof navigator !== "undefined" ? (navigator as unknown as { gpu?: { requestAdapter?: () => Promise<{ requestDevice?: () => Promise<unknown> } | null> } }) : null;
     if (nav?.gpu?.requestAdapter) {
@@ -219,7 +229,7 @@ export class WebGpuOrbitEngine {
         const adapter = await nav.gpu.requestAdapter();
         const device = adapter?.requestDevice ? await adapter.requestDevice() : null;
         if (device) {
-          return new WebGpuOrbitEngine("webgpu", device);
+          return new WebGpuOrbitEngine("cpu-fallback", device);
         }
       } catch {
         // Fall through cleanly to CPU fallback
@@ -229,7 +239,7 @@ export class WebGpuOrbitEngine {
   }
 
   public hasHardwareGpu(): boolean {
-    return this.backend === "webgpu" && this.gpuDevice !== null;
+    return this.gpuDevice !== null;
   }
 
   /**
@@ -255,8 +265,8 @@ export class WebGpuOrbitEngine {
       const m = mRaw - TWO_PI * Math.floor(mRaw / TWO_PI);
 
       const ecc = Math.max(0, Math.min(0.95, soa.eccentricity[i]));
-      let E = m;
-      for (let iter = 0; iter < 6; iter++) {
+      let E = ecc > 0.8 ? Math.PI : m;
+      for (let iter = 0; iter < 8; iter++) {
         const f = E - ecc * Math.sin(E) - m;
         const fp = 1 - ecc * Math.cos(E);
         E -= f / Math.max(fp, 1e-6);
@@ -290,7 +300,7 @@ export class WebGpuOrbitEngine {
     }
 
     return {
-      backend: this.backend,
+      backend: "cpu-fallback",
       count: n,
       positionsKm,
       cellKeys,

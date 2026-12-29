@@ -1,6 +1,6 @@
 # Calculations & Mathematical Reference
 
-This is the math behind ORBITGUARD (`v1.0` through `v2.1`): every physical constant, screening bound, root-finder, ephemeris interpolator, collision-probability integral, and 3D globe geometry formula I implemented, along with the papers and standards each formula comes from.
+This is the math behind ORBITGUARD (Current Architecture): every physical constant, screening bound, root-finder, ephemeris interpolator, collision-probability integral, and 3D globe geometry formula I implemented, along with the papers and standards each formula comes from.
 
 **Unit conventions used throughout:**
 - Length / position: kilometres ($\text{km}$)
@@ -31,7 +31,7 @@ $$d(t) = \|\mathbf{r}_{\text{rel}}(t)\|_2, \qquad v_{\text{rel}}(t) = \|\mathbf{
 
    At a $10\text{ km}$ separation, $\|\boldsymbol{\omega}_{\text{TEME}} \times \mathbf{r}_{\text{rel}}\| \le 7.7 \times 10^{-11}\text{ km/s}$, which is eleven orders of magnitude below LEO orbital speeds ($\sim 7.6\text{ km/s}$).
 
-> **Rule:** Never subtract TEME vectors evaluated at different epochs ($t_1 \neq t_2$), and never mix TEME states with `EME2000`/`J2000` OEM ephemerides without rotating them into a common frame first (see Section 9).
+> **Rule:** Never subtract TEME vectors evaluated at different epochs ($t_1 \neq t_2$), and never mix TEME states with `EME2000`/`J2000` OEM ephemerides without rotating them into a common frame first (see Section 8).
 
 *Reference:* Vallado et al. (2006), [AIAA 2006-6753](https://celestrak.org/publications/AIAA/2006-6753/).
 
@@ -58,13 +58,13 @@ NORAD General Perturbations (GP / OMM) element sets are fitted using **WGS-72** 
   With `xtol = 1e-4` s ($0.1\text{ ms}$, safely $5\times$ above the $20.1\text{ }\mu\text{s}$ floor so `brentq` never chatters), a $1.0\text{ km}$ miss at $15\text{ km/s}$ has $\Delta d_{\min} \approx 1.1\text{ mm}$.
 
 ### 2.3 SGP4 Error Codes (`e != 0`)
-`SatrecArray.sgp4(jd, fr)` returns an integer error code per satellite-epoch (`0` = OK, `1`–`5` = invalid/sub-orbital elements, `6` = decayed). Whenever `e != 0`, `propagator.py` masks out the state so `NaN` values never reach `cKDTree` or `brentq`.
+`SatrecArray.sgp4(jd, fr)` returns an integer error code per satellite-epoch (`0` = OK, `1`–`5` = invalid/sub-orbital elements, `6` = decayed). Whenever `e != 0`, `propagator.py` masks out the state so `NaN` values never reach the spatial-hash broad-phase or `brentq`.
 
 *References:* Vallado et al. (2006), [AIAA 2006-6753](https://celestrak.org/publications/AIAA/2006-6753/); [`python-sgp4` docs](https://pypi.org/project/sgp4/).
 
 ---
 
-## 3. Stage 0 — Full Hoots (1984) 3-Filter Pre-Screening (`#83`)
+## 3. Stage 0 — Full Hoots (1984) 3-Filter Pre-Screening
 
 Before building any spatial index, I filter out pairs that cannot possibly get within the screening threshold using the full three-stage Hoots, Crawford & Roehrich (1984) cascade:
 
@@ -91,7 +91,7 @@ Any true TCA $t^* \in [t_k, t_{k+1}]$ is within $\Delta t / 2$ of at least one g
 
 $$\delta_{\text{sag}} = \frac{1}{8}\,a_{\text{rel}}\,\Delta t^2 \approx 0.12\text{ km}\;(\Delta t = 30\text{ s}), \qquad 0.50\text{ km}\;(\Delta t = 60\text{ s})$$
 
-### Spatial-Hash Broad-Phase & Anisotropic Screening Volumes (`#83`)
+### Spatial-Hash Broad-Phase & Anisotropic Screening Volumes
 Instead of rebuilding a `cKDTree` at every epoch, `screening.py` uses an exact 3D integer spatial hash (`_spatial_hash_pairs`, cell size $h = R_{\text{coarse}}$, probing the 13 forward half-space neighbor cells) for all-vs-all screening, and a chunk-wide vectorized NumPy distance pass for 1-vs-all / M-vs-all (`primary_indices`, $M \le 64$).
 
 For screening volumes (`evaluate_screening_volume`), `ScreeningConfig` supports:
@@ -168,7 +168,7 @@ Public GP elements have no covariance and drift roughly **1–3 km/day** in-trac
 To screen operator Special Perturbations ephemerides (`EphemerisPropagator` and `CompositePropagator` in `propagator.py`, plus `web/src/lib/oemParser.ts` in the browser):
 
 - **State interpolation:** High-order Newton divided-difference Hermite interpolation (using both tabulated position $\mathbf{r}_k$ and velocity $\mathbf{v}_k$ across the stencil) or barycentric Lagrange interpolation (`Berrut & Trefethen, 2004`) with analytical derivatives—avoiding ill-conditioned monomial Vandermonde solves. For any timestamp outside $[t_{\text{start}}, t_{\text{stop}}]$, the propagator returns error code `101` and `NaN` rather than extrapolating.
-- **Frame alignment & time scales (`src/orbitguard/frames.py`, `#81`):** Powered by `pyerfa` (official IAU SOFA/ERFA C library) with an offline-safe IERS Bulletin A/B EOP table (`EOPTable`, supporting `finals2000A.all` and CSV snapshots). Supports `UTC`, `TAI`, `TT`, `TDB`, `GPS`, and `UT1` time scales (with full leap-second table), `GCRF`, `EME2000`/`J2000`, `MOD`, `TOD`, `TEME`, `ITRF`/`ECEF`, and local orbital frames (`RTN`/`RSW`/`RIC`/`UVW`, `NTW`, `TNW`, `VNC`). Celestial-to-terrestrial transforms use the full IAU-2006/2000A CIO chain (`xy06`, `s06`, `c2ixys`, `era00`, `pom00`), `GCRF -> TEME` removes `GMST82` from TIRS, and rotating-frame `ITRF` velocities include the exact $\boldsymbol{\omega}_E \times \mathbf{r}$ Coriolis term with optional IERS LOD correction.
+- **Frame alignment & time scales (`src/orbitguard/frames.py`):** Powered by `pyerfa` (official IAU SOFA/ERFA C library) with an offline-safe IERS Bulletin A/B EOP table (`EOPTable`, supporting `finals2000A.all` and CSV snapshots). Supports `UTC`, `TAI`, `TT`, `TDB`, `GPS`, and `UT1` time scales (with full leap-second table), `GCRF`, `EME2000`/`J2000`, `MOD`, `TOD`, `TEME`, `ITRF`/`ECEF`, and local orbital frames (`RTN`/`RSW`/`RIC`/`UVW`, `NTW`, `TNW`, `VNC`). Celestial-to-terrestrial transforms use the full IAU-2006/2000A CIO chain (`xy06`, `s06`, `c2ixys`, `era00`, `pom00`), `GCRF -> TEME` removes `GMST82` from TIRS, and rotating-frame `ITRF` velocities include the exact $\boldsymbol{\omega}_E \times \mathbf{r}$ Coriolis term with optional IERS LOD correction.
 
 *References:* CCSDS 502.0-B-3 (2023), [Orbit Data Messages Blue Book](https://public.ccsds.org/Pubs/502x0b3e2tc11.pdf); Vallado (2013), *Fundamentals of Astrodynamics and Applications*, 4th ed., Ch. 3.
 
@@ -194,7 +194,7 @@ $$P_c = \frac{1}{\sqrt{2\pi}\,\sigma_b} \int_{-R_{\text{HBR}}}^{R_{\text{HBR}}} 
 
 where $A \sim \mathcal{N}(a_m, \sigma_a^2)$ is evaluated via tail-safe `erfc` differences before passing the smooth 1D integrand to `scipy.integrate.quad` in Python (`risk.py`) or split 32-point Gauss-Legendre quadrature in the browser (`web/src/lib/bplanePc.ts`).
 
-### 9.3 Full 2D $P_c$ Method Suite, Covariance Frame Rotation & Casali Cross-Correlation (`#80`)
+### 9.3 Full 2D $P_c$ Method Suite, Covariance Frame Rotation & Casali Cross-Correlation
 `src/orbitguard/risk.py` now supports all five standard 2D encounter-plane methods behind `compute_pc_2d(..., method=...)`:
 - **`foster`** (default): analytical `erfc` along the wider axis + `scipy.integrate.quad` along the narrower axis.
 - **`elrod`** (Elrod 2019): closed-form radial Gaussian integral along each ray $\theta \in [0, 2\pi]$ + smooth 1D azimuthal quadrature.
@@ -210,7 +210,7 @@ For covariance preprocessing and uncertainty sensitivity:
 - **Casali (2018) cross-correlation (`combine_covariances_casali`):** combines correlated covariances via either scalar correlation $\rho \in (-1, 1)$ ($C_{\text{comb}} = C_1 + C_2 - \rho(C_1^{1/2} C_2^{1/2} + C_2^{1/2} C_1^{1/2})$) or CCSDS CDM Density Consider Parameter (DCP) sensitivity vectors ($C_{\text{comb}} = C_1 + C_2 - \sigma_{\text{dcp}}^2 (\mathbf{g}_1 \mathbf{g}_2^\top + \mathbf{g}_2 \mathbf{g}_1^\top)$).
 - **Dilution curve (`compute_pc_dilution_curve`):** sweeps $P_c(k \cdot \sigma)$ across covariance scale factors $k$ and flags when an encounter is in the probability-dilution regime.
 
-### 9.4 3D Boundary-Flux $P_c$/$N_c$ (`Pc3D_Hall` / Coppola), Importance-Sampled MC & Covariance Realism (`#89`)
+### 9.4 3D Boundary-Flux $P_c$/$N_c$ (`Pc3D_Hall` / Coppola), Importance-Sampled MC & Covariance Realism
 When relative speed is low ($v_{\text{rel}} \le 100\text{ m/s}$), velocity uncertainty is non-negligible ($\sigma_v / v_{\text{rel}} > 5\%$), or the encounter spans a meaningful fraction of an orbit (GEO drift, co-orbital formation flight, HEO apogee), the 2D rectilinear B-plane assumption breaks down:
 - **Automatic validity gate (`assess_rectilinear_validity`):** `compute_pc_2d` automatically checks these criteria and attaches `rectilinear_warning = "2D_RECTILINEAR_INVALID"` so OrbitGuard never silently returns an invalid 2D $P_c$.
 - **3D boundary-flux $N_c$ & $P_{c,3D}$ (`compute_pc_3d_hall`):** Integrates Coppola (2012) / Hall (2019) inward probability flux across the HBR sphere over $[-T, +T]$ with full 6×6 position-velocity covariances and optional curvilinear Clohessy-Wiltshire STM dynamics:
@@ -220,7 +220,7 @@ When relative speed is low ($v_{\text{rel}} \le 100\text{ m/s}$), velocity uncer
 - **Importance-sampled 3D Monte Carlo (`compute_pc_monte_carlo`):** Shifts the 3D position proposal mean to the collision-sphere origin with exact target/proposal likelihood-ratio weights, resolving rare $10^{-10}$ deep-tail events (`cara_07`) with reproducible seeds and 95% confidence intervals.
 - **Covariance realism suite (`assess_covariance_realism`, `calibrate_covariance_scale`):** Tests observed Mahalanobis $d_M^2 = \mathbf{e}^\top P^{-1} \mathbf{e}$ against $\chi^2_d$ using Kolmogorov-Smirnov (KS) and Cramér-von Mises (CvM) goodness-of-fit tests and computes the empirical scale calibration factor $k = \sqrt{\frac{1}{Nd}\sum d_{M,i}^2}$.
 
-### 9.4.1 Impulsive CAM Optimization, Yamanaka-Ankersen STM & Gates Dispersion (`#90`)
+### 9.4.1 Impulsive CAM Optimization, Yamanaka-Ankersen STM & Gates Dispersion
 Implemented in `src/orbitguard/maneuver.py` to upgrade circular CW trade curves into an operational "Should I Burn?" decision workflow:
 - **Yamanaka-Ankersen (2002) Eccentric STM (`yamanaka_ankersen_stm`):** Maps impulsive RIC velocity changes $\Delta \mathbf{v}_b$ applied at true anomaly $\nu_b$ across any elliptical orbit ($0 \le e < 1$, smoothly reducing to exact CW as $e \to 0$) to post-burn position and velocity shifts $[\Delta \mathbf{r}, \Delta \mathbf{v}]^\top = \Phi_{\text{YA}}(\nu_b \to \nu_{\text{TCA}})[0, \Delta\mathbf{v}_b]^\top$.
 - **Re-solved post-burn TCA & Gates (1963) dispersion (`evaluate_impulsive_burn`):** Re-solves the shifted closest-approach time $\Delta t_{\text{TCA}} = -(\mathbf{r}_{\text{rel},0} \cdot \mathbf{v}_{\text{rel}}') / \|\mathbf{v}_{\text{rel}}'\|^2$, updates $\mathbf{v}_{\text{rel}}'$, and adds Gates thruster execution covariance propagated through $\Phi_{rv}$:
@@ -231,11 +231,11 @@ Implemented in `src/orbitguard/maneuver.py` to upgrade circular CW trade curves 
 
 *References:* Yamanaka, K., & Ankersen, F. (2002), *"New State Transition Matrix for Relative Motion on an Arbitrary Elliptical Orbit,"* JGCD 25(1), 60–66; Gates, C. R. (1963), *"A Simplified Model of Midcourse Maneuver Execution Errors,"* JPL TR 32-504.
 
-### 9.4.2 High-Fidelity Numerical (SP) Propagator & Variational STM Covariance (`#93`)
+### 9.4.2 High-Fidelity Numerical (SP) Propagator & Variational STM Covariance
 Implemented in `src/orbitguard/numerical.py` behind OrbitGuard's `Propagator` protocol while keeping core `pip install orbitguard` 100% zero-JVM:
 - **Special Perturbations Force Model (`NumericalPropagator`, `DOP853`):** Integrates $\ddot{\mathbf{r}} = \mathbf{a}_{\text{2B}} + \mathbf{a}_{J_2..J_4} + \mathbf{a}_{\text{drag}}(F_{10.7}, A_p) + \mathbf{a}_{\text{SRP}}(\nu_{\text{conical}}) + \mathbf{a}_{\odot} + \mathbf{a}_{\text{Moon}}$ using 8th-order Dormand-Prince (`rtol=1e-11`, `atol=1e-13`).
 - **42-State Variational STM & SNC Process Noise (`propagate_state_and_covariance`):** Jointly integrates $\dot{\Phi}(t, t_0) = A(t)\,\Phi(t, t_0)$ with $[\mathbf{r}, \mathbf{v}]$ and propagates 6×6 covariance via $P(t) = \Phi P_0 \Phi^\top + Q_{\text{SNC}}(\Delta t, Q_{\text{acc}})$.
-- **Optional Orekit Bridge (`OrekitPropagator`):** Lazy-imported `orekit-jpype` adapter forwarding EGM2008 spherical harmonics, NRLMSISE-00 drag, conical SRP, JPL DE440 Sun/Moon, and solid Earth tides.
+- **Experimental Orekit Bridge (`OrekitPropagator`):** Experimental interface and force-model manifest scaffold for `orekit-jpype` (not yet wired to live JVM propagation; built-in SP propagation uses the SciPy `DOP853` model above).
 
 ### 9.5 Alfano Maximum Collision Probability ($P_{c,\max}$)
 When no covariance is available (such as public CelesTrak GP elements), **never fabricate a fake covariance**. Instead, ORBITGUARD computes the exact unbounded Alfano upper bound across all 2D positive-definite covariance ellipses (the 1D degenerate-ellipse limit along the miss vector):
@@ -296,5 +296,5 @@ Storing propagated `float64` (`8 B`) state arrays `R, V` of shape `(N, T, 3)` ta
 $$\text{RAM}_{R,V} = 2 \times N \times T \times 3 \times 8 = 48\,N\,T\text{ bytes}$$
 
 - For $N = 200$ over 7 days ($\Delta t = 30\text{ s}$, $T = 20{,}161$): `R, V` is **$193.5\text{ MB}$**.
-- A naive 4D broadcast `R[:, None, :, :] - R[None, :, :, :]` would allocate **$19.35\text{ GB}$**, which is why ORBITGUARD queries `cKDTree` per epoch instead.
+- A naive 4D broadcast `R[:, None, :, :] - R[None, :, :, :]` would allocate **$19.35\text{ GB}$**, which is why ORBITGUARD queries a 3D spatial hash per epoch instead.
 - For $N = 1{,}000+$ over 7 days, `--chunk-hours 24` splits the propagation horizon into 1-day chunks, keeping peak RSS under $410\text{ MiB}$. Measured numbers are in [Validation & Benchmark Report](validation_report.md).

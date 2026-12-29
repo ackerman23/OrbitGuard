@@ -14,7 +14,7 @@ from __future__ import annotations
 import importlib
 import math
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 import numpy as np
@@ -269,7 +269,9 @@ def batch_wls_od(
 
         for obs in observations:
             res = prop.propagate_state_and_covariance(0, obs.epoch_utc)
-            assert res.stm_6x6 is not None
+            if res.stm_6x6 is None:
+                msg = "Variational propagation did not return a 6x6 STM"
+                raise RuntimeError(msg)
             phi = np.asarray(res.stm_6x6, dtype=np.float64)
             h_i = phi[0:3, :]  # dr(t_i) / dx(t_0)
             y_i = np.asarray(obs.position_km, dtype=np.float64) - np.asarray(
@@ -315,37 +317,76 @@ def associate_uct_tracks(
     track_states: Sequence[tuple[str, Sequence[float], Sequence[Sequence[float]]]],
     catalog_states: Sequence[tuple[str, Sequence[float]]],
     *,
+    catalog_covariances: Sequence[Sequence[Sequence[float]]] | None = None,
     gate_sigma: float = 5.0,
 ) -> list[UctAssociation]:
-    """Correlate UCT states (id, state_6d, cov_6x6) against catalog states via Mahalanobis gate."""
-    results: list[UctAssociation] = []
-    for tid, state, cov in track_states:
+    """Correlate UCT states against catalog states via a 1-to-1 Mahalanobis gate.
+
+    When ``catalog_covariances`` is provided, forms the innovation covariance
+    ``S = P_track + P_cat`` for each track-catalog pair. Candidate matches within
+    ``gate_sigma`` are assigned greedily in ascending Mahalanobis-distance order so
+    two UCTs cannot be matched to the same catalog object.
+    """
+    if catalog_covariances is not None and len(catalog_covariances) != len(catalog_states):
+        msg = "catalog_covariances must have the same length as catalog_states"
+        raise ValueError(msg)
+
+    cat_vecs = [np.asarray(cstate, dtype=np.float64).reshape(-1) for _, cstate in catalog_states]
+    cat_covs = (
+        [np.asarray(ccov, dtype=np.float64) for ccov in catalog_covariances]
+        if catalog_covariances is not None
+        else None
+    )
+
+    best_any_d: list[float] = [float("inf")] * len(track_states)
+    candidates: list[tuple[float, int, int]] = []
+
+    for t_idx, (_, state, cov) in enumerate(track_states):
         x = np.asarray(state, dtype=np.float64).reshape(-1)
-        p = np.asarray(cov, dtype=np.float64)
-        p_inv = np.linalg.pinv(0.5 * (p + p.T))
-        best_id: str | None = None
-        best_d = float("inf")
-        for cid, cstate in catalog_states:
-            diff = x - np.asarray(cstate, dtype=np.float64).reshape(-1)
-            d = math.sqrt(max(0.0, float(diff @ p_inv @ diff)))
-            if d < best_d:
-                best_d = d
-                best_id = cid
-        if best_id is not None and best_d <= gate_sigma:
+        p_track = np.asarray(cov, dtype=np.float64)
+        p_track_inv = np.linalg.pinv(0.5 * (p_track + p_track.T)) if cat_covs is None else None
+        for c_idx, c_vec in enumerate(cat_vecs):
+            diff = x - c_vec
+            if cat_covs is not None:
+                s_mat = p_track + cat_covs[c_idx]
+                s_inv = np.linalg.pinv(0.5 * (s_mat + s_mat.T))
+            else:
+                assert p_track_inv is not None
+                s_inv = p_track_inv
+            d = math.sqrt(max(0.0, float(diff @ s_inv @ diff)))
+            if d < best_any_d[t_idx]:
+                best_any_d[t_idx] = d
+            if d <= gate_sigma:
+                candidates.append((d, t_idx, c_idx))
+
+    candidates.sort(key=lambda item: item[0])
+    assigned_tracks: dict[int, tuple[int, float]] = {}
+    used_catalog: set[int] = set()
+    for d, t_idx, c_idx in candidates:
+        if t_idx in assigned_tracks or c_idx in used_catalog:
+            continue
+        assigned_tracks[t_idx] = (c_idx, d)
+        used_catalog.add(c_idx)
+
+    results: list[UctAssociation] = []
+    for t_idx, (tid, _, _) in enumerate(track_states):
+        if t_idx in assigned_tracks:
+            c_idx, d_match = assigned_tracks[t_idx]
             results.append(
                 UctAssociation(
                     track_id=tid,
-                    matched_object_id=best_id,
-                    mahalanobis_distance=best_d,
+                    matched_object_id=catalog_states[c_idx][0],
+                    mahalanobis_distance=d_match,
                     status="CORRELATED",
                 )
             )
         else:
+            d_best = best_any_d[t_idx]
             results.append(
                 UctAssociation(
                     track_id=tid,
                     matched_object_id=None,
-                    mahalanobis_distance=best_d if math.isfinite(best_d) else None,
+                    mahalanobis_distance=d_best if math.isfinite(d_best) else None,
                     status="UNCORRELATED",
                 )
             )
@@ -427,7 +468,12 @@ def screen_launch_corridor(
     *,
     threshold_km: float = 5.0,
 ) -> list[LaunchCorridorHit]:
-    """Screen a launch-ascent trajectory against a catalog propagator (COLA check)."""
+    """Screen a launch-ascent trajectory against a catalog propagator (COLA check).
+
+    Evaluates exact continuous linear-segment closest approach between consecutive
+    ascent timestamps ``[j, j+1]`` so fast LEO satellites cannot skip through the
+    keep-out corridor between discrete samples.
+    """
     if len(ascent_epochs) != len(ascent_positions_km) or not ascent_epochs:
         msg = "ascent_epochs and ascent_positions_km must be non-empty and equal length"
         raise ValueError(msg)
@@ -439,17 +485,85 @@ def screen_launch_corridor(
     r_launch = np.asarray(ascent_positions_km, dtype=np.float64)  # (T, 3)
 
     hits: list[LaunchCorridorHit] = []
-    for j, ep in enumerate(epochs_u):
-        diff = grid.r[:, j, :] - r_launch[j]
+    n_t = len(epochs_u)
+    if n_t == 1:
+        diff = grid.r[:, 0, :] - r_launch[0]
         dists = np.linalg.norm(diff, axis=1)
-        bad = np.flatnonzero((grid.errors[:, j] == 0) & (dists <= threshold_km))
+        bad = np.flatnonzero((grid.errors[:, 0] == 0) & (dists <= threshold_km))
         for idx in bad:
             hits.append(
                 LaunchCorridorHit(
                     catalog_index=int(idx),
-                    epoch_utc=ep,
+                    epoch_utc=epochs_u[0],
                     miss_distance_km=float(dists[idx]),
                 )
             )
+        hits.sort(key=lambda h: (h.miss_distance_km, h.epoch_utc))
+        return hits
+
+    # Track catalog indices that already recorded a hit at endpoint j to avoid double-counting
+    hit_at_vertex: set[tuple[int, int]] = set()
+    for j in range(n_t - 1):
+        dt_seg = float(offsets[j + 1] - offsets[j])
+        valid_both = (grid.errors[:, j] == 0) & (grid.errors[:, j + 1] == 0)
+        d0 = grid.r[:, j, :] - r_launch[j]
+        d1 = grid.r[:, j + 1, :] - r_launch[j + 1]
+        seg = d1 - d0
+        seg2 = np.einsum("ij,ij->i", seg, seg)
+        s_star = np.where(
+            seg2 > 1e-24,
+            np.clip(-np.einsum("ij,ij->i", d0, seg) / np.maximum(seg2, 1e-24), 0.0, 1.0),
+            0.0,
+        )
+        closest = d0 + s_star[:, None] * seg
+        dists = np.linalg.norm(closest, axis=1)
+
+        for idx in np.flatnonzero(valid_both & (dists <= threshold_km)):
+            idx_i = int(idx)
+            s_val = float(s_star[idx_i])
+            if s_val == 0.0 and (idx_i, j) in hit_at_vertex:
+                continue
+            if s_val == 1.0:
+                hit_at_vertex.add((idx_i, j + 1))
+            elif s_val == 0.0:
+                hit_at_vertex.add((idx_i, j))
+            hits.append(
+                LaunchCorridorHit(
+                    catalog_index=idx_i,
+                    epoch_utc=epochs_u[j] + timedelta(seconds=s_val * dt_seg),
+                    miss_distance_km=float(dists[idx_i]),
+                )
+            )
+
+        # Fallback for objects valid at only one endpoint of the segment
+        only_j = (grid.errors[:, j] == 0) & (grid.errors[:, j + 1] != 0)
+        if np.any(only_j):
+            d0_norm = np.linalg.norm(d0, axis=1)
+            for idx in np.flatnonzero(only_j & (d0_norm <= threshold_km)):
+                idx_i = int(idx)
+                if (idx_i, j) not in hit_at_vertex:
+                    hit_at_vertex.add((idx_i, j))
+                    hits.append(
+                        LaunchCorridorHit(
+                            catalog_index=idx_i,
+                            epoch_utc=epochs_u[j],
+                            miss_distance_km=float(d0_norm[idx_i]),
+                        )
+                    )
+        only_j1 = (grid.errors[:, j] != 0) & (grid.errors[:, j + 1] == 0)
+        if np.any(only_j1):
+            d1_norm = np.linalg.norm(d1, axis=1)
+            for idx in np.flatnonzero(only_j1 & (d1_norm <= threshold_km)):
+                idx_i = int(idx)
+                if (idx_i, j + 1) not in hit_at_vertex:
+                    hit_at_vertex.add((idx_i, j + 1))
+                    hits.append(
+                        LaunchCorridorHit(
+                            catalog_index=idx_i,
+                            epoch_utc=epochs_u[j + 1],
+                            miss_distance_km=float(d1_norm[idx_i]),
+                        )
+                    )
+
     hits.sort(key=lambda h: (h.miss_distance_km, h.epoch_utc))
     return hits

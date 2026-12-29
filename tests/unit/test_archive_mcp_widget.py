@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from orbitguard.archive import (
@@ -14,10 +19,11 @@ from orbitguard.archive import (
     PostgresTimescaleSink,
     cdm_to_archive_row,
     omm_to_archive_row,
+    query_archive_duckdb,
 )
 from orbitguard.ccsds import CDMMessage, CDMObject, write_cdm_kvn
 from orbitguard.cli import app
-from orbitguard.mcp_server import invoke_mcp_tool, list_mcp_tools
+from orbitguard.mcp_server import create_mcp_server, invoke_mcp_tool, list_mcp_tools
 from orbitguard.models import OMMRecord
 from orbitguard.widget import RIC_BPLANE_ESM, RicBPlaneWidgetSpec, create_ric_bplane_widget
 
@@ -202,8 +208,172 @@ def test_ric_bplane_widget_and_github_action_files() -> None:
     action_yml = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
     assert 'using: "composite"' in action_yml
     assert "orbitguard screen" in action_yml
+    assert "--output-dir" in action_yml
+    assert "--out-dir" not in action_yml
+    assert "ls -1dt" not in action_yml
+    assert "tracker_state.json" in action_yml
     assert "ParquetArchive" in action_yml
 
     sample_wf = (REPO_ROOT / "examples/workflows/private-fleet-ops.yml").read_text(encoding="utf-8")
-    assert "uses: ackerman23/OrbitGuard@main" in sample_wf
+    assert "uses: ackerman23/OrbitGuard@v" in sample_wf
+    assert "alert_state.json" in sample_wf
+    assert "tracker_state.json" in sample_wf
     assert "slack-webhook-url" in sample_wf
+
+
+def test_parquet_archive_timestamped_runs_and_duckdb_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = ParquetArchive(tmp_path / "archive", allow_jsonl_fallback=True)
+    rec = _sample_omm()
+    t1 = datetime(2026, 12, 25, 6, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 25, 8, 0, 0, tzinfo=UTC)
+
+    p1 = archive.write_catalog([rec], run_utc=t1)
+    p2 = archive.write_catalog([rec], run_utc=t2)
+    assert p1 != p2
+    assert p1.exists() and p2.exists()
+
+    p_det = archive.write_catalog([rec], run_utc=t2, overwrite=True)
+    assert p_det.name in {"catalog.parquet", "catalog.jsonl"}
+
+    # Mock duckdb to verify external access lockdown and JSONL fallback
+    executed: list[str] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self.description = [("cnt",)]
+
+        def fetchall(self) -> list[tuple[int]]:
+            return [(1,)]
+
+    class _FakeConn:
+        def execute(self, sql: str) -> _FakeCursor:
+            executed.append(sql)
+            return _FakeCursor()
+
+        def close(self) -> None:
+            pass
+
+    real_import = importlib.import_module
+
+    def _fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "duckdb":
+            return SimpleNamespace(connect=lambda _: _FakeConn())
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    rows = query_archive_duckdb(tmp_path / "archive", "SELECT COUNT(*) AS cnt FROM catalog")
+    assert rows == [{"cnt": 1}]
+    assert any("read_json_auto" in s for s in executed)
+    assert "SET enable_external_access = false" in executed
+    assert "SET allow_community_extensions = false" in executed
+
+
+def test_mcp_path_confinement_input_caps_and_typed_fastmcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "outside.json"
+    rec = _sample_omm()
+    outside.write_text(json.dumps([rec.model_dump(mode="json")]), encoding="utf-8")
+    inside = allowed / "cat.json"
+    inside.write_text(json.dumps([rec.model_dump(mode="json")]), encoding="utf-8")
+    escape_link = allowed / "escape.json"
+    escape_link.symlink_to(outside)
+
+    # Inside allowed_root succeeds
+    ok = invoke_mcp_tool(
+        "screen_catalog",
+        {"catalog_path": "cat.json", "hours": 1.0, "start_utc": "2026-12-25T00:00:00Z"},
+        allowed_root=allowed,
+    )
+    assert ok["num_objects"] == 1
+
+    # Traversal, outside absolute path, and escaping symlink all rejected
+    for bad_path in ("../outside.json", str(outside), str(escape_link)):
+        with pytest.raises(ValueError):
+            invoke_mcp_tool(
+                "screen_catalog",
+                {"catalog_path": bad_path, "hours": 1.0},
+                allowed_root=allowed,
+            )
+
+    # Input caps and 3x3 covariance validation
+    with pytest.raises(ValidationError):
+        invoke_mcp_tool("screen_catalog", {"catalog_path": str(inside), "threshold_km": 600.0})
+    with pytest.raises(ValidationError):
+        invoke_mcp_tool("track_cdms", {"cdm_texts": ["x"] * 51})
+    with pytest.raises(ValidationError):
+        invoke_mcp_tool(
+            "compute_pc",
+            {
+                "rel_pos_km": [0.1, 0.0, 0.0],
+                "rel_vel_kms": [0.0, -14.0, 0.0],
+                "combined_cov_km2": [[1.0, 0.0], [0.0, 1.0]],
+            },
+        )
+    with pytest.raises(ValidationError):
+        invoke_mcp_tool(
+            "plan_cam",
+            {
+                "rel_pos_ric_km": [0.1, 0.0, 0.0],
+                "rel_vel_ric_kms": [0.0, -14.0, 0.0],
+                "combined_cov_ric_km2": [[1.0, 0.0], [0.0, 1.0]],
+                "tca_utc": "2026-12-25T12:00:00Z",
+            },
+        )
+
+    # Verify create_mcp_server registers explicit typed tool signatures (not opaque `arguments`)
+    registered: dict[str, Any] = {}
+
+    class _FakeFastMCP:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def tool(self, *, name: str, description: str) -> Any:
+            def _dec(fn: Any) -> Any:
+                registered[name] = fn
+                return fn
+
+            return _dec
+
+    real_import = importlib.import_module
+
+    def _fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "mcp.server.fastmcp":
+            return SimpleNamespace(FastMCP=_FakeFastMCP)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    create_mcp_server(allowed_root=allowed)
+    assert set(registered) == {
+        "screen_catalog",
+        "compute_pc",
+        "track_cdms",
+        "plan_cam",
+        "predict_pass",
+    }
+    for fn in registered.values():
+        params = list(inspect.signature(fn).parameters)
+        assert "arguments" not in params
+    assert "catalog_path" in inspect.signature(registered["screen_catalog"]).parameters
+    assert "combined_cov_km2" in inspect.signature(registered["compute_pc"]).parameters
+
+
+def test_widget_xss_escaping_inline_script_and_cleanup() -> None:
+    spec = RicBPlaneWidgetSpec(
+        title='<script>alert("xss")</script>',
+        rel_pos_ric_m=(30.0, 0.0, 50.0),
+        sigma_rtn_m=(60.0, 200.0, 60.0),
+        hbr_m=20.0,
+        pc=None,
+    )
+    rendered = spec.to_html()
+    assert '<script>alert("xss")</script>' not in rendered
+    assert "&lt;script&gt;alert(" in rendered
+    assert "<script>" in rendered
+    assert "Pc=N/A" in rendered
+    assert spec._repr_html_() == rendered
+    assert "removeEventListener" in RIC_BPLANE_ESM

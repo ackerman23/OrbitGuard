@@ -10,15 +10,19 @@ Solves operator alert fatigue across 7-day conjunction lifetimes (OG-51 / REQ-34
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import math
 import smtplib
+import socket
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
-from typing import ClassVar, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -36,6 +40,7 @@ TrendClassification = Literal[
 ]
 
 _TIER_RANK: dict[RiskTier, int] = {"GREEN": 0, "AMBER": 1, "RED": 2}
+logger = logging.getLogger(__name__)
 
 
 def _norm_utc(value: datetime) -> datetime:
@@ -297,6 +302,13 @@ class EventTracker:
         self.tca_tolerance_s = float(tca_tolerance_s)
         self.bucket_seconds = float(bucket_seconds)
         self._events: dict[str, ConjunctionEvent] = {}
+        self._pair_index: dict[tuple[str, str], list[str]] = {}
+
+    def _index_event(self, event: ConjunctionEvent) -> None:
+        pair = _canonical_pair(event.OBJECT1_DESIGNATOR, event.OBJECT2_DESIGNATOR)
+        bucket = self._pair_index.setdefault(pair, [])
+        if event.CONJUNCTION_EVENT_ID not in bucket:
+            bucket.append(event.CONJUNCTION_EVENT_ID)
 
     def _find_matching_event_id(
         self,
@@ -305,12 +317,14 @@ class EventTracker:
         tca: datetime,
     ) -> str | None:
         pair = _canonical_pair(obj1_id, obj2_id)
+        candidate_ids = self._pair_index.get(pair)
+        if not candidate_ids:
+            return None
         tca_utc = _norm_utc(tca)
         best_id: str | None = None
         best_dt = float("inf")
-        for event_id, ev in self._events.items():
-            if _canonical_pair(ev.OBJECT1_DESIGNATOR, ev.OBJECT2_DESIGNATOR) != pair:
-                continue
+        for event_id in candidate_ids:
+            ev = self._events[event_id]
             dt = abs((tca_utc - ev.LATEST_TCA).total_seconds())
             if dt <= self.tca_tolerance_s and dt < best_dt:
                 best_dt = dt
@@ -383,6 +397,7 @@ class EventTracker:
             TREND=_compute_trend(recomputed),
         )
         self._events[event_id] = event
+        self._index_event(event)
         return event
 
     def ingest_cdm(self, cdm: CDMMessage, *, hbr_m: float = 20.0) -> ConjunctionEvent:
@@ -512,6 +527,7 @@ class EventTracker:
         for item in items:
             ev = ConjunctionEvent.model_validate(item)
             tracker._events[ev.CONJUNCTION_EVENT_ID] = ev
+            tracker._index_event(ev)
         return tracker
 
 
@@ -575,6 +591,7 @@ class AlertDecision(BaseModel):
     PREVIOUS_TIER: RiskTier | None = None
     NEW_TIER: RiskTier
     NOTIFICATION: AlertNotification | None = None
+    DELIVERY_ERRORS: list[str] = Field(default_factory=list)
 
 
 class AlertStateStore:
@@ -607,14 +624,14 @@ class AlertStateStore:
         return cls({k: AlertRecord.model_validate(v) for k, v in raw.items()})
 
 
-def evaluate_alert(
+def _evaluate_alert_pending(
     event: ConjunctionEvent,
     *,
     policy: AlertPolicy | None = None,
     state_store: AlertStateStore | None = None,
     now_utc: datetime | None = None,
-) -> AlertDecision:
-    """Decide whether an event should trigger an alert without re-alerting on steady refreshes."""
+) -> tuple[AlertDecision, AlertRecord | None]:
+    """Compute an AlertDecision and optional pending AlertRecord without mutating state_store."""
     pol = policy or AlertPolicy()
     store = state_store if state_store is not None else AlertStateStore()
     now = _norm_utc(now_utc) if now_utc is not None else datetime.now(UTC)
@@ -658,6 +675,7 @@ def evaluate_alert(
         reason = f"PC_SURGE_{latest.COLLISION_PROBABILITY / prev.LAST_PC:.1f}X"
 
     notification: AlertNotification | None = None
+    pending_record: AlertRecord | None = None
     if should_alert:
         notification = AlertNotification(
             CONJUNCTION_EVENT_ID=event.CONJUNCTION_EVENT_ID,
@@ -675,30 +693,26 @@ def evaluate_alert(
             TREND_SUMMARY=event.TREND.SUMMARY,
             GENERATED_UTC=now,
         )
-        store.put(
-            AlertRecord(
-                CONJUNCTION_EVENT_ID=event.CONJUNCTION_EVENT_ID,
-                LAST_TIER=effective_tier,
-                LAST_PC=latest.COLLISION_PROBABILITY,
-                LAST_MISS_M=latest.MISS_DISTANCE_M,
-                LAST_ALERTED_UTC=now,
-                ALERT_COUNT=(prev.ALERT_COUNT + 1) if prev is not None else 1,
-            )
+        pending_record = AlertRecord(
+            CONJUNCTION_EVENT_ID=event.CONJUNCTION_EVENT_ID,
+            LAST_TIER=effective_tier,
+            LAST_PC=latest.COLLISION_PROBABILITY,
+            LAST_MISS_M=latest.MISS_DISTANCE_M,
+            LAST_ALERTED_UTC=now,
+            ALERT_COUNT=(prev.ALERT_COUNT + 1) if prev is not None else 1,
         )
     elif prev is not None and effective_tier != prev.LAST_TIER:
         # Track silent de-escalation so a later re-escalation alerts cleanly
-        store.put(
-            AlertRecord(
-                CONJUNCTION_EVENT_ID=event.CONJUNCTION_EVENT_ID,
-                LAST_TIER=effective_tier,
-                LAST_PC=latest.COLLISION_PROBABILITY,
-                LAST_MISS_M=latest.MISS_DISTANCE_M,
-                LAST_ALERTED_UTC=prev.LAST_ALERTED_UTC,
-                ALERT_COUNT=prev.ALERT_COUNT,
-            )
+        pending_record = AlertRecord(
+            CONJUNCTION_EVENT_ID=event.CONJUNCTION_EVENT_ID,
+            LAST_TIER=effective_tier,
+            LAST_PC=latest.COLLISION_PROBABILITY,
+            LAST_MISS_M=latest.MISS_DISTANCE_M,
+            LAST_ALERTED_UTC=prev.LAST_ALERTED_UTC,
+            ALERT_COUNT=prev.ALERT_COUNT,
         )
 
-    return AlertDecision(
+    decision = AlertDecision(
         CONJUNCTION_EVENT_ID=event.CONJUNCTION_EVENT_ID,
         SHOULD_ALERT=should_alert,
         REASON=reason,
@@ -706,6 +720,28 @@ def evaluate_alert(
         NEW_TIER=effective_tier,
         NOTIFICATION=notification,
     )
+    return decision, pending_record
+
+
+def evaluate_alert(
+    event: ConjunctionEvent,
+    *,
+    policy: AlertPolicy | None = None,
+    state_store: AlertStateStore | None = None,
+    now_utc: datetime | None = None,
+    commit: bool = True,
+) -> AlertDecision:
+    """Decide whether an event should trigger an alert without re-alerting on steady refreshes."""
+    store = state_store if state_store is not None else AlertStateStore()
+    decision, pending_record = _evaluate_alert_pending(
+        event,
+        policy=policy,
+        state_store=store,
+        now_utc=now_utc,
+    )
+    if commit and pending_record is not None:
+        store.put(pending_record)
+    return decision
 
 
 class AlertSink(Protocol):
@@ -724,10 +760,69 @@ class MemoryAlertSink:
         self.sent.append(alert)
 
 
-def _post_json(url: str, payload: dict[str, object], *, timeout_s: float = 10.0) -> None:
-    if not url.startswith(("https://", "http://")):
-        msg = f"Unsupported webhook URL scheme: {url!r}"
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects to prevent SSRF bypasses via 3xx responses."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ValueError(f"HTTP redirects are not allowed for webhook requests (HTTP {code})")
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_disallowed_ip(ip.ipv4_mapped)
+    return bool(
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_webhook_url(url: str, *, allow_http: bool = False) -> None:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme != "https" and not (allow_http and scheme == "http"):
+        msg = f"Unsupported webhook URL scheme: {url!r} (https:// required)"
         raise ValueError(msg)
+    host = parsed.hostname
+    if not host:
+        msg = f"Webhook URL must include a hostname: {url!r}"
+        raise ValueError(msg)
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        msg = f"Failed to resolve webhook hostname {host!r}: {exc}"
+        raise ValueError(msg) from exc
+    if not addr_infos:
+        msg = f"Could not resolve webhook hostname: {host!r}"
+        raise ValueError(msg)
+    for info in addr_infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        ip = ipaddress.ip_address(raw_ip)
+        if _is_disallowed_ip(ip):
+            msg = f"Refusing webhook request to disallowed IP address: {ip}"
+            raise ValueError(msg)
+
+
+def _post_json(
+    url: str,
+    payload: dict[str, object],
+    *,
+    timeout_s: float = 10.0,
+    allow_http: bool = False,
+) -> None:
+    _validate_webhook_url(url, allow_http=allow_http)
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -735,10 +830,9 @@ def _post_json(url: str, payload: dict[str, object], *, timeout_s: float = 10.0)
         headers={"Content-Type": "application/json", "User-Agent": "OrbitGuard-Alerts/1.1"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        if resp.status >= 400:
-            msg = f"Alert webhook returned HTTP {resp.status}"
-            raise RuntimeError(msg)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(req, timeout=timeout_s):
+        pass
 
 
 def _format_alert_headline(alert: AlertNotification) -> str:
@@ -884,11 +978,12 @@ class EmailSMTPSink:
 
     def build_message(self, alert: AlertNotification) -> EmailMessage:
         msg = EmailMessage()
-        msg["Subject"] = _format_alert_headline(alert)
+        headline = _format_alert_headline(alert)
+        msg["Subject"] = headline.replace("\r", " ").replace("\n", " ")
         msg["From"] = self.sender
         msg["To"] = ", ".join(self.recipients)
         msg.set_content(
-            f"{_format_alert_headline(alert)}\n\n"
+            f"{headline}\n\n"
             f"Trend: {alert.TREND_SUMMARY}\n"
             f"Payload:\n{alert.model_dump_json(indent=2)}\n"
         )
@@ -912,13 +1007,46 @@ def dispatch_alerts(
     state_store: AlertStateStore | None = None,
     now_utc: datetime | None = None,
 ) -> list[AlertDecision]:
-    """Evaluate all events and deliver only deduplicated alerts to every configured sink."""
+    """Evaluate all events and deliver only deduplicated alerts to every configured sink.
+
+    State is committed only after at least one sink succeeds (or when ``sinks`` is empty
+    for dry-run evaluation). Per-sink exceptions are logged and isolated so remaining
+    sinks and events continue processing, and failed deliveries remain eligible for retry.
+    """
     store = state_store if state_store is not None else AlertStateStore()
     decisions: list[AlertDecision] = []
     for event in events:
-        decision = evaluate_alert(event, policy=policy, state_store=store, now_utc=now_utc)
-        decisions.append(decision)
+        decision, pending_record = _evaluate_alert_pending(
+            event,
+            policy=policy,
+            state_store=store,
+            now_utc=now_utc,
+        )
         if decision.SHOULD_ALERT and decision.NOTIFICATION is not None:
-            for sink in sinks:
-                sink.send(decision.NOTIFICATION)
+            if not sinks:
+                if pending_record is not None:
+                    store.put(pending_record)
+            else:
+                succeeded = 0
+                errors: list[str] = []
+                for sink in sinks:
+                    try:
+                        sink.send(decision.NOTIFICATION)
+                        succeeded += 1
+                    except Exception as exc:
+                        sink_name = type(sink).__name__
+                        logger.error(
+                            "Alert sink %s failed for event %s: %s",
+                            sink_name,
+                            decision.CONJUNCTION_EVENT_ID,
+                            exc,
+                        )
+                        errors.append(f"{sink_name}: {exc}")
+                if errors:
+                    decision = decision.model_copy(update={"DELIVERY_ERRORS": errors})
+                if succeeded > 0 and pending_record is not None:
+                    store.put(pending_record)
+        elif pending_record is not None:
+            store.put(pending_record)
+        decisions.append(decision)
     return decisions

@@ -459,7 +459,10 @@ def screen(
         Path | None,
         typer.Option(
             "--watchlist",
-            help="Path to a .txt or .yaml file of NORAD IDs for 1-to-many fleet screening.",
+            help=(
+                "Path to a .txt, .csv, .json, or .yaml/.yml file of NORAD IDs for "
+                "1-to-many fleet screening."
+            ),
         ),
     ] = None,
     previous_snapshot: Annotated[
@@ -757,7 +760,7 @@ def plot(
         typer.Option(
             "--snapshot",
             "-s",
-            help="Optional local snapshot/OMM file to propagate exact SGP4 trajectories.",
+            help="Optional local snapshot/OMM file to propagate SGP4 trajectories.",
         ),
     ] = None,
     frame: Annotated[
@@ -1028,6 +1031,13 @@ def track_cdms_command(
         str | None,
         typer.Option("--discord-url", help="Optional Discord Webhook URL for alerts."),
     ] = None,
+    skip_invalid: Annotated[
+        bool,
+        typer.Option(
+            "--skip-invalid",
+            help="Skip malformed CDM files with a warning instead of aborting the batch.",
+        ),
+    ] = False,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
@@ -1061,7 +1071,7 @@ def track_cdms_command(
                 sorted(
                     f
                     for f in p.iterdir()
-                    if f.is_file() and f.suffix.lower() in {".cdm", ".kvn", ".xml", ".txt"}
+                    if f.is_file() and f.suffix.lower() in {".cdm", ".kvn", ".xml"}
                 )
             )
         elif p.is_file():
@@ -1079,8 +1089,15 @@ def track_cdms_command(
         try:
             cdms.append(parse_cdm_text(fp.read_text(encoding="utf-8")))
         except (OSError, CCSDSParseError, CCSDSValidationError, ValueError) as exc:
+            if skip_invalid:
+                typer.echo(f"Warning: skipping invalid CDM {fp}: {exc}", err=True)
+                continue
             typer.echo(f"Error parsing CDM {fp}: {exc}", err=True)
             raise typer.Exit(code=1) from exc
+
+    if not cdms:
+        typer.echo("Error: no valid CDM files could be parsed.", err=True)
+        raise typer.Exit(code=1)
 
     tracker = EventTracker(tca_tolerance_s=tca_tol_s)
     events = tracker.ingest_cdms(cdms, hbr_m=hbr_m)
@@ -1162,6 +1179,13 @@ def cam_command(
             "--out-json", help="Optional path to write SHA-256 signed CAM audit briefing."
         ),
     ] = None,
+    no_verify_checksum: Annotated[
+        bool,
+        typer.Option(
+            "--no-verify-checksum",
+            help="Skip SHA-256 verification when loading --catalog.",
+        ),
+    ] = False,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Enable INFO-level logging."),
@@ -1180,23 +1204,42 @@ def cam_command(
     from orbitguard.events import conjunction_event_id
     from orbitguard.maneuver import (
         CamConstraints,
-        SecondaryEncounterWarning,
         evaluate_should_i_burn,
-        optimize_cam,
         rescreen_post_burn_catalog,
         state_to_kepler_planar,
     )
 
     _apply_subcommand_verbosity(verbose=verbose, debug=debug)
+
+    if not (0.0 < pc_req < 1.0):
+        typer.echo("Error: --pc-req must be strictly between 0 and 1.", err=True)
+        raise typer.Exit(code=2)
+    if lead_orbits <= 0.0 or hbr_m <= 0.0 or max_dv_ms <= 0.0 or rescreen_hours <= 0.0:
+        typer.echo(
+            "Error: --lead-orbits, --hbr-m, --max-dv-ms, and --rescreen-hours must be > 0.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
     try:
         cdm = parse_cdm_text(cdm_path.read_text(encoding="utf-8"))
     except (OSError, CCSDSParseError, CCSDSValidationError, ValueError) as exc:
         typer.echo(f"Error parsing CDM {cdm_path}: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    a_km, ecc, nu_tca, n_rad_s = state_to_kepler_planar(
-        cdm.OBJECT1.POSITION_KM, cdm.OBJECT1.VELOCITY_KMS
-    )
+    try:
+        a_km, ecc, nu_tca, n_rad_s = state_to_kepler_planar(
+            cdm.OBJECT1.POSITION_KM, cdm.OBJECT1.VELOCITY_KMS
+        )
+        constraints = CamConstraints(
+            pc_req=pc_req,
+            max_dv_ms=max_dv_ms,
+            in_track_only=in_track_only,
+        )
+    except (ValueError, ValidationError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
     period_s = 2.0 * math.pi / n_rad_s
     lead_s = max(60.0, lead_orbits * period_s)
 
@@ -1206,62 +1249,102 @@ def cam_command(
     rel_pos_km = tuple(v * 1e-3 for v in cdm.RELATIVE_POSITION_RTN_M)
     rel_vel_kms = tuple(v * 1e-3 for v in cdm.RELATIVE_VELOCITY_RTN_MS)
 
-    constraints = CamConstraints(
-        pc_req=pc_req,
-        max_dv_ms=max_dv_ms,
-        in_track_only=in_track_only,
-    )
     event_id = conjunction_event_id(
         cdm.OBJECT1.OBJECT_DESIGNATOR, cdm.OBJECT2.OBJECT_DESIGNATOR, cdm.TCA
     )
 
-    sec_warnings: list[SecondaryEncounterWarning] = []
-    if catalog is not None:
-        opt_pre = optimize_cam(
+    try:
+        briefing = evaluate_should_i_burn(
             rel_pos_km,
             rel_vel_kms,
             cov_km2,
+            tca_utc=cdm.TCA,
             lead_times_s=(lead_s,),
             a_km=a_km,
             ecc=ecc,
             nu_tca_rad=nu_tca,
             hbr_km=hbr_m * 1e-3,
-            tca_utc=cdm.TCA,
             constraints=constraints,
+            event_id=event_id,
         )
-        loaded = load_snapshot(catalog, verify_checksum=False)
-        id_to_idx = {r.NORAD_CAT_ID: i for i, r in enumerate(loaded.records)}
-        p_idx = id_to_idx.get(cdm.OBJECT1.OBJECT_DESIGNATOR)
-        s_idx = id_to_idx.get(cdm.OBJECT2.OBJECT_DESIGNATOR)
-        if p_idx is not None and opt_pre.feasible and opt_pre.evaluation.total_dv_ms > 0.0:
-            prop = SGP4Propagator.from_omm_records(loaded.records)
-            sec_warnings = rescreen_post_burn_catalog(
-                prop,
-                primary_index=p_idx,
-                burns=opt_pre.evaluation.burns,
-                tca_utc=cdm.TCA,
-                window_end_utc=cdm.TCA + timedelta(hours=rescreen_hours),
-                a_km=a_km,
-                ecc=ecc,
-                nu_tca_rad=nu_tca,
-                records=loaded.records,
-                ignore_secondary_index=s_idx,
-            )
+    except (ValueError, ValidationError) as exc:
+        typer.echo(f"Error optimizing CAM: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
 
-    briefing = evaluate_should_i_burn(
-        rel_pos_km,
-        rel_vel_kms,
-        cov_km2,
-        tca_utc=cdm.TCA,
-        lead_times_s=(lead_s,),
-        a_km=a_km,
-        ecc=ecc,
-        nu_tca_rad=nu_tca,
-        hbr_km=hbr_m * 1e-3,
-        constraints=constraints,
-        secondary_warnings=sec_warnings,
-        event_id=event_id,
-    )
+    if catalog is not None:
+        try:
+            loaded = load_snapshot(
+                catalog,
+                ref_time=cdm.TCA,
+                verify_checksum=not no_verify_checksum,
+            )
+        except (CatalogFetchError, SnapshotLoadError, OSError) as exc:
+            typer.echo(f"Error loading catalog {catalog}: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+
+        id_to_idx = {
+            (r.NORAD_CAT_ID.strip().lstrip("0") or "0"): i for i, r in enumerate(loaded.records)
+        }
+        obj1_norm = cdm.OBJECT1.OBJECT_DESIGNATOR.strip().lstrip("0") or "0"
+        obj2_norm = cdm.OBJECT2.OBJECT_DESIGNATOR.strip().lstrip("0") or "0"
+        p_idx = id_to_idx.get(obj1_norm)
+        s_idx = id_to_idx.get(obj2_norm)
+        if p_idx is None:
+            typer.echo(
+                f"Error: OBJECT1 NORAD ID {cdm.OBJECT1.OBJECT_DESIGNATOR!r} "
+                f"(normalized {obj1_norm!r}) not found in catalog {catalog}; "
+                "cannot perform secondary re-screening.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+        opt = briefing.OPTIMIZATION
+        if opt.feasible and opt.evaluation.total_dv_ms > 0.0:
+            try:
+                prop = SGP4Propagator.from_omm_records(loaded.records)
+                sec_warnings = rescreen_post_burn_catalog(
+                    prop,
+                    primary_index=p_idx,
+                    burns=opt.evaluation.burns,
+                    tca_utc=cdm.TCA,
+                    window_end_utc=cdm.TCA + timedelta(hours=rescreen_hours),
+                    a_km=a_km,
+                    ecc=ecc,
+                    nu_tca_rad=nu_tca,
+                    records=loaded.records,
+                    ignore_secondary_index=s_idx,
+                )
+            except (ValueError, ValidationError) as exc:
+                typer.echo(f"Error during post-burn secondary re-screening: {exc}", err=True)
+                raise typer.Exit(code=1) from exc
+
+            if sec_warnings:
+                worst = min(sec_warnings, key=lambda w: w.miss_distance_km)
+                rationale = (
+                    f"Proposed {opt.evaluation.total_dv_ms:.3f} m/s burn creates "
+                    f"{len(sec_warnings)} secondary encounter(s), closest "
+                    f"{worst.miss_distance_km:.2f} km vs {worst.secondary_name} "
+                    f"({worst.secondary_designator}). Re-plan lead time or axis."
+                )
+                updated = briefing.model_copy(
+                    update={
+                        "DECISION": "HOLD_SECONDARY_CONFLICT",
+                        "RATIONALE": rationale,
+                        "SECONDARY_WARNINGS": sec_warnings,
+                        "BRIEFING_SHA256": "",
+                    }
+                )
+                canonical = json.dumps(
+                    updated.model_dump(mode="json", exclude={"BRIEFING_SHA256"}),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                briefing = updated.model_copy(
+                    update={"BRIEFING_SHA256": hashlib.sha256(canonical).hexdigest()}
+                )
 
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)

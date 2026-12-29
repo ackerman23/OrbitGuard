@@ -6,7 +6,37 @@ from pathlib import Path
 import orbitguard
 
 SRC_DIR = Path(__file__).resolve().parents[2] / "src" / "orbitguard"
-FORBIDDEN_CORE_IMPORTS = {"requests", "requests_cache", "plotly", "typer", "pandas"}
+FORBIDDEN_CORE_IMPORTS = {
+    "requests",
+    "requests_cache",
+    "plotly",
+    "typer",
+    "pandas",
+    "polars",
+    "pyarrow",
+    "duckdb",
+    "psycopg",
+    "mcp",
+    "anywidget",
+    "traitlets",
+    "fastapi",
+    "uvicorn",
+}
+CORE_ISOLATED_MODULES = (
+    "frames.py",
+    "ccsds.py",
+    "propagator.py",
+    "screening.py",
+    "risk.py",
+    "maneuver.py",
+    "numerical.py",
+    "ephemeris.py",
+    "models.py",
+    "events.py",
+    "archive.py",
+    "mcp_server.py",
+    "widget.py",
+)
 
 
 def _imported_top_level_modules(file_path: Path) -> set[str]:
@@ -27,11 +57,9 @@ def test_package_version() -> None:
 
 
 def test_core_modules_have_no_io_or_ui_imports() -> None:
-    for module_name in ("frames.py", "ccsds.py", "propagator.py", "screening.py", "risk.py"):
+    for module_name in CORE_ISOLATED_MODULES:
         imports = _imported_top_level_modules(SRC_DIR / module_name)
         overlap = imports & FORBIDDEN_CORE_IMPORTS
         assert not overlap, f"{module_name} must not import {sorted(overlap)}"
-    assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "frames.py")
-    assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "ccsds.py")
-    assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "screening.py")
-    assert "sgp4" not in _imported_top_level_modules(SRC_DIR / "risk.py")
+    for module_name in ("frames.py", "ccsds.py", "screening.py", "risk.py", "events.py"):
+        assert "sgp4" not in _imported_top_level_modules(SRC_DIR / module_name)

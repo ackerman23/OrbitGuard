@@ -78,8 +78,12 @@ runs:
       run: |
         set -euo pipefail
         mkdir -p "${OG_OUT_DIR}/snapshots" "${OG_OUT_DIR}/archive"
-        orbitguard fetch --group "${OG_GROUP}" --out-dir "${OG_OUT_DIR}/snapshots"
-        LATEST_SNAP=$(ls -1dt "${OG_OUT_DIR}/snapshots"/* | head -n 1)
+        orbitguard fetch --group "${OG_GROUP}" --output-dir "${OG_OUT_DIR}/snapshots"
+        LATEST_SNAP="$(python -c 'import sys; from pathlib import Path; snaps = sorted((p for p in Path(sys.argv[1]).iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True); print(snaps[0] if snaps else "")' "${OG_OUT_DIR}/snapshots")"
+        if [[ -z "${LATEST_SNAP}" ]]; then
+          echo "Error: no snapshot directory found in ${OG_OUT_DIR}/snapshots" >&2
+          exit 1
+        fi
 
         SCREEN_ARGS=(
           --snapshot "${LATEST_SNAP}"
@@ -115,11 +119,16 @@ runs:
 
         out_dir = Path(os.environ["OG_OUT_DIR"])
         report = load_json_report(out_dir / "report.json")
-        tracker = EventTracker()
+        tracker_path = out_dir / "tracker_state.json"
+        if tracker_path.exists():
+            tracker = EventTracker.from_json(tracker_path.read_text(encoding="utf-8"))
+        else:
+            tracker = EventTracker()
         ev_ids = []
         for cand in report.CANDIDATES:
             ev = tracker.ingest_candidate(cand, creation_date=report.SUMMARY.CREATION_DATE)
             ev_ids.append(ev.CONJUNCTION_EVENT_ID)
+        tracker_path.write_text(tracker.to_json(), encoding="utf-8")
 
         archive = ParquetArchive(out_dir / "archive", allow_jsonl_fallback=True)
         archive.write_candidates(
@@ -141,5 +150,7 @@ runs:
         print(f"Archived {len(report.CANDIDATES)} candidates; evaluated {len(decisions)} events.")
         PY
 
-        echo "report_json=${OG_OUT_DIR}/report.json" >> "$GITHUB_OUTPUT"
-        echo "archive_dir=${OG_OUT_DIR}/archive" >> "$GITHUB_OUTPUT"
+        SAFE_OUT_DIR="${OG_OUT_DIR//$'\r'/}"
+        SAFE_OUT_DIR="${SAFE_OUT_DIR//$'\n'/}"
+        printf 'report_json=%s/report.json\n' "${SAFE_OUT_DIR}" >> "$GITHUB_OUTPUT"
+        printf 'archive_dir=%s/archive\n' "${SAFE_OUT_DIR}" >> "$GITHUB_OUTPUT"

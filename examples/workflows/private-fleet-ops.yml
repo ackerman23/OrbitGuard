@@ -13,15 +13,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore deduplicated alert state
+      - name: Restore deduplicated alert and event-tracker state
         uses: actions/cache@v4
         with:
-          path: out/orbitguard/alert_state.json
-          key: orbitguard-alert-state-${{ github.run_id }}
-          restore-keys: orbitguard-alert-state-
+          path: |
+            out/orbitguard/alert_state.json
+            out/orbitguard/tracker_state.json
+          key: orbitguard-ops-state-${{ github.run_id }}
+          restore-keys: orbitguard-ops-state-
 
       - name: Run OrbitGuard locally (zero third-party cloud upload)
-        uses: ackerman23/OrbitGuard@main
+        # Pin to an immutable release tag (e.g. @v1.1.0) or full commit SHA in production.
+        uses: ackerman23/OrbitGuard@v1.1.0
         with:
           watchlist: fleet/watchlist.txt
           ephemeris: fleet/latest.oem

@@ -21,7 +21,7 @@ If you write a naive SGP4 screener that checks pairwise distances every 60 secon
 ORBITGUARD fixes that with a straightforward three-stage pipeline in TEME (locked to `WGS72` gravity constants):
 
 1. **Stage 0 — Hoots Apogee/Perigee Shell Filter:** Computes perigee and apogee radii from mean motion and eccentricity and drops any pair whose altitude shells cannot get within the threshold plus a 50 km perturbation margin. That alone clears out 60–90% of pairs in under a millisecond.
-2. **Stage 1 — Vectorized SGP4 + Per-Epoch `cKDTree`:** Propagates the whole catalog once onto a coarse grid (default 30 s) using compiled C++ `SatrecArray`, masks any non-zero SGP4 error codes (`e != 0`), and queries `scipy.spatial.cKDTree` at each epoch with a conservative non-skipping radius:
+2. **Stage 1 — Vectorized SGP4 + Per-Epoch 3D Spatial-Hash Broad-Phase:** Propagates the whole catalog once onto a coarse grid (default 30 s) using compiled C++ `SatrecArray` (or the optional Rust `rayon` backend), masks any non-zero SGP4 error codes (`e != 0`), and queries an exact 3D integer spatial hash (cell size `R_coarse`) at each epoch with a conservative non-skipping radius:
    $$R_{\text{coarse}} = D_{\text{thresh}} + v_{\text{rel,max}}\frac{\Delta t}{2} + \delta_{\text{curv}}$$
    At 30 s in LEO, that gives `R_coarse = 260 km`. It never allocates giant 4D `(N, N, T, 3)` distance arrays, and for large catalogs it can chunk time windows (e.g., 24 hours at a time) so peak RAM stays well below 512 MiB even for 1,000 satellites over 7 days.
 3. **Stage 2 — Range-Rate Root-Finding & RIC Frame:** For every bracketed encounter, it solves $\mathbf{r}_{\text{rel}}(t) \cdot \mathbf{v}_{\text{rel}}(t) = 0$ directly on live propagator states with `scipy.optimize.brentq` (`xtol = 1e-4 s`, safely above `python-sgp4`'s ~20.1 µs split-JD floor), falling back to bounded `minimize_scalar` when a bracket doesn't change sign. It also checks window edges, merges duplicate hits at grid boundaries without collapsing separate orbits, and projects the miss vector into the primary satellite's **RIC** (Radial, In-track, Cross-track) frame.
@@ -87,7 +87,7 @@ orbitguard plot \
 Here is what that produces:
 
 ```text
-ORBITGUARD 1.0.0 — NON_OPERATIONAL_SCREENING_CANDIDATE
+ORBITGUARD 1.1.0 — NON_OPERATIONAL_SCREENING_CANDIDATE
 Window:       2026-12-10T12:00:00+00:00 -> 2026-12-10T18:00:00+00:00 (dt=30 s, thresh=5 km, R_coarse=260 km)
 Catalog:      30 objects, 721 epochs, 435 pairs
 Hoots filter: 339 pruned (77.9%), 96 surviving
@@ -183,10 +183,10 @@ I didn't want to just assume the numbers looked right, so the test suite verifie
 
 ## Project Structure & Design Choices
 
-The package is intentionally flat (9 modules, one-way dependency graph):
+The package is intentionally flat (22 modules, one-way dependency graph):
 
 ```text
-models.py  <--  catalog.py, ephemeris.py, propagator.py, risk.py  <--  screening.py  <--  reporting.py  <--  plotting.py  <--  cli.py
+models.py  <--  {_native.py, frames.py, ccsds.py, catalog.py, ephemeris.py, propagator.py, numerical.py, risk.py}  <--  {screening.py, events.py, maneuver.py, intelligence.py}  <--  reporting.py  <--  {plotting.py, connectors.py, api.py, archive.py, mcp_server.py, widget.py, server.py, cli.py}
 ```
 
 A few choices I kept strict throughout:
@@ -209,18 +209,21 @@ The `web/` app (Vite, React, Three.js, `satellite.js`) renders the live catalog 
 
 ## Roadmap
 
-Work is tracked across Milestones `M0`–`M12` ([Issues](https://github.com/ackerman23/OrbitGuard/issues)):
+Work is tracked across Milestones `M0`–`M15` ([Issues](https://github.com/ackerman23/OrbitGuard/issues)):
 
 - **v1.0 Core Python Engine (`M0`–`M5`, shipped):** Setup & CI → synthetic 2-sat prototype → CelesTrak OMM & Vallado-verified SGP4 → multi-satellite screening & CLI → laptop benchmarks, Plotly HTML reports & SOCRATES reconciliation → [`v1.0.0` release](https://github.com/ackerman23/OrbitGuard/releases/tag/v1.0.0).
-- **v1.1 Live 3D Orbital Observatory (`M6`, `#49`–`#50`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages.
-- **v1.5 High-Accuracy Ephemerides (`M7`, `#41`–`#43`, shipped):** GP freshness grading, empirical drift bands, snapshot maneuver-jump detection (`--previous-snapshot`), CCSDS OEM/OCM parser, `EphemerisPropagator`, `CompositePropagator`, and CLI `--ephemeris` mode.
-- **v2.0 Collision Probability (`M8`, `#44`–`#45`, shipped):** Pure-Python 2D B-plane collision probability ($P_c$ + unbounded Alfano $P_{c,\max}$) in `risk.py`, validated offline against NASA CARA / Alfano benchmark regimes and surfaced across JSON/CSV, Plotly HTML, and the 3D web inspector.
-- **v2.1 Observatory Visuals & 10k+ Scale (`M9`, `#54`–`#56`, shipped):** NASA Black Marble night city lights, 1-orbit ground tracks & horizon coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, 17k+ active regime shards with density slider & constellation filters, WebP textures, baked skydome, and 2-hour live refresh.
-- **PyPI Packaging (`M10`, `#57`, shipped):** Pure-Python wheel/sdist checks and automated OIDC Trusted Publishing workflow for `pip install orbitguard`.
-- **v2.2 Ground Visibility, Satellite Dossier & Sky Analytics (`M11`, `#66`–`#68`, shipped):** City/ground-station pass predictor (AOS/MAX/LOS, visibility, Doppler, CSV/iCal), on-demand Satellite Dossier (SATCAT + mission metadata), altitude congestion histogram, and re-entry watchlist.
-- **v2.3 Professional Conjunction Ops & Fleet Tools (`M12`, `#69`–`#71`, shipped):** Client-side CCSDS CDM drag-and-drop inspector, impulsive $\Delta v$ maneuver trade-space calculator, and 1-to-many custom fleet screening.
+- **v1.1 Live 3D Orbital Observatory (`M6`, shipped):** Static `web/` frontend (Three.js + Web Worker `satellite.js` 60 FPS orbits, clickable conjunction replay, RIC + `d(t)` scrubber, ECEF/ECI toggle, in-browser TLE screening) deployed to GitHub Pages.
+- **v1.5 High-Accuracy Ephemerides (`M7`, shipped):** GP freshness grading, empirical drift bands, snapshot maneuver-jump detection (`--previous-snapshot`), CCSDS OEM/OCM parser, `EphemerisPropagator`, `CompositePropagator`, and CLI `--ephemeris` mode.
+- **v2.0 Collision Probability (`M8`, shipped):** Pure-Python 2D B-plane collision probability ($P_c$ + unbounded Alfano $P_{c,\max}$) in `risk.py`, validated offline against NASA CARA / Alfano benchmark regimes and surfaced across JSON/CSV, Plotly HTML, and the 3D web inspector.
+- **v2.1 Observatory Visuals & 10k+ Scale (`M9`, shipped):** NASA Black Marble night city lights, 1-orbit ground tracks & horizon coverage cones, 3D RIC B-plane / GP-vs-OEM overlay, 17k+ active regime shards with density slider & constellation filters, WebP textures, baked skydome, and 2-hour live refresh.
+- **PyPI Packaging (`M10`, shipped):** Pure-Python wheel/sdist checks and automated OIDC Trusted Publishing workflow for `pip install orbitguard`.
+- **v2.2 Ground Visibility, Satellite Dossier & Sky Analytics (`M11`, shipped):** City/ground-station pass predictor (AOS/MAX/LOS, visibility, Doppler, CSV/iCal), on-demand Satellite Dossier (SATCAT + mission metadata), altitude congestion histogram, and re-entry watchlist.
+- **v2.3 Professional Conjunction Ops & Fleet Tools (`M12`, shipped):** Client-side CCSDS CDM drag-and-drop inspector, impulsive $\Delta v$ maneuver trade-space calculator, and 1-to-many custom fleet screening.
+- **Core Astrodynamics, CCSDS & Scale (`M13`, shipped):** Full 2D $P_c$ suite (Foster/Chan/Elrod/Hall/Serra) with Casali cross-correlation, `pyerfa` IAU-2000A/2006 CIO frames & EOP, full CCSDS CDM/ODM KVN+XML read/write, Hoots 3-filter & 3D spatial-hash broad-phase (`17k`–`50k` scale), ergonomic `orbitguard` SDK + FastAPI/Docker server + BYO connectors, and packed SoA + GPU color-ID picking in `web/`.
+- **Benchmarks, Rust Core, 3D $P_c$ & Conjunction Ops (`M14`, shipped):** 5-pillar benchmark suite, optional Rust core (`pyo3` + `wasm32`, `3.1–5.4×` measured CPU speedup), 3D boundary-flux $P_c$/$N_c$ & importance-sampled MC, multi-CDM event tracker & deduplicated alerting, impulsive CAM optimizer (`orbitguard cam`) with secondary re-screening, Parquet/DuckDB archive, MCP server, and Jupyter `anywidget`.
+- **Numerical SP, Low-Thrust/Drag CAM & Intelligence Modules (`M15`, shipped):** SciPy `DOP853` Special Perturbations propagator + 42-state variational STM covariance (plus experimental `OrekitPropagator` scaffold), low-thrust EP & differential-drag CAM, experimental `webgpuCompute.ts` WGSL prototype, and `intelligence.py` (`LogLinearCdmForecaster`, `PyTorchCdmForecaster` hook, WLS OD, UCT gating, breakup clouds, launch COLA).
 
-See [docs/roadmap.md](docs/roadmap.md) for the full roadmap, future 3D observatory features, 10k+ scalability plans, and PyPI distribution notes.
+See [docs/roadmap.md](docs/roadmap.md) for the full milestone history and remaining hardening items.
 
 ---
 
@@ -229,7 +232,7 @@ See [docs/roadmap.md](docs/roadmap.md) for the full roadmap, future 3D observato
 - [Documentation Index](docs/README.md) — Full guide to the math, architecture, references, and planning archive
 - [Calculations & Math Reference](docs/calculations_and_math.md) — All formulas (Hoots, $R_{\text{coarse}}$, `brentq`, RIC, OEM/OCM interpolation, Foster/Alfano $P_c$, horizon footprint) with paper citations
 - [Validation & Benchmark Report](docs/validation_report.md) — Measured Tier 1–4 validation results (Vallado, Synthetic, SOCRATES Plus, NASA CARA $P_c$) and laptop benchmarks
-- [Engineering & Stack Architecture](docs/engineering_and_stack.md) — The 9-module Python DAG, `Propagator` protocol, and static Three.js web architecture
+- [Engineering & Stack Architecture](docs/engineering_and_stack.md) — The 22-module Python DAG, `Propagator` protocol, and static Three.js web architecture
 - [Sources & References](docs/sources_and_references.md) — CelesTrak, CCSDS standards, NASA CARA, and academic papers
-- [Roadmap](docs/roadmap.md) — Shipped milestones (`v1.0`–`v2.0` + `OG-30`/`OG-31`) and upcoming work (`10k+` scale, PyPI)
+- [Roadmap](docs/roadmap.md) — Completed milestones (`M0`–`M15`) and experimental/future hardening items
 - [System Diagrams](orbitguard_diagrams.md) — Mermaid diagrams of the module DAG, screening pipeline, and validation tiers

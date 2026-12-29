@@ -15,11 +15,14 @@ from orbitguard.cli import app
 from orbitguard.maneuver import (
     MU_EARTH_KM3_S2,
     BurnCommand,
+    BurnPerturbedPropagator,
     CamConstraints,
     DifferentialDragConfig,
     GatesModel,
     GroundPassWindow,
     LowThrustConfig,
+    _mean_to_true_anomaly,
+    _true_to_mean_anomaly,
     compute_cam_pareto,
     evaluate_impulsive_burn,
     evaluate_should_i_burn,
@@ -32,7 +35,7 @@ from orbitguard.maneuver import (
     yamanaka_ankersen_stm,
 )
 from orbitguard.propagator import GridState, PairState
-from orbitguard.risk import compute_pc_monte_carlo
+from orbitguard.risk import compute_pc_2d, compute_pc_3d_hall, compute_pc_monte_carlo
 
 
 def test_yamanaka_ankersen_circular_limit_and_eccentric_semigroup() -> None:
@@ -43,18 +46,26 @@ def test_yamanaka_ankersen_circular_limit_and_eccentric_semigroup() -> None:
     phi_near_circ = yamanaka_ankersen_stm(a_km, 1e-5, 0.3, dt)
     assert np.allclose(phi_near_circ, phi_cw, rtol=1e-3, atol=1e-4)
 
-    # Eccentric orbit (e = 0.25): forward then backward must equal I_6
+    # Eccentric orbit (e = 0.25): real semigroup and inverse identities
     ecc = 0.25
     nu0 = 0.7
-    phi_fwd = yamanaka_ankersen_stm(a_km, ecc, nu0, dt)
     n = math.sqrt(MU_EARTH_KM3_S2 / (a_km**3))
-    # Compute true anomaly at t0 + dt via a small forward/backward check
+    m0 = _true_to_mean_anomaly(nu0, ecc)
+    nu_mid = _mean_to_true_anomaly(m0 + n * (0.5 * dt), ecc)
+    nu1 = _mean_to_true_anomaly(m0 + n * dt, ecc)
+
+    phi_fwd = yamanaka_ankersen_stm(a_km, ecc, nu0, dt)
+    phi_back = yamanaka_ankersen_stm(a_km, ecc, nu1, -dt)
     phi_half1 = yamanaka_ankersen_stm(a_km, ecc, nu0, 0.5 * dt)
-    # Semigroup check via inverse at -dt from nu1:
-    # Advance state_to_kepler_planar check: verify det(Phi) == 1 (symplectic/Liouville)
+    phi_half2 = yamanaka_ankersen_stm(a_km, ecc, nu_mid, 0.5 * dt)
+
+    # Inverse check: Phi(nu1 -> nu0) @ Phi(nu0 -> nu1) == I_6
+    assert np.allclose(phi_back @ phi_fwd, np.eye(6), rtol=1e-8, atol=1e-8)
+    assert np.allclose(phi_fwd @ phi_back, np.eye(6), rtol=1e-8, atol=1e-8)
+    # Semigroup check: Phi(nu_mid -> nu1) @ Phi(nu0 -> nu_mid) == Phi(nu0 -> nu1)
+    assert np.allclose(phi_half2 @ phi_half1, phi_fwd, rtol=1e-8, atol=1e-8)
     assert abs(float(np.linalg.det(phi_fwd)) - 1.0) < 1e-9
     assert abs(float(np.linalg.det(phi_half1)) - 1.0) < 1e-9
-    assert n > 0.0
 
     # Kepler extraction round-trip on circular LEO state
     r_vec = (6800.0, 0.0, 0.0)
@@ -404,3 +415,152 @@ def test_continuous_low_thrust_with_eclipse_and_differential_drag_cam() -> None:
     assert dd_res.post_burn_pc <= 1e-5
     assert dd_res.high_drag_hours > 0.0
     assert dd_res.altitude_loss_m > 0.0
+
+
+def test_low_thrust_and_drag_covariance_invariant_to_num_segments() -> None:
+    """Correlated scale/density execution covariance must not collapse as 1/N."""
+    rel_pos = (0.03, 0.0, 0.05)
+    rel_vel = (0.0, -14.0, 0.0)
+    cov_base = np.diag([0.06**2, 0.20**2, 0.06**2])
+
+    lt_8 = optimize_low_thrust_cam(
+        rel_pos,
+        rel_vel,
+        cov_base,
+        a_km=6800.0,
+        ecc=0.005,
+        config=LowThrustConfig(
+            max_accel_ms2=5e-4,
+            arc_duration_s=10_800.0,
+            num_segments=8,
+            eclipse_fraction=0.0,
+            pc_req=1e-5,
+            thrust_sigma_rel=0.03,
+        ),
+    )
+    lt_24 = optimize_low_thrust_cam(
+        rel_pos,
+        rel_vel,
+        cov_base,
+        a_km=6800.0,
+        ecc=0.005,
+        config=LowThrustConfig(
+            max_accel_ms2=5e-4,
+            arc_duration_s=10_800.0,
+            num_segments=24,
+            eclipse_fraction=0.0,
+            pc_req=1e-5,
+            thrust_sigma_rel=0.03,
+        ),
+    )
+    assert lt_8.feasible and lt_24.feasible
+    assert lt_8.gates_cov_trace_km2 > 0.0
+    rel_diff_lt = abs(lt_8.gates_cov_trace_km2 - lt_24.gates_cov_trace_km2) / max(
+        lt_8.gates_cov_trace_km2, lt_24.gates_cov_trace_km2
+    )
+    assert rel_diff_lt < 0.10
+
+    dd_16 = optimize_differential_drag_cam(
+        rel_pos,
+        rel_vel,
+        cov_base,
+        a_km=6758.0,
+        ecc=0.001,
+        config=DifferentialDragConfig(
+            mass_kg=6.0,
+            area_min_m2=0.01,
+            area_max_m2=0.08,
+            max_lead_hours=36.0,
+            num_segments=16,
+            f107=170.0,
+            pc_req=1e-5,
+        ),
+    )
+    dd_48 = optimize_differential_drag_cam(
+        rel_pos,
+        rel_vel,
+        cov_base,
+        a_km=6758.0,
+        ecc=0.001,
+        config=DifferentialDragConfig(
+            mass_kg=6.0,
+            area_min_m2=0.01,
+            area_max_m2=0.08,
+            max_lead_hours=36.0,
+            num_segments=48,
+            f107=170.0,
+            pc_req=1e-5,
+        ),
+    )
+    assert dd_16.feasible and dd_48.feasible
+    assert dd_16.gates_cov_trace_km2 > 0.0
+    rel_diff_dd = abs(dd_16.gates_cov_trace_km2 - dd_48.gates_cov_trace_km2) / max(
+        dd_16.gates_cov_trace_km2, dd_48.gates_cov_trace_km2
+    )
+    assert rel_diff_dd < 0.10
+
+
+def test_burn_perturbed_propagator_includes_ric_transport_velocity() -> None:
+    """BurnPerturbedPropagator must include omega_ric x dr_ric when rotating dv to inertial."""
+    t0 = datetime(2026, 12, 25, 10, 0, 0, tzinfo=UTC)
+    a_km = 6800.0
+    n = math.sqrt(MU_EARTH_KM3_S2 / (a_km**3))
+    dt = 1800.0
+
+    class _CircProp:
+        @property
+        def num_objects(self) -> int:
+            return 1
+
+        def _rv(self, s: float) -> tuple[np.ndarray, np.ndarray]:
+            th = n * s
+            return (
+                np.array([a_km * math.cos(th), a_km * math.sin(th), 0.0]),
+                np.array([-a_km * n * math.sin(th), a_km * n * math.cos(th), 0.0]),
+            )
+
+        def propagate_grid(self, t_start: datetime, offsets_s: np.ndarray) -> GridState:
+            base = (t_start - t0).total_seconds()
+            r = np.zeros((1, len(offsets_s), 3), dtype=np.float64)
+            v = np.zeros((1, len(offsets_s), 3), dtype=np.float64)
+            for j, off in enumerate(offsets_s):
+                r[0, j], v[0, j] = self._rv(base + float(off))
+            return GridState(r=r, v=v, errors=np.zeros((1, len(offsets_s)), dtype=np.int32))
+
+        def propagate_pair(
+            self, idx_a: int, idx_b: int, t_start: datetime, offset_s: float
+        ) -> PairState:
+            r, v = self._rv((t_start - t0).total_seconds() + offset_s)
+            return PairState(r_a=r, v_a=v, r_b=r.copy(), v_b=v.copy(), err_a=0, err_b=0)
+
+    burn = BurnCommand(lead_time_s=dt, dv_ric_ms=(0.0, 0.5, 0.0), burn_epoch_utc=t0)
+    base = _CircProp()
+    pert = BurnPerturbedPropagator(
+        base,
+        primary_index=0,
+        burns=[burn],
+        burn_reference_utc=t0 + timedelta(seconds=dt),
+        a_km=a_km,
+        ecc=0.0,
+    )
+    # Finite-difference inertial velocity of r_pert(t) must match v_pert(t)
+    eps = 0.05
+    g = pert.propagate_grid(t0, np.array([dt - eps, dt, dt + eps]))
+    v_fd = (g.r[0, 2] - g.r[0, 0]) / (2.0 * eps)
+    assert np.allclose(g.v[0, 1], v_fd, rtol=1e-4, atol=1e-5)
+
+
+def test_pc_3d_hall_elongated_covariance_no_quadrature_aliasing() -> None:
+    """3D Hall quadrature must not alias on narrow high-speed peaks with elongated cov."""
+    rel_pos = (0.05, 0.0, 0.02)
+    rel_vel = (0.0, 10.0, 0.0)  # 10 km/s along y
+    # sigma_max = 5 km transverse (x), sigma_par = 0.05 km along velocity (y), 0.1 km along z
+    cov3 = np.diag([5.0**2, 0.05**2, 0.1**2])
+    cov6 = np.zeros((6, 6), dtype=np.float64)
+    cov6[:3, :3] = cov3
+
+    pc_2d = compute_pc_2d(rel_pos, rel_vel, cov3, hbr_km=0.02, method="serra").pc
+    pc_3d = compute_pc_3d_hall(rel_pos, rel_vel, cov6, hbr_km=0.02, mean_motion_rad_s=0.0).pc_3d
+
+    assert pc_2d > 0.0
+    assert abs(pc_3d - pc_2d) / pc_2d < 0.05

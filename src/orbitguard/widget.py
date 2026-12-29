@@ -10,6 +10,7 @@ Works cleanly in two modes:
 
 from __future__ import annotations
 
+import html
 import importlib
 import json
 import math
@@ -154,13 +155,146 @@ export function render({ model, el }) {
     ctx.fill();
   };
 
-  canvas.addEventListener("pointerdown", (e) => {
+  const onPointerDown = (e) => {
+    dragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+  };
+  const onPointerUp = () => { dragging = false; };
+  const onPointerMove = (e) => {
+    if (!dragging) return;
+    yaw += (e.clientX - lastX) * 0.01;
+    pitch = Math.max(-1.4, Math.min(1.4, pitch + (e.clientY - lastY) * 0.01));
+    lastX = e.clientX;
+    lastY = e.clientY;
+    draw();
+  };
+
+  canvas.addEventListener("pointerdown", onPointerDown);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointermove", onPointerMove);
+
+  model.on("change", draw);
+  draw();
+
+  return () => {
+    canvas.removeEventListener("pointerdown", onPointerDown);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointermove", onPointerMove);
+    if (typeof model.off === "function") {
+      model.off("change", draw);
+    }
+  };
+}
+export default { render };
+"""
+
+_STANDALONE_RIC_SCRIPT = """
+(function () {
+  var scriptEl = document.currentScript;
+  if (!scriptEl) return;
+  var wrap = scriptEl.previousElementSibling;
+  if (!wrap || !wrap.dataset || !wrap.dataset.state) return;
+  var state = JSON.parse(wrap.dataset.state);
+  var canvas = wrap.querySelector(".og-ric-canvas");
+  if (!canvas) return;
+  var ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  var rel = state.rel_pos_ric_m || [0, 0, 0];
+  var sig = state.sigma_rtn_m || [100, 300, 100];
+  var hbr = state.hbr_m || 20;
+  var yaw = 0.65;
+  var pitch = 0.35;
+  var dragging = false;
+  var lastX = 0;
+  var lastY = 0;
+
+  function project(p, scale) {
+    var cy = Math.cos(yaw), sy = Math.sin(yaw);
+    var cp = Math.cos(pitch), sp = Math.sin(pitch);
+    var x1 = cy * p[0] - sy * p[1];
+    var y1 = sy * p[0] + cy * p[1];
+    var z1 = p[2];
+    var y2 = cp * y1 - sp * z1;
+    var z2 = sp * y1 + cp * z1;
+    return [canvas.width / 2 + x1 * scale, canvas.height / 2 - z2 * scale, y2];
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    var maxExtent = Math.max(
+      100,
+      Math.hypot(rel[0], rel[1], rel[2]) * 1.4,
+      Math.max(sig[0], sig[1], sig[2]) * 3.2,
+      hbr * 4
+    );
+    var scale = 125 / maxExtent;
+    var o = project([0, 0, 0], scale);
+    var axes = [
+      [[maxExtent, 0, 0], "#f87171", "R"],
+      [[0, maxExtent, 0], "#34d399", "I"],
+      [[0, 0, maxExtent], "#38bdf8", "C"]
+    ];
+    for (var a = 0; a < axes.length; a++) {
+      var tip = project(axes[a][0], scale);
+      ctx.strokeStyle = axes[a][1];
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(o[0], o[1]);
+      ctx.lineTo(tip[0], tip[1]);
+      ctx.stroke();
+      ctx.fillStyle = axes[a][1];
+      ctx.fillText(axes[a][2], tip[0] + 4, tip[1]);
+    }
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+    ctx.lineWidth = 1;
+    var rings = [
+      function (t) {
+        return [rel[0] + 3 * sig[0] * Math.cos(t), rel[1] + 3 * sig[1] * Math.sin(t), rel[2]];
+      },
+      function (t) {
+        return [rel[0] + 3 * sig[0] * Math.cos(t), rel[1], rel[2] + 3 * sig[2] * Math.sin(t)];
+      },
+      function (t) {
+        return [rel[0], rel[1] + 3 * sig[1] * Math.cos(t), rel[2] + 3 * sig[2] * Math.sin(t)];
+      }
+    ];
+    for (var r = 0; r < rings.length; r++) {
+      ctx.beginPath();
+      for (var i = 0; i <= 48; i++) {
+        var pt = project(rings[r]((i / 48) * Math.PI * 2), scale);
+        if (i === 0) ctx.moveTo(pt[0], pt[1]);
+        else ctx.lineTo(pt[0], pt[1]);
+      }
+      ctx.stroke();
+    }
+    var sec = project(rel, scale);
+    ctx.strokeStyle = "#fbbf24";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(o[0], o[1]);
+    ctx.lineTo(sec[0], sec[1]);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(251, 113, 133, 0.35)";
+    ctx.strokeStyle = "#fb7185";
+    ctx.beginPath();
+    ctx.arc(o[0], o[1], Math.max(4, hbr * scale), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#38bdf8";
+    ctx.beginPath();
+    ctx.arc(sec[0], sec[1], 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  canvas.addEventListener("pointerdown", function (e) {
     dragging = true;
     lastX = e.clientX;
     lastY = e.clientY;
   });
-  window.addEventListener("pointerup", () => { dragging = false; });
-  window.addEventListener("pointermove", (e) => {
+  window.addEventListener("pointerup", function () { dragging = false; });
+  window.addEventListener("pointermove", function (e) {
     if (!dragging) return;
     yaw += (e.clientX - lastX) * 0.01;
     pitch = Math.max(-1.4, Math.min(1.4, pitch + (e.clientY - lastY) * 0.01));
@@ -168,11 +302,8 @@ export function render({ model, el }) {
     lastY = e.clientY;
     draw();
   });
-
-  model.on("change", draw);
   draw();
-}
-export default { render };
+})();
 """
 
 
@@ -192,16 +323,22 @@ class RicBPlaneWidgetSpec(BaseModel):
 
     def to_html(self) -> str:
         """Return a standalone HTML snippet embedding the interactive 3D RIC B-plane canvas."""
-        state_json = json.dumps(self.to_state_dict())
+        state_json = html.escape(json.dumps(self.to_state_dict()), quote=True)
+        safe_title = html.escape(self.title)
         miss_m = math.hypot(*self.rel_pos_ric_m)
         pc_txt = f"{self.pc:.2e}" if self.pc is not None else "N/A"
         return (
             f"<style>{RIC_BPLANE_CSS}</style>"
-            f"<div class=\"og-ric-widget\" data-state='{state_json}'>"
-            f'<div class="og-ric-head">{self.title} | miss={miss_m:.1f}m | Pc={pc_txt}</div>'
+            f'<div class="og-ric-widget" data-state="{state_json}">'
+            f'<div class="og-ric-head">{safe_title} | miss={miss_m:.1f}m | Pc={pc_txt}</div>'
             f'<canvas class="og-ric-canvas" width="520" height="320"></canvas>'
             f"</div>"
+            f"<script>{_STANDALONE_RIC_SCRIPT}</script>"
         )
+
+    def _repr_html_(self) -> str:
+        """Jupyter notebook rich HTML display fallback."""
+        return self.to_html()
 
 
 def create_ric_bplane_widget(
@@ -242,7 +379,7 @@ def create_ric_bplane_widget(
             "rel_pos_ric_m": traitlets_mod.List(list(spec.rel_pos_ric_m)).tag(sync=True),
             "sigma_rtn_m": traitlets_mod.List(list(spec.sigma_rtn_m)).tag(sync=True),
             "hbr_m": traitlets_mod.Float(spec.hbr_m).tag(sync=True),
-            "pc": traitlets_mod.Float(spec.pc if spec.pc is not None else 0.0).tag(sync=True),
+            "pc": traitlets_mod.Float(spec.pc, allow_none=True).tag(sync=True),
         },
     )
     return widget_cls()

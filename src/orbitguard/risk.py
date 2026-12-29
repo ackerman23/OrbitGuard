@@ -1322,6 +1322,12 @@ def compute_pc_3d_hall(
     ``[-window_half_s, +window_half_s]`` around TCA, supporting both rectilinear
     (``mean_motion_rad_s == 0``) and curvilinear Clohessy-Wiltshire relative motion
     (``mean_motion_rad_s > 0``) as well as full 6x6 position-velocity covariances.
+
+    Note:
+        When ``mean_motion_rad_s > 0``, ``rel_pos_km``, ``rel_vel_kms``, and
+        ``combined_cov_6x6`` MUST be expressed in the rotating RIC ``[R, I, C]``
+        (radial, in-track, cross-track) frame so that the Clohessy-Wiltshire STM
+        is physically valid.
     """
     r0 = _as_vec3(rel_pos_km, "rel_pos_km")
     v0 = _as_vec3(rel_vel_kms, "rel_vel_kms")
@@ -1336,17 +1342,49 @@ def compute_pc_3d_hall(
         r0, v0, p0, hbr_km=hbr_km, orbital_period_s=orbital_period_s
     )
 
+    v_rel = float(np.linalg.norm(v0))
+    p_rr0 = p0[:3, :3]
+    eig_r0, vec_r0 = np.linalg.eigh(p_rr0)
+    sig_max = math.sqrt(max(1e-12, float(eig_r0[-1])))
+    eig_v = np.linalg.eigvalsh(p0[3:, 3:])
+    sig_v = math.sqrt(max(0.0, float(eig_v[-1])))
+    v_eff = max(v_rel, sig_v, 1e-4)
+
+    # Velocity-aligned position std dev and encounter peak time to prevent quadrature aliasing
+    if v_rel > 1e-12:
+        v_hat = v0 / v_rel
+        sigma_par = math.sqrt(max(0.0, float(v_hat @ p_rr0 @ v_hat)))
+        t_peak = -float(np.dot(r0, v0)) / (v_rel * v_rel)
+        # Also compute Mahalanobis-weighted temporal width/peak for tilted covariances
+        floor_r0 = max(1e-18, 1e-12 * float(eig_r0[-1]))
+        eig_r0_safe = np.maximum(eig_r0, floor_r0)
+        p_rr0_inv = (vec_r0 * (1.0 / eig_r0_safe)) @ vec_r0.T
+        a_quad = float(v0 @ p_rr0_inv @ v0)
+        if a_quad > 1e-24:
+            sigma_t_peak = min(sigma_par / v_rel, 1.0 / math.sqrt(a_quad))
+            t_center = -float(v0 @ p_rr0_inv @ r0) / a_quad
+        else:
+            sigma_t_peak = sigma_par / v_rel
+            t_center = t_peak
+        inner_half = max(1e-4, 8.0 * sigma_t_peak + 2.0 * hbr_km / v_rel)
+    else:
+        sigma_par = sig_max
+        t_peak = 0.0
+        t_center = 0.0
+        inner_half = max(1e-3, (8.0 * sig_max + 2.0 * hbr_km) / v_eff)
+
     if window_half_s is None:
-        v_rel = float(np.linalg.norm(v0))
-        eig_r = np.linalg.eigvalsh(p0[:3, :3])
-        sig_max = math.sqrt(max(1e-12, float(eig_r[-1])))
-        eig_v = np.linalg.eigvalsh(p0[3:, 3:])
-        sig_v = math.sqrt(max(0.0, float(eig_v[-1])))
-        v_eff = max(v_rel, sig_v, 1e-4)
-        half_span = min(
-            0.5 * orbital_period_s,
-            max(1e-3, (8.0 * sig_max + 2.0 * hbr_km + float(np.linalg.norm(r0))) / v_eff),
-        )
+        if mean_motion_rad_s == 0.0 and v_rel > 1e-4 and sig_v <= 0.05 * v_rel:
+            par_half = max(1e-3, (8.0 * sigma_par + 2.0 * hbr_km) / v_rel)
+            half_span = min(
+                0.5 * orbital_period_s,
+                max(abs(t_peak) + par_half, abs(t_center) + inner_half),
+            )
+        else:
+            half_span = min(
+                0.5 * orbital_period_s,
+                max(1e-3, (8.0 * sig_max + 2.0 * hbr_km + float(np.linalg.norm(r0))) / v_eff),
+            )
     else:
         if window_half_s <= 0.0:
             msg = f"window_half_s must be positive, got {window_half_s}"
@@ -1372,9 +1410,33 @@ def compute_pc_3d_hall(
     omega_w = w_grid.ravel()
     r_surf = hbr_km * n_hat
 
-    t_u, t_w = np.polynomial.legendre.leggauss(n_time_nodes)
-    t_nodes = half_span * t_u
-    t_weights = half_span * t_w
+    # Split into a fine inner window around the encounter peak + outer wings so narrow
+    # high-speed peaks never alias even when window_half_s is large or covariance is elongated.
+    t_c = max(-half_span, min(half_span, t_center))
+    t_in_lo = max(-half_span, t_c - inner_half)
+    t_in_hi = min(half_span, t_c + inner_half)
+    if (t_in_hi - t_in_lo) < 0.75 * (2.0 * half_span) and (t_in_hi - t_in_lo) > 0.0:
+        n_wing = max(12, n_time_nodes // 4)
+        intervals: list[tuple[float, float, int]] = []
+        if t_in_lo > -half_span:
+            intervals.append((-half_span, t_in_lo, n_wing))
+        intervals.append((t_in_lo, t_in_hi, n_time_nodes))
+        if t_in_hi < half_span:
+            intervals.append((t_in_hi, half_span, n_wing))
+        node_parts: list[FloatArray] = []
+        weight_parts: list[FloatArray] = []
+        for a_t, b_t, n_sub in intervals:
+            u_sub, w_sub = np.polynomial.legendre.leggauss(n_sub)
+            mid_t = 0.5 * (a_t + b_t)
+            rad_t = 0.5 * (b_t - a_t)
+            node_parts.append(mid_t + rad_t * u_sub)
+            weight_parts.append(rad_t * w_sub)
+        t_nodes = np.concatenate(node_parts)
+        t_weights = np.concatenate(weight_parts)
+    else:
+        t_u, t_w = np.polynomial.legendre.leggauss(n_time_nodes)
+        t_nodes = half_span * t_u
+        t_weights = half_span * t_w
 
     inv_sqrt2pi = _INV_SQRT2PI
     r2 = hbr_km * hbr_km
@@ -1471,6 +1533,12 @@ def compute_pc_monte_carlo(
     In ``importance`` mode, shifts the 3D position proposal distribution to the origin
     (collision sphere center) with exact target/proposal likelihood-ratio weights so
     even rare ``1e-8`` encounters achieve tight confidence intervals in ~50k samples.
+
+    Note:
+        When ``mean_motion_rad_s > 0``, ``rel_pos_km``, ``rel_vel_kms``, and
+        ``combined_cov_6x6`` MUST be expressed in the rotating RIC ``[R, I, C]``
+        (radial, in-track, cross-track) frame so that the Clohessy-Wiltshire STM
+        is physically valid.
     """
     r0 = _as_vec3(rel_pos_km, "rel_pos_km")
     v0 = _as_vec3(rel_vel_kms, "rel_vel_kms")

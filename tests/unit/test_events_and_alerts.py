@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import socket
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from orbitguard.ccsds import CDMMessage, CDMObject, write_cdm_kvn
 from orbitguard.cli import app
 from orbitguard.events import (
+    AlertNotification,
     AlertPolicy,
     AlertStateStore,
     DiscordAlertSink,
@@ -20,6 +24,8 @@ from orbitguard.events import (
     PagerDutyAlertSink,
     SlackAlertSink,
     WebhookAlertSink,
+    _NoRedirectHandler,
+    _post_json,
     conjunction_event_id,
     dispatch_alerts,
     evaluate_alert,
@@ -266,3 +272,129 @@ def test_cli_track_cdms_end_to_end(tmp_path: Path) -> None:
     )
     assert res2.exit_code == 0, res2.output
     assert "SUPPRESSED_NO_ESCALATION" in res2.output or "BELOW_MIN_TIER" in res2.output
+
+
+def test_post_json_ssrf_and_redirect_protection(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Plain http:// is rejected by default
+    with pytest.raises(ValueError, match="https://"):
+        _post_json("http://hooks.example.com/webhook", {"ok": True})
+
+    # Loopback, link-local metadata, private, and IPv4-mapped IPv6 are rejected
+    for blocked_ip in ("127.0.0.1", "169.254.169.254", "10.0.0.5", "::1", "::ffff:127.0.0.1"):
+        family = socket.AF_INET6 if ":" in blocked_ip else socket.AF_INET
+
+        def _fake_getaddrinfo(
+            host: str,
+            port: int,
+            *args: object,
+            _ip: str = blocked_ip,
+            _fam: int = family,
+            **kwargs: object,
+        ) -> list[tuple[int, int, int, str, tuple[object, ...]]]:
+            return [(_fam, socket.SOCK_STREAM, 6, "", (_ip, port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+        host_literal = f"[{blocked_ip}]" if ":" in blocked_ip else blocked_ip
+        with pytest.raises(ValueError, match="disallowed IP"):
+            _post_json(f"https://{host_literal}/hook", {"ok": True})
+
+    # Redirect handler must refuse 3xx redirects
+    handler = _NoRedirectHandler()
+    req = urllib.request.Request("https://hooks.example.com/hook", method="POST")
+    with pytest.raises(ValueError, match="redirects are not allowed"):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://169.254.169.254/")
+
+
+def test_email_sink_sanitizes_subject_crlf() -> None:
+    now = datetime(2026, 12, 25, 4, 0, 0, tzinfo=UTC)
+    notif = AlertNotification(
+        CONJUNCTION_EVENT_ID="OG-EVT-1-2",
+        NEW_TIER="RED",
+        REASON="INITIAL_RED",
+        OBJECT1_DESIGNATOR="25544",
+        OBJECT1_NAME="ISS\r\nBcc: attacker@evil.invalid",
+        OBJECT2_DESIGNATOR="49863",
+        OBJECT2_NAME="DEBRIS\nX-Injected: 1",
+        TCA=now,
+        MISS_DISTANCE_M=100.0,
+        COLLISION_PROBABILITY=2e-4,
+        TREND_CLASSIFICATION="CONVERGING_THREAT",
+        TREND_SUMMARY="converging",
+        GENERATED_UTC=now,
+    )
+    sink = EmailSMTPSink(
+        host="smtp.example.invalid",
+        sender="alerts@example.invalid",
+        recipients=["ops@example.invalid"],
+    )
+    msg = sink.build_message(notif)
+    subject = str(msg["Subject"])
+    assert "\r" not in subject
+    assert "\n" not in subject
+
+
+def test_dispatch_alerts_isolates_sink_failures_and_preserves_retry() -> None:
+    class _FailingSink:
+        def send(self, alert: AlertNotification) -> None:
+            raise OSError("webhook timeout")
+
+    tca = datetime(2026, 12, 25, 4, 18, 42, tzinfo=UTC)
+    t0 = tca - timedelta(hours=24)
+    policy = AlertPolicy(red_pc=1e-4, amber_pc=1e-5)
+    tracker = EventTracker(policy=policy)
+    tracker.ingest_cdm(_make_cdm(msg_id="F1", creation=t0, tca=tca, miss_m=150.0, pc=3e-4))
+    ev = tracker.events()[0]
+    store = AlertStateStore()
+
+    # All sinks fail -> error collected, state NOT committed so retry will still fire
+    d_fail = dispatch_alerts([ev], [_FailingSink()], policy=policy, state_store=store, now_utc=t0)
+    assert d_fail[0].SHOULD_ALERT is True
+    assert len(d_fail[0].DELIVERY_ERRORS) == 1
+    assert store.get(ev.CONJUNCTION_EVENT_ID) is None
+
+    # Mixed failing + succeeding sink -> failing sink isolated, succeeding sink receives alert,
+    # and state IS committed
+    good_sink = MemoryAlertSink()
+    d_mixed = dispatch_alerts(
+        [ev],
+        [_FailingSink(), good_sink],
+        policy=policy,
+        state_store=store,
+        now_utc=t0 + timedelta(minutes=5),
+    )
+    assert d_mixed[0].SHOULD_ALERT is True
+    assert len(d_mixed[0].DELIVERY_ERRORS) == 1
+    assert len(good_sink.sent) == 1
+    assert store.get(ev.CONJUNCTION_EVENT_ID) is not None
+
+    # Subsequent refresh is now deduplicated
+    d_next = dispatch_alerts(
+        [ev],
+        [good_sink],
+        policy=policy,
+        state_store=store,
+        now_utc=t0 + timedelta(hours=2),
+    )
+    assert d_next[0].SHOULD_ALERT is False
+    assert len(good_sink.sent) == 1
+
+
+def test_event_tracker_pair_index_lookup() -> None:
+    tca = datetime(2026, 12, 25, 4, 18, 42, tzinfo=UTC)
+    t0 = tca - timedelta(hours=12)
+    tracker = EventTracker()
+    ev1 = tracker.ingest_cdm(
+        _make_cdm(msg_id="P1", creation=t0, tca=tca, miss_m=500.0, obj1_id="25544", obj2_id="49863")
+    )
+    ev2 = tracker.ingest_cdm(
+        _make_cdm(
+            msg_id="P2",
+            creation=t0 + timedelta(hours=2),
+            tca=tca + timedelta(seconds=10),
+            miss_m=400.0,
+            obj1_id="49863",
+            obj2_id="25544",
+        )
+    )
+    assert ev1.CONJUNCTION_EVENT_ID == ev2.CONJUNCTION_EVENT_ID
+    assert ("25544", "49863") in tracker._pair_index

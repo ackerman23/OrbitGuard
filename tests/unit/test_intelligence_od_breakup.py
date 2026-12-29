@@ -175,3 +175,62 @@ def test_uct_association_breakup_cloud_and_launch_corridor() -> None:
     assert len(hits) == 1
     assert hits[0].catalog_index == 0
     assert hits[0].miss_distance_km < 2.0
+
+
+def test_screen_launch_corridor_catches_mid_segment_crossing() -> None:
+    """Fast LEO satellite crossing a launch corridor midway between 10 s samples must be caught."""
+    t0 = datetime(2026, 12, 25, 0, 0, 0, tzinfo=UTC)
+    a_km = 6800.0
+    v_circ = math.sqrt(MU_EARTH_KM3_S2 / a_km)
+    sat = NumericalStateInput(
+        object_id="FAST-LEO",
+        epoch_utc=t0,
+        position_km=(a_km, 0.0, 0.0),
+        velocity_kms=(0.0, v_circ, 0.0),
+    )
+    prop = NumericalPropagator(
+        [sat],
+        force_model=ForceModelConfig(
+            gravity_degree=0,
+            include_drag=False,
+            include_srp=False,
+            include_third_body=False,
+        ),
+    )
+    # Find satellite position at t0 + 5s (midpoint between t0 and t0 + 10s)
+    mid_state = prop.propagate_state_and_covariance(0, t0 + timedelta(seconds=5))
+    r_mid = np.asarray(mid_state.position_km, dtype=np.float64)
+    # Launch vehicle crosses perpendicular to satellite velocity through r_mid + [0.5, 0, 0] at t=5s
+    # At t=0s and t=10s, launch vehicle is ~50 km away, so discrete checks would miss!
+    p_start = r_mid + np.array([0.5, 0.0, -50.0])
+    p_end = r_mid + np.array([0.5, 0.0, 50.0])
+    ascent_epochs = [t0, t0 + timedelta(seconds=10)]
+    ascent_pos = [
+        (float(p_start[0]), float(p_start[1]), float(p_start[2])),
+        (float(p_end[0]), float(p_end[1]), float(p_end[2])),
+    ]
+    hits = screen_launch_corridor(ascent_epochs, ascent_pos, prop, threshold_km=5.0)
+    assert len(hits) == 1
+    assert hits[0].catalog_index == 0
+    assert hits[0].miss_distance_km < 1.0
+    assert abs((hits[0].epoch_utc - (t0 + timedelta(seconds=5))).total_seconds()) < 0.25
+
+
+def test_uct_association_one_to_one_and_catalog_covariance() -> None:
+    """Two UCTs near the same catalog object must assign 1-to-1 and include catalog covariance."""
+    cov_track = np.diag([1.0, 1.0, 1.0, 0.01, 0.01, 0.01]).tolist()
+    cov_cat = np.diag([3.0, 3.0, 3.0, 0.01, 0.01, 0.01]).tolist()
+    cat = [("25544", [6800.0, 0.0, 0.0, 0.0, 7.66, 0.0])]
+    # Track B is closer than Track A; both are within gate_sigma of 25544
+    tracks = [
+        ("UCT-FARTHER", [6801.0, 0.0, 0.0, 0.0, 7.66, 0.0], cov_track),
+        ("UCT-CLOSER", [6800.2, 0.0, 0.0, 0.0, 7.66, 0.0], cov_track),
+    ]
+    assoc = associate_uct_tracks(tracks, cat, catalog_covariances=[cov_cat], gate_sigma=5.0)
+    assert assoc[1].status == "CORRELATED"
+    assert assoc[1].matched_object_id == "25544"
+    # Innovation covariance S = P_track + P_cat has var = 4.0 -> sigma = 2.0, so d = 0.2 / 2.0 = 0.1
+    assert assoc[1].mahalanobis_distance == pytest.approx(0.1, rel=1e-6)
+    # Second track cannot also claim 25544
+    assert assoc[0].status == "UNCORRELATED"
+    assert assoc[0].matched_object_id is None

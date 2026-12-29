@@ -29,6 +29,7 @@ What's shipped and what I'm building next.
 - **`#90` (`OG-50`) End-to-End "Should I Burn?" Workflow & Impulsive CAM Optimizer (`M14` Step 12/16):** Added `src/orbitguard/maneuver.py` with Yamanaka-Ankersen (2002) eccentric STM, re-solved post-burn TCA & updated B-plane $\mathbf{v}_{\text{rel}}$, Gates (1963) burn-execution covariance dispersion (cross-verified via 3D Monte Carlo), single/multi-burn `SLSQP` minimum-$\Delta v$ optimizer + Pareto tradespace, `BurnPerturbedPropagator` secondary `< 5 km` catalog re-screening, ground-station commit deadlines, SHA-256 signed JSON briefings, and CLI `orbitguard cam`.
 - **`#92` (`OG-52`) Zero-Upload Fleet Ops (`orbitguard-action`, DuckDB Archive) + MCP Server & Jupyter `anywidget` (`M14` Step 13/16 — completes `M14` / `v3.5`):** Shipped reusable root `action.yml` + `examples/workflows/private-fleet-ops.yml`, date-partitioned Parquet/DuckDB archive + Postgres/TimescaleDB sink (`src/orbitguard/archive.py`), five provenance-hashed MCP tools (`src/orbitguard/mcp_server.py` + `orbitguard mcp`), and interactive 3D RIC B-plane Jupyter `anywidget` (`src/orbitguard/widget.py` + `orbitguard[notebook]`).
 - **`#93` (`OG-53`) High-Fidelity Numerical (SP) Propagator, Variational STM Covariance & Orekit Bridge (`M15` Step 14/16):** Added `src/orbitguard/numerical.py` with `NumericalPropagator` (`DOP853` with J2–J4 gravity, $F_{10.7}/A_p$ rotating drag, conical-eclipse SRP, Sun/Moon third-body) implementing the `Propagator` protocol, 42-state variational STM + SNC process-noise covariance propagation, space-weather CSV parser, and optional zero-JVM `OrekitPropagator` (`orekit-jpype`) bridge.
+- **`#94` (`OG-54`) Continuous Low-Thrust & Differential-Drag CAM + WebGPU 100k Compute Engine (`M15` Step 15/16):** Added `optimize_low_thrust_cam()` (electric propulsion arcs with orbital eclipse shutdowns & thrust-arc dispersion) and `optimize_differential_drag_cam()` (zero-propellant CubeSat high-drag attitude modulation backed by `numerical.py` atmosphere) in `src/orbitguard/maneuver.py`, plus `web/src/lib/webgpuCompute.ts` (`WGSL_ORBIT_COMPUTE_SHADER` with `f32x2` double-float emulation, GPU spatial-hash binning, and automatic CPU fallback).
 
 ---
 
@@ -55,7 +56,7 @@ All earlier milestones (`M0`–`M12`, issues `#1`–`#79`) are shipped and close
 
 ### `M15` — Phase 3: Commercial-Parity Moonshots (`v4.0+`, Gated)
 14. ~~**[`#93` (`OG-53`)](https://github.com/ackerman23/OrbitGuard/issues/93)** — High-fidelity numerical (SP) propagator bridge (Orekit/Rust) & STM covariance~~ *(shipped)*
-15. **[`#94` (`OG-54`)](https://github.com/ackerman23/OrbitGuard/issues/94)** — Continuous low-thrust & differential-drag CAM + WebGPU 100k compute engine *(after `#88`, `#90`, `#93`)*
+15. ~~**[`#94` (`OG-54`)](https://github.com/ackerman23/OrbitGuard/issues/94)** — Continuous low-thrust & differential-drag CAM + WebGPU 100k compute engine~~ *(shipped)*
 16. **[`#95` (`OG-55`)](https://github.com/ackerman23/OrbitGuard/issues/95)** — ML CDM evolution forecasting (PyTorch) & OD/UCT/breakup screening bridge *(after `#87`, `#91`, `#93`)*
 
 ---

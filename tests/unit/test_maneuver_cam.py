@@ -16,13 +16,17 @@ from orbitguard.maneuver import (
     MU_EARTH_KM3_S2,
     BurnCommand,
     CamConstraints,
+    DifferentialDragConfig,
     GatesModel,
     GroundPassWindow,
+    LowThrustConfig,
     compute_cam_pareto,
     evaluate_impulsive_burn,
     evaluate_should_i_burn,
     gates_execution_covariance_kms2,
     optimize_cam,
+    optimize_differential_drag_cam,
+    optimize_low_thrust_cam,
     rescreen_post_burn_catalog,
     state_to_kepler_planar,
     yamanaka_ankersen_stm,
@@ -348,3 +352,55 @@ def test_ground_pass_commit_deadline_and_cli_cam(tmp_path: Path) -> None:
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["SCHEMA_VERSION"] == "orbitguard-cam-briefing-v1"
     assert len(payload["BRIEFING_SHA256"]) == 64
+
+
+def test_continuous_low_thrust_with_eclipse_and_differential_drag_cam() -> None:
+    rel_pos = (0.03, 0.0, 0.05)
+    rel_vel = (0.0, -14.0, 0.0)
+    cov_base = np.diag([0.06**2, 0.20**2, 0.06**2])
+
+    # 1. Continuous EP low-thrust arc with 35% orbital eclipse shutdowns
+    lt_res = optimize_low_thrust_cam(
+        rel_pos,
+        rel_vel,
+        cov_base,
+        a_km=6800.0,
+        ecc=0.005,
+        config=LowThrustConfig(
+            max_accel_ms2=5e-4,
+            arc_duration_s=10_800.0,
+            num_segments=20,
+            eclipse_fraction=0.35,
+            pc_req=1e-5,
+        ),
+    )
+    assert lt_res.feasible is True
+    assert lt_res.post_burn_pc <= 1e-5
+    assert lt_res.eclipse_shutdown_s > 0.0
+    assert lt_res.active_thrust_s > 0.0
+    assert lt_res.gates_cov_trace_km2 > 0.0
+    # Every eclipse segment must strictly command zero thrust
+    assert all(s.dv_ms == 0.0 for s in lt_res.segments if s.in_eclipse)
+
+    # 2. Propellantless 6U CubeSat differential-drag CAM at ~380 km LEO
+    dd_res = optimize_differential_drag_cam(
+        rel_pos,
+        rel_vel,
+        cov_base,
+        a_km=6758.0,  # ~380 km altitude
+        ecc=0.001,
+        config=DifferentialDragConfig(
+            mass_kg=6.0,
+            area_min_m2=0.01,
+            area_max_m2=0.08,
+            max_lead_hours=36.0,
+            f107=170.0,
+            pc_req=1e-5,
+        ),
+    )
+    assert dd_res.propellant_dv_ms == 0.0
+    assert dd_res.rho_kg_m3 > 0.0
+    assert dd_res.feasible is True
+    assert dd_res.post_burn_pc <= 1e-5
+    assert dd_res.high_drag_hours > 0.0
+    assert dd_res.altitude_loss_m > 0.0

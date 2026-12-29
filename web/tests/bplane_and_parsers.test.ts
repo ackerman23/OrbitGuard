@@ -15,6 +15,15 @@ import {
   getSoATransferables,
   packObjectsToSoA,
 } from "../src/lib/shardLoader";
+import {
+  computeSpatialCellKey,
+  dfAdd,
+  dfMul,
+  doubleFloatToF64,
+  f64ToDoubleFloat,
+  WebGpuOrbitEngine,
+  WGSL_ORBIT_COMPUTE_SHADER,
+} from "../src/lib/webgpuCompute";
 import type { CatalogObject } from "../src/types";
 
 interface CaraCase {
@@ -273,4 +282,59 @@ test("groupCdmSequences links sequential CDMs by deterministic CONJUNCTION_EVENT
   assert.equal(seqs[0].points[0].cdm.messageId, "SEQ-1");
   assert.equal(seqs[0].points[1].cdm.messageId, "SEQ-2");
   assert.equal(seqs[0].trend, "CONVERGING_THREAT");
+});
+
+test("WebGPU f32x2 double-float emulation, WGSL shader, and CPU fallback propagation", async () => {
+  // f32x2 double-float emulation accuracy vs IEEE-754 float64
+  const a = 0.001131428917234;
+  const b = 86400.123456;
+  const prod = doubleFloatToF64(dfMul(f64ToDoubleFloat(a), f64ToDoubleFloat(b)));
+  assert.ok(Math.abs(prod - a * b) / Math.abs(a * b) < 1e-12);
+  const sum = doubleFloatToF64(dfAdd(f64ToDoubleFloat(1e6), f64ToDoubleFloat(1e-3)));
+  assert.ok(Math.abs(sum - 1000000.001) < 1e-6);
+
+  // WGSL compute shader exposes required entry point and f32x2 helpers
+  assert.ok(WGSL_ORBIT_COMPUTE_SHADER.includes("@compute @workgroup_size(256)"));
+  assert.ok(WGSL_ORBIT_COMPUTE_SHADER.includes("fn propagate_catalog"));
+  assert.ok(WGSL_ORBIT_COMPUTE_SHADER.includes("fn df_add"));
+  assert.ok(WGSL_ORBIT_COMPUTE_SHADER.includes("fn df_mul"));
+
+  // Engine auto-falls back in Node and propagates + bins 250 objects cleanly
+  const engine = await WebGpuOrbitEngine.create();
+  assert.equal(engine.backend, "cpu-fallback");
+  const sample: CatalogObject = {
+    OBJECT_NAME: "ISS",
+    OBJECT_ID: "1998-067A",
+    EPOCH: "2026-06-01T00:00:00.000000",
+    MEAN_MOTION: 15.5,
+    ECCENTRICITY: 0.0005,
+    INCLINATION: 51.64,
+    RA_OF_ASC_NODE: 120.0,
+    ARG_OF_PERICENTER: 40.0,
+    MEAN_ANOMALY: 15.0,
+    EPHEMERIS_TYPE: 0,
+    CLASSIFICATION_TYPE: "U",
+    NORAD_CAT_ID: 25544,
+    NORAD_CAT_ID_STR: "25544",
+    ELEMENT_SET_NO: 999,
+    REV_AT_EPOCH: 50000,
+    BSTAR: 0.0001,
+    MEAN_MOTION_DOT: 0.00001,
+    MEAN_MOTION_DDOT: 0,
+    GROUPS: ["stations"],
+    PERIGEE_KM: 418.5,
+    APOGEE_KM: 422.5,
+    REGIME: "LEO",
+    ELEMENT_AGE_DAYS: 0.25,
+    STALE_WARNING: false,
+  };
+  const soa = packObjectsToSoA(Array.from({ length: 250 }, () => sample));
+  const out = engine.propagateAndBin(soa, 1800, 250);
+  assert.equal(out.count, 250);
+  const r0 = Math.hypot(out.positionsKm[0], out.positionsKm[1], out.positionsKm[2]);
+  assert.ok(r0 > 6700 && r0 < 6900);
+  assert.equal(
+    out.cellKeys[0],
+    computeSpatialCellKey(out.positionsKm[0], out.positionsKm[1], out.positionsKm[2], 250),
+  );
 });

@@ -1062,3 +1062,294 @@ def evaluate_should_i_burn(
         separators=(",", ":"),
     ).encode("utf-8")
     return briefing.model_copy(update={"BRIEFING_SHA256": hashlib.sha256(canonical).hexdigest()})
+
+
+# ---------------------------------------------------------------------------
+# Continuous Low-Thrust EP & Propellantless Differential-Drag CAM (OG-54 / #94)
+# ---------------------------------------------------------------------------
+
+
+class LowThrustConfig(BaseModel):
+    """Electric propulsion low-thrust arc configuration with eclipse shutdowns."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    max_accel_ms2: float = Field(default=5e-4, gt=0.0)
+    arc_duration_s: float = Field(default=10_800.0, gt=0.0)
+    num_segments: int = Field(default=16, ge=4, le=128)
+    eclipse_fraction: float = Field(default=0.35, ge=0.0, lt=0.9)
+    pc_req: float = Field(default=1e-5, gt=0.0, le=1.0)
+    thrust_sigma_rel: float = Field(default=0.03, ge=0.0, le=0.5)
+
+
+class LowThrustSegment(BaseModel):
+    """Single finite-thrust segment in an electric propulsion CAM schedule."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    lead_time_s: float
+    duration_s: float
+    in_eclipse: bool
+    accel_ric_ms2: tuple[float, float, float]
+    dv_ms: float
+
+
+class LowThrustCamResult(BaseModel):
+    """Result of continuous low-thrust CAM optimization with eclipse shutdowns."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    feasible: bool
+    total_dv_ms: float
+    active_thrust_s: float
+    eclipse_shutdown_s: float
+    nominal_pc: float
+    post_burn_pc: float
+    nominal_miss_km: float
+    post_burn_miss_km: float
+    tca_shift_s: float
+    gates_cov_trace_km2: float
+    segments: list[LowThrustSegment]
+
+
+def optimize_low_thrust_cam(
+    rel_pos_ric_km: Sequence[float],
+    rel_vel_ric_kms: Sequence[float],
+    combined_cov_ric_km2: Sequence[Sequence[float]] | FloatArray,
+    *,
+    a_km: float = 6800.0,
+    ecc: float = 0.001,
+    nu_tca_rad: float = 0.0,
+    hbr_km: float = 0.02,
+    tca_utc: datetime | None = None,
+    config: LowThrustConfig | None = None,
+) -> LowThrustCamResult:
+    """Optimize a continuous low-thrust EP arc with eclipse shutdowns and thrust covariance."""
+    cfg = config or LowThrustConfig()
+    n_rad_s = math.sqrt(MU_EARTH_KM3_S2 / (a_km**3))
+    period_s = 2.0 * math.pi / n_rad_s
+    dt_seg = cfg.arc_duration_s / cfg.num_segments
+
+    # Mark segments falling inside the orbital-phase eclipse window as shutdown (thrust = 0)
+    seg_leads: list[float] = []
+    seg_eclipse: list[bool] = []
+    for k in range(cfg.num_segments):
+        lead_s = cfg.arc_duration_s - (k + 0.5) * dt_seg
+        seg_leads.append(lead_s)
+        phase = (lead_s % period_s) / period_s
+        # Place eclipse centered around phase = 0.5 of each orbit
+        half_ecl = 0.5 * cfg.eclipse_fraction
+        seg_eclipse.append(abs(phase - 0.5) < half_ecl)
+
+    gates = GatesModel(
+        sigma_mag_fixed_ms=0.0,
+        sigma_mag_prop=cfg.thrust_sigma_rel,
+        sigma_point_fixed_ms=0.0,
+        sigma_point_prop_rad=cfg.thrust_sigma_rel * 0.5,
+    )
+
+    def _eval_scale(u_scale: float) -> tuple[PostBurnEvaluation, list[LowThrustSegment]]:
+        """Evaluate along-track bang-bang/scaled thrust profile over sunlit segments."""
+        burns: list[BurnCommand] = []
+        segs: list[LowThrustSegment] = []
+        a_cmd = max(-cfg.max_accel_ms2, min(cfg.max_accel_ms2, u_scale * cfg.max_accel_ms2))
+        for lead_s, in_ecl in zip(seg_leads, seg_eclipse, strict=True):
+            a_i = 0.0 if in_ecl else a_cmd
+            dv_i = a_i * dt_seg
+            segs.append(
+                LowThrustSegment(
+                    lead_time_s=lead_s,
+                    duration_s=dt_seg,
+                    in_eclipse=in_ecl,
+                    accel_ric_ms2=(0.0, a_i, 0.0),
+                    dv_ms=abs(dv_i),
+                )
+            )
+            if not in_ecl and abs(dv_i) > 0.0:
+                burns.append(BurnCommand(lead_time_s=lead_s, dv_ric_ms=(0.0, dv_i, 0.0)))
+        if not burns:
+            burns = [BurnCommand(lead_time_s=seg_leads[0], dv_ric_ms=(0.0, 0.0, 0.0))]
+        ev = evaluate_impulsive_burn(
+            rel_pos_ric_km,
+            rel_vel_ric_kms,
+            combined_cov_ric_km2,
+            burns,
+            a_km=a_km,
+            ecc=ecc,
+            nu_tca_rad=nu_tca_rad,
+            hbr_km=hbr_km,
+            tca_utc=tca_utc,
+            gates=gates,
+        )
+        return ev, segs
+
+    # Pick better sign (+prograde vs -retrograde) and find minimum thrust fraction in [0, 1]
+    ev_zero, segs_zero = _eval_scale(0.0)
+    if ev_zero.post_burn_pc <= cfg.pc_req:
+        best_ev, best_segs, feasible = ev_zero, segs_zero, True
+    else:
+        ev_pos, _ = _eval_scale(1.0)
+        ev_neg, _ = _eval_scale(-1.0)
+        sign = 1.0 if ev_pos.post_burn_pc <= ev_neg.post_burn_pc else -1.0
+        ev_full, segs_full = _eval_scale(sign)
+        if ev_full.post_burn_pc > cfg.pc_req:
+            best_ev, best_segs, feasible = ev_full, segs_full, False
+        else:
+            lo, hi = 0.0, 1.0
+            best_ev, best_segs = ev_full, segs_full
+            for _ in range(24):
+                mid = 0.5 * (lo + hi)
+                ev_m, segs_m = _eval_scale(sign * mid)
+                if ev_m.post_burn_pc <= cfg.pc_req:
+                    hi = mid
+                    best_ev, best_segs = ev_m, segs_m
+                else:
+                    lo = mid
+            feasible = True
+
+    active_s = sum(s.duration_s for s in best_segs if not s.in_eclipse and s.dv_ms > 0.0)
+    eclipse_s = sum(s.duration_s for s in best_segs if s.in_eclipse)
+    return LowThrustCamResult(
+        feasible=feasible,
+        total_dv_ms=best_ev.total_dv_ms,
+        active_thrust_s=active_s,
+        eclipse_shutdown_s=eclipse_s,
+        nominal_pc=best_ev.nominal_pc,
+        post_burn_pc=best_ev.post_burn_pc,
+        nominal_miss_km=best_ev.nominal_miss_km,
+        post_burn_miss_km=best_ev.post_burn_miss_km,
+        tca_shift_s=best_ev.tca_shift_s,
+        gates_cov_trace_km2=best_ev.gates_cov_trace_km2,
+        segments=best_segs,
+    )
+
+
+class DifferentialDragConfig(BaseModel):
+    """Propellantless CubeSat differential-drag attitude modulation parameters."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    mass_kg: float = Field(default=6.0, gt=0.0)
+    area_min_m2: float = Field(default=0.01, gt=0.0)
+    area_max_m2: float = Field(default=0.06, gt=0.0)
+    cd: float = Field(default=2.2, gt=0.0)
+    max_lead_hours: float = Field(default=24.0, gt=0.0, le=168.0)
+    num_segments: int = Field(default=24, ge=4, le=128)
+    f107: float = Field(default=150.0, ge=50.0, le=400.0)
+    ap: float = Field(default=15.0, ge=0.0, le=400.0)
+    pc_req: float = Field(default=1e-5, gt=0.0, le=1.0)
+
+
+class DifferentialDragResult(BaseModel):
+    """Result of propellantless CubeSat differential-drag CAM optimization."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    feasible: bool
+    propellant_dv_ms: float = 0.0
+    effective_drag_dv_ms: float
+    high_drag_hours: float
+    altitude_loss_m: float
+    rho_kg_m3: float
+    nominal_pc: float
+    post_burn_pc: float
+    nominal_miss_km: float
+    post_burn_miss_km: float
+    tca_shift_s: float
+
+
+def optimize_differential_drag_cam(
+    rel_pos_ric_km: Sequence[float],
+    rel_vel_ric_kms: Sequence[float],
+    combined_cov_ric_km2: Sequence[Sequence[float]] | FloatArray,
+    *,
+    a_km: float = 6778.0,
+    ecc: float = 0.001,
+    nu_tca_rad: float = 0.0,
+    hbr_km: float = 0.02,
+    tca_utc: datetime | None = None,
+    config: DifferentialDragConfig | None = None,
+) -> DifferentialDragResult:
+    """Optimize propellantless CubeSat high-drag attitude duration to meet Pc <= Pc_req."""
+    from orbitguard.numerical import R_EARTH_KM, SpaceWeather, _atmosphere_density_kg_m3
+
+    cfg = config or DifferentialDragConfig()
+    alt_km = max(150.0, a_km - R_EARTH_KM)
+    rho = _atmosphere_density_kg_m3(alt_km, SpaceWeather(f107=cfg.f107, ap=cfg.ap))
+    v_orb_ms = math.sqrt(MU_EARTH_KM3_S2 / a_km) * 1000.0
+    delta_area = max(0.0, cfg.area_max_m2 - cfg.area_min_m2)
+    # Differential retrograde drag acceleration (m/s^2)
+    a_drag_ms2 = 0.5 * rho * (cfg.cd * delta_area / cfg.mass_kg) * (v_orb_ms**2)
+
+    max_lead_s = cfg.max_lead_hours * 3600.0
+    gates_drag = GatesModel(
+        sigma_mag_fixed_ms=0.0,
+        sigma_mag_prop=0.15,  # ~15% thermospheric density uncertainty
+        sigma_point_fixed_ms=0.0,
+        sigma_point_prop_rad=0.02,
+    )
+
+    def _eval_fraction(frac: float) -> PostBurnEvaluation:
+        dur_s = max(0.0, min(1.0, frac)) * max_lead_s
+        if dur_s <= 1e-6 or a_drag_ms2 <= 0.0:
+            burns = [BurnCommand(lead_time_s=max_lead_s, dv_ric_ms=(0.0, 0.0, 0.0))]
+        else:
+            dt_seg = dur_s / cfg.num_segments
+            # Apply high-drag attitude as early as possible (highest leverage per meter lost)
+            burns = [
+                BurnCommand(
+                    lead_time_s=max_lead_s - (k + 0.5) * dt_seg,
+                    dv_ric_ms=(0.0, -a_drag_ms2 * dt_seg, 0.0),
+                )
+                for k in range(cfg.num_segments)
+            ]
+        return evaluate_impulsive_burn(
+            rel_pos_ric_km,
+            rel_vel_ric_kms,
+            combined_cov_ric_km2,
+            burns,
+            a_km=a_km,
+            ecc=ecc,
+            nu_tca_rad=nu_tca_rad,
+            hbr_km=hbr_km,
+            tca_utc=tca_utc,
+            gates=gates_drag,
+        )
+
+    ev_zero = _eval_fraction(0.0)
+    if ev_zero.post_burn_pc <= cfg.pc_req:
+        best_frac, best_ev, feasible = 0.0, ev_zero, True
+    else:
+        ev_full = _eval_fraction(1.0)
+        if ev_full.post_burn_pc > cfg.pc_req:
+            best_frac, best_ev, feasible = 1.0, ev_full, False
+        else:
+            lo, hi = 0.0, 1.0
+            best_frac, best_ev = 1.0, ev_full
+            for _ in range(24):
+                mid = 0.5 * (lo + hi)
+                ev_m = _eval_fraction(mid)
+                if ev_m.post_burn_pc <= cfg.pc_req:
+                    hi = mid
+                    best_frac, best_ev = mid, ev_m
+                else:
+                    lo = mid
+            feasible = True
+
+    high_drag_s = best_frac * max_lead_s
+    eff_dv_ms = a_drag_ms2 * high_drag_s
+    # Circular vis-viva altitude loss: da = 2 * a * dv / v_orb
+    alt_loss_m = (2.0 * a_km * 1000.0 * eff_dv_ms) / max(v_orb_ms, 1.0)
+    return DifferentialDragResult(
+        feasible=feasible,
+        propellant_dv_ms=0.0,
+        effective_drag_dv_ms=eff_dv_ms,
+        high_drag_hours=high_drag_s / 3600.0,
+        altitude_loss_m=alt_loss_m,
+        rho_kg_m3=rho,
+        nominal_pc=best_ev.nominal_pc,
+        post_burn_pc=best_ev.post_burn_pc,
+        nominal_miss_km=best_ev.nominal_miss_km,
+        post_burn_miss_km=best_ev.post_burn_miss_km,
+        tca_shift_s=best_ev.tca_shift_s,
+    )

@@ -16,6 +16,7 @@ import logging
 import math
 import smtplib
 import socket
+import ssl
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
@@ -993,7 +994,7 @@ class EmailSMTPSink:
         msg = self.build_message(alert)
         with smtplib.SMTP(self.host, self.port, timeout=self.timeout_s) as smtp:
             if self.use_starttls:
-                smtp.starttls()
+                smtp.starttls(context=ssl.create_default_context())
             if self.username and self.password:
                 smtp.login(self.username, self.password)
             smtp.send_message(msg)

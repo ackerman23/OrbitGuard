@@ -1367,6 +1367,23 @@ def mcp_command(
         bool,
         typer.Option("--list-tools", help="Print registered MCP tools as JSON and exit."),
     ] = False,
+    allowed_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--allowed-root",
+            help=(
+                "Directory confining screen_catalog file access "
+                "(defaults to current working directory)."
+            ),
+        ),
+    ] = None,
+    allow_any_path: Annotated[
+        bool,
+        typer.Option(
+            "--allow-any-path",
+            help="Disable allowed-root filesystem confinement for screen_catalog (unsafe).",
+        ),
+    ] = False,
 ) -> None:
     """Run the OrbitGuard Model Context Protocol (MCP) stdio server for AI agents."""
     from orbitguard.mcp_server import list_mcp_tools, run_mcp_stdio
@@ -1374,8 +1391,9 @@ def mcp_command(
     if list_tools:
         typer.echo(json.dumps(list_mcp_tools(), indent=2))
         return
+    effective_root = None if allow_any_path else (allowed_root or Path.cwd()).resolve()
     try:
-        run_mcp_stdio()
+        run_mcp_stdio(allowed_root=effective_root)
     except RuntimeError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc

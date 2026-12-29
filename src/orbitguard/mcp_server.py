@@ -20,7 +20,7 @@ import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -81,7 +81,7 @@ class ComputePcToolInput(BaseModel):
     rel_vel_kms: tuple[float, float, float]
     combined_cov_km2: list[list[float]] | None = None
     hbr_km: float = Field(default=0.02, gt=0.0)
-    method: str = "serra"
+    method: Literal["serra", "foster", "chan", "elrod", "hall"] = "serra"
 
     @field_validator("combined_cov_km2")
     @classmethod
@@ -213,7 +213,7 @@ def _tool_compute_pc(args: dict[str, Any]) -> dict[str, Any]:
             req.rel_vel_kms,
             np.asarray(req.combined_cov_km2, dtype=np.float64),
             hbr_km=req.hbr_km,
-            method=req.method,  # type: ignore[arg-type]
+            method=req.method,
         )
         pc_val = res.pc
         warning = res.rectilinear_warning

@@ -165,6 +165,35 @@ Miss distance alone isn't enough. A 500 m pass with 2 km uncertainty means somet
 - **2D Foster/Alfano $P_c$ (`compute_pc_2d`):** Integrates the bivariate Gaussian over the combined hard-body radius whenever 3×3 position covariance is available (tested offline against NASA CARA / Alfano benchmark regimes up to 200:1 aspect ratio).
 - **Alfano $P_{c,\max}$ (`compute_alfano_pc_max`):** Computes the worst-case upper bound when covariance is missing, so GP/SGP4 candidates still report `PC_MAX` alongside `HBR_KM` and `COVARIANCE_SOURCE` in JSON/CSV exports, Plotly HTML reports, and the 3D web inspector.
 
+### 5. AI-Agent MCP Server (`orbitguard mcp`)
+
+Connect OrbitGuard directly to Claude Desktop, Cursor, or any Model Context Protocol (MCP) client so AI agents call the real physics engine locally with SHA-256 provenance instead of guessing orbital math:
+
+```bash
+# Install the optional MCP + CLI extras
+uv sync --extra cli --extra mcp
+# Or from GitHub via pip:
+pip install "orbitguard[cli,mcp] @ git+https://github.com/ackerman23/OrbitGuard.git"
+
+# Inspect the 5 registered typed tools
+orbitguard mcp --list-tools
+```
+
+Add to `claude_desktop_config.json` or `.cursor/mcp.json` (use `--allowed-root` to confine `screen_catalog` reads to your data directory; defaults to the current working directory):
+
+```json
+{
+  "mcpServers": {
+    "orbitguard": {
+      "command": "orbitguard",
+      "args": ["mcp", "--allowed-root", "/path/to/your/catalogs"]
+    }
+  }
+}
+```
+
+Exposed tools: `screen_catalog`, `compute_pc`, `track_cdms`, `plan_cam`, and `predict_pass`.
+
 ---
 
 ## Validation & Benchmarks

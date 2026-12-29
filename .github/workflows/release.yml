@@ -73,7 +73,10 @@ jobs:
       - name: Smoke-test wheel install in a clean virtualenv
         run: |
           uv venv /tmp/og-smoke --python 3.12
-          uv pip install --python /tmp/og-smoke/bin/python dist/*.whl
+          WHEEL=$(ls dist/*.whl)
+          uv pip install --python /tmp/og-smoke/bin/python "${WHEEL}"
+          /tmp/og-smoke/bin/python -c "import orbitguard as og; print(og.__version__)"
+          uv pip install --python /tmp/og-smoke/bin/python "${WHEEL}[cli]"
           /tmp/og-smoke/bin/orbitguard --help
           /tmp/og-smoke/bin/orbitguard version
 

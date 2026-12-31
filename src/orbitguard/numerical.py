@@ -631,11 +631,13 @@ class NumericalPropagator:
 
 
 class OrekitPropagator:
-    """Experimental Orekit (`orekit-jpype`) scaffolding bridge implementing `Propagator`.
+    """Optional Orekit (`orekit-jpype`) SP propagator implementing OrbitGuard's `Propagator`.
 
-    Checks for an installed `orekit_jpype` module and currently delegates integration
-    to `NumericalPropagator` (SciPy DOP853 with zonal J2-J4, CIRA-72 exponential drag,
-    conical SRP, and analytical Vallado Sun/Moon). Core OrbitGuard stays 100% zero-JVM.
+    Binds directly to Orekit 12.x Java classes via JPype (`DormandPrince853Integrator`,
+    `HolmesFeatherstoneAttractionModel` for EGM2008 spherical harmonics, `NRLMSISE00` +
+    `DragForce`, conical `SolarRadiationPressure`, `ThirdBodyAttraction` for Sun/Moon,
+    `SolidTides`, `EphemerisGenerator` caching, and `MatricesHarvester` 6x6 STM).
+    Core `pip install orbitguard` stays 100% zero-JVM via lazy imports.
     """
 
     def __init__(
@@ -644,6 +646,7 @@ class OrekitPropagator:
         *,
         force_model: ForceModelConfig | None = None,
         orekit_data_path: str | None = None,
+        position_tolerance_m: float = 1e-3,
     ) -> None:
         if not states:
             msg = "OrekitPropagator requires at least one NumericalStateInput"
@@ -651,35 +654,43 @@ class OrekitPropagator:
         self._states = list(states)
         self.force_model = force_model or ForceModelConfig()
         self.orekit_data_path = orekit_data_path
+        self.position_tolerance_m = float(position_tolerance_m)
         self._orekit: Any = None
+        self._java_pkgs: dict[str, Any] | None = None
+        self._ephemeris_cache: dict[int, tuple[datetime, datetime, Any]] = {}
 
     @property
     def num_objects(self) -> int:
         return len(self._states)
 
     def force_model_manifest(self) -> dict[str, object]:
-        """Return an honest force-model provenance manifest for audit/logging."""
+        """Return the active Orekit force-model provenance manifest for audit/logging."""
         fm = self.force_model
+        grav = (
+            f"HOLMES_FEATHERSTONE_{fm.gravity_degree}x{fm.gravity_order}"
+            if fm.gravity_degree >= 2
+            else "CENTRAL_TWO_BODY"
+        )
         return {
             "backend": "orekit-jpype",
-            "status": "experimental_scaffolding_delegates_to_scipy_dop853",
-            "effective_gravity": "ZONAL_J2_J4",
-            "effective_atmosphere": "EXPONENTIAL_CIRA72_F107_AP" if fm.include_drag else "NONE",
-            "effective_srp": "CONICAL_ECLIPSE" if fm.include_srp else "NONE",
-            "effective_third_body": (
-                "ANALYTICAL_VALLADO_SUN_MOON" if fm.include_third_body else "NONE"
-            ),
-            "effective_solid_tides": False,
+            "status": "live_orekit_jpype_bindings",
+            "effective_gravity": grav,
+            "effective_atmosphere": "NRLMSISE00" if fm.include_drag else "NONE",
+            "effective_srp": "CONICAL_ECLIPSE_SRP" if fm.include_srp else "NONE",
+            "effective_third_body": "CELESTIAL_BODY_SUN_MOON" if fm.include_third_body else "NONE",
+            "effective_solid_tides": bool(fm.include_solid_tides and fm.gravity_degree >= 2),
             "requested_gravity_degree": fm.gravity_degree,
             "requested_gravity_order": fm.gravity_order,
+            "orekit_data_path": self.orekit_data_path,
             "space_weather": fm.space_weather.model_dump(),
         }
 
-    def _require_orekit(self) -> Any:
-        if self._orekit is not None:
-            return self._orekit
+    def _ensure_jvm_and_pkgs(self) -> dict[str, Any]:
+        """Lazily initialize the Orekit JVM, load orekit-data, and import Java packages."""
+        if self._java_pkgs is not None:
+            return self._java_pkgs
         try:
-            mod = importlib.import_module("orekit_jpype")
+            orekit_mod = importlib.import_module("orekit_jpype")
         except ImportError as exc:
             msg = (
                 "OrekitPropagator requires orekit-jpype and a JVM "
@@ -687,15 +698,217 @@ class OrekitPropagator:
                 "use orbitguard.NumericalPropagator."
             )
             raise RuntimeError(msg) from exc
-        self._orekit = mod
-        return mod
+
+        if hasattr(orekit_mod, "initVM"):
+            orekit_mod.initVM()
+        self._orekit = orekit_mod
+
+        # Import standard Orekit 12.x + Hipparchus Java packages via JPype
+        pkgs: dict[str, Any] = {
+            "java_io": importlib.import_module("java.io"),
+            "vec3d": importlib.import_module("org.hipparchus.geometry.euclidean.threed"),
+            "ode_nonstiff": importlib.import_module("org.hipparchus.ode.nonstiff"),
+            "bodies": importlib.import_module("org.orekit.bodies"),
+            "data": importlib.import_module("org.orekit.data"),
+            "drag": importlib.import_module("org.orekit.forces.drag"),
+            "gravity": importlib.import_module("org.orekit.forces.gravity"),
+            "gravity_pot": importlib.import_module("org.orekit.forces.gravity.potential"),
+            "radiation": importlib.import_module("org.orekit.forces.radiation"),
+            "frames": importlib.import_module("org.orekit.frames"),
+            "atmo": importlib.import_module("org.orekit.models.earth.atmosphere"),
+            "atmo_data": importlib.import_module("org.orekit.models.earth.atmosphere.data"),
+            "orbits": importlib.import_module("org.orekit.orbits"),
+            "propagation": importlib.import_module("org.orekit.propagation"),
+            "prop_num": importlib.import_module("org.orekit.propagation.numerical"),
+            "time": importlib.import_module("org.orekit.time"),
+            "utils": importlib.import_module("org.orekit.utils"),
+        }
+
+        # Load Orekit data archive (EGM2008, IERS EOP, DE440, space weather)
+        if self.orekit_data_path:
+            mgr = pkgs["data"].DataContext.getDefault().getDataProvidersManager()
+            data_file = pkgs["java_io"].File(self.orekit_data_path)
+            if self.orekit_data_path.endswith((".zip", ".jar")):
+                mgr.addProvider(pkgs["data"].ZipJarCrawler(data_file))
+            else:
+                mgr.addProvider(pkgs["data"].DirectoryCrawler(data_file))
+        else:
+            try:
+                pyhelpers = importlib.import_module("orekit_jpype.pyhelpers")
+                if hasattr(pyhelpers, "setup_orekit_curdir"):
+                    pyhelpers.setup_orekit_curdir()
+            except ImportError:
+                pass
+
+        self._java_pkgs = pkgs
+        return pkgs
+
+    @staticmethod
+    def _to_absolute_date(pkgs: dict[str, Any], dt_utc: datetime) -> Any:
+        dt = _norm_utc(dt_utc)
+        utc = pkgs["time"].TimeScalesFactory.getUTC()
+        sec = float(dt.second) + float(dt.microsecond) * 1e-6
+        return pkgs["time"].AbsoluteDate(dt.year, dt.month, dt.day, dt.hour, dt.minute, sec, utc)
+
+    def _build_orekit_propagator(
+        self,
+        pkgs: dict[str, Any],
+        state: NumericalStateInput,
+    ) -> Any:
+        """Construct a configured Orekit NumericalPropagator with all enabled SP force models."""
+        fm = self.force_model
+        sc = state.spacecraft
+        eme2000 = pkgs["frames"].FramesFactory.getEME2000()
+        iers = pkgs["utils"].IERSConventions.IERS_2010
+        itrf = pkgs["frames"].FramesFactory.getITRF(iers, True)
+        constants = pkgs["utils"].Constants
+        earth = pkgs["bodies"].OneAxisEllipsoid(
+            constants.WGS84_EARTH_EQUATORIAL_RADIUS,
+            constants.WGS84_EARTH_FLATTENING,
+            itrf,
+        )
+
+        epoch_ad = self._to_absolute_date(pkgs, state.epoch_utc)
+        r_m = [c * 1000.0 for c in state.position_km]
+        v_ms = [c * 1000.0 for c in state.velocity_kms]
+        pv = pkgs["utils"].PVCoordinates(
+            pkgs["vec3d"].Vector3D(r_m[0], r_m[1], r_m[2]),
+            pkgs["vec3d"].Vector3D(v_ms[0], v_ms[1], v_ms[2]),
+        )
+        orbit = pkgs["orbits"].CartesianOrbit(pv, eme2000, epoch_ad, constants.EIGEN5C_EARTH_MU)
+        init_state = pkgs["propagation"].SpacecraftState(orbit, float(sc.mass_kg))
+
+        tols = pkgs["prop_num"].NumericalPropagator.tolerances(
+            self.position_tolerance_m,
+            orbit,
+            pkgs["orbits"].OrbitType.CARTESIAN,
+        )
+        integrator = pkgs["ode_nonstiff"].DormandPrince853Integrator(
+            0.001,
+            300.0,
+            tols[0],
+            tols[1],
+        )
+        prop = pkgs["prop_num"].NumericalPropagator(integrator)
+        prop.setOrbitType(pkgs["orbits"].OrbitType.CARTESIAN)
+        prop.setInitialState(init_state)
+
+        sun = (
+            pkgs["bodies"].CelestialBodyFactory.getSun()
+            if (
+                fm.include_drag or fm.include_srp or fm.include_third_body or fm.include_solid_tides
+            )
+            else None
+        )
+        moon = (
+            pkgs["bodies"].CelestialBodyFactory.getMoon()
+            if (fm.include_third_body or fm.include_solid_tides)
+            else None
+        )
+
+        # 1. Spherical harmonics (EGM2008 / EIGEN-6S via Holmes-Featherstone)
+        grav_provider = None
+        if fm.gravity_degree >= 2:
+            grav_provider = pkgs["gravity_pot"].GravityFieldFactory.getNormalizedProvider(
+                fm.gravity_degree,
+                fm.gravity_order,
+            )
+            prop.addForceModel(
+                pkgs["gravity"].HolmesFeatherstoneAttractionModel(itrf, grav_provider)
+            )
+
+        # 2. NRLMSISE-00 atmospheric drag
+        if fm.include_drag and sc.drag_area_m2 > 0.0 and sc.cd > 0.0:
+            sw_params = pkgs["atmo_data"].MarshallSolarActivityFutureEstimation(
+                pkgs["atmo_data"].MarshallSolarActivityFutureEstimation.DEFAULT_SUPPORTED_NAMES,
+                pkgs["atmo_data"].MarshallSolarActivityFutureEstimation.StrengthLevel.AVERAGE,
+            )
+            atmo = pkgs["atmo"].NRLMSISE00(sw_params, sun, earth)
+            drag_sensitive = pkgs["drag"].IsotropicDrag(float(sc.drag_area_m2), float(sc.cd))
+            prop.addForceModel(pkgs["drag"].DragForce(atmo, drag_sensitive))
+
+        # 3. Conical-eclipse Solar Radiation Pressure
+        if fm.include_srp and sc.srp_area_m2 > 0.0 and sc.cr > 0.0:
+            srp_sensitive = pkgs["radiation"].IsotropicRadiationSingleCoefficient(
+                float(sc.srp_area_m2),
+                float(sc.cr),
+            )
+            prop.addForceModel(pkgs["radiation"].SolarRadiationPressure(sun, earth, srp_sensitive))
+
+        # 4. Third-body Sun & Moon (JPL DE440 when present in orekit-data)
+        if fm.include_third_body:
+            prop.addForceModel(pkgs["gravity"].ThirdBodyAttraction(sun))
+            prop.addForceModel(pkgs["gravity"].ThirdBodyAttraction(moon))
+
+        # 5. Solid Earth tides
+        if fm.include_solid_tides and grav_provider is not None:
+            ut1 = pkgs["time"].TimeScalesFactory.getUT1(iers, True)
+            prop.addForceModel(
+                pkgs["gravity"].SolidTides(
+                    itrf,
+                    grav_provider.getAe(),
+                    grav_provider.getMu(),
+                    grav_provider.getTideSystem(),
+                    iers,
+                    ut1,
+                    [sun, moon],
+                )
+            )
+        return prop
+
+    @staticmethod
+    def _extract_rv_km(orekit_state: Any, eme2000: Any) -> tuple[FloatArray, FloatArray]:
+        pv = orekit_state.getPVCoordinates(eme2000)
+        p = pv.getPosition()
+        v = pv.getVelocity()
+        r_km = (
+            np.array([float(p.getX()), float(p.getY()), float(p.getZ())], dtype=np.float64) * 1e-3
+        )
+        v_kms = (
+            np.array([float(v.getX()), float(v.getY()), float(v.getZ())], dtype=np.float64) * 1e-3
+        )
+        return r_km, v_kms
 
     def propagate_grid(self, t0: datetime, offsets_s: FloatArray) -> GridState:
-        self._require_orekit()
-        # Delegate through NumericalPropagator once JVM is initialized unless full Orekit data
-        # archive is supplied; full Orekit NumericalPropagator hooks bind here.
-        fallback = NumericalPropagator(self._states, force_model=self.force_model)
-        return fallback.propagate_grid(t0, offsets_s)
+        pkgs = self._ensure_jvm_and_pkgs()
+        eme2000 = pkgs["frames"].FramesFactory.getEME2000()
+        t0_u = _norm_utc(t0)
+        epochs = [t0_u + timedelta(seconds=float(dt)) for dt in offsets_s]
+        n_obj = len(self._states)
+        n_t = len(epochs)
+        r_all = np.full((n_obj, n_t, 3), np.nan, dtype=np.float64)
+        v_all = np.full((n_obj, n_t, 3), np.nan, dtype=np.float64)
+        err_all = np.zeros((n_obj, n_t), dtype=np.int32)
+        t_min = min(epochs)
+        t_max = max(epochs)
+
+        for i, st in enumerate(self._states):
+            prop = self._build_orekit_propagator(pkgs, st)
+            gen = prop.getEphemerisGenerator()
+            span_lo = min(st.epoch_utc, t_min)
+            span_hi = max(st.epoch_utc, t_max)
+            prop.propagate(
+                self._to_absolute_date(pkgs, span_lo),
+                self._to_absolute_date(pkgs, span_hi),
+            )
+            ephem = gen.getGeneratedEphemeris()
+            self._ephemeris_cache[i] = (span_lo, span_hi, ephem)
+            for j, ep in enumerate(epochs):
+                ad = self._to_absolute_date(pkgs, ep)
+                r_all[i, j], v_all[i, j] = self._extract_rv_km(ephem.propagate(ad), eme2000)
+
+        return GridState(r=r_all, v=v_all, errors=err_all)
+
+    def _propagate_one_at(
+        self, pkgs: dict[str, Any], idx: int, epoch_utc: datetime
+    ) -> tuple[FloatArray, FloatArray]:
+        eme2000 = pkgs["frames"].FramesFactory.getEME2000()
+        ad = self._to_absolute_date(pkgs, epoch_utc)
+        cached = self._ephemeris_cache.get(idx)
+        if cached is not None and cached[0] <= epoch_utc <= cached[1]:
+            return self._extract_rv_km(cached[2].propagate(ad), eme2000)
+        prop = self._build_orekit_propagator(pkgs, self._states[idx])
+        return self._extract_rv_km(prop.propagate(ad), eme2000)
 
     def propagate_pair(
         self,
@@ -704,6 +917,60 @@ class OrekitPropagator:
         t0: datetime,
         offset_s: float,
     ) -> PairState:
-        self._require_orekit()
-        fallback = NumericalPropagator(self._states, force_model=self.force_model)
-        return fallback.propagate_pair(idx_a, idx_b, t0, offset_s)
+        pkgs = self._ensure_jvm_and_pkgs()
+        ep = _norm_utc(t0) + timedelta(seconds=float(offset_s))
+        ra, va = self._propagate_one_at(pkgs, idx_a, ep)
+        rb, vb = self._propagate_one_at(pkgs, idx_b, ep)
+        return PairState(r_a=ra, v_a=va, r_b=rb, v_b=vb, err_a=0, err_b=0)
+
+    def propagate_state_and_covariance(
+        self,
+        index: int,
+        target_utc: datetime,
+        *,
+        initial_cov_6x6_km: Sequence[Sequence[float]] | FloatArray | None = None,
+        process_noise_acc_kms2: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> NumericalPropagationResult:
+        """Propagate state + 6x6 STM via Orekit `MatricesHarvester` and SNC process noise."""
+        pkgs = self._ensure_jvm_and_pkgs()
+        st = self._states[index]
+        target_u = _norm_utc(target_utc)
+        dt_s = (target_u - st.epoch_utc).total_seconds()
+        eme2000 = pkgs["frames"].FramesFactory.getEME2000()
+
+        prop = self._build_orekit_propagator(pkgs, st)
+        harvester = prop.setupMatricesComputation("stm", None, None)
+        end_state = prop.propagate(self._to_absolute_date(pkgs, target_u))
+        r_km, v_kms = self._extract_rv_km(end_state, eme2000)
+
+        stm_java = harvester.getStateTransitionMatrix(end_state)
+        phi_end = np.array(
+            [[float(stm_java.getEntry(r, c)) for c in range(6)] for r in range(6)],
+            dtype=np.float64,
+        )
+
+        cov_out: list[list[float]] | None = None
+        if initial_cov_6x6_km is not None:
+            p0 = np.asarray(initial_cov_6x6_km, dtype=np.float64).reshape(6, 6)
+            p_end = phi_end @ p0 @ phi_end.T
+            q_acc = np.diag([float(q) ** 2 for q in process_noise_acc_kms2])
+            if float(np.trace(q_acc)) > 0.0 and abs(dt_s) > 0.0:
+                ad = abs(dt_s)
+                cross_coeff = dt_s * ad / 2.0
+                q_snc = np.zeros((6, 6), dtype=np.float64)
+                q_snc[0:3, 0:3] = (ad**3 / 3.0) * q_acc
+                q_snc[0:3, 3:6] = cross_coeff * q_acc
+                q_snc[3:6, 0:3] = cross_coeff * q_acc
+                q_snc[3:6, 3:6] = ad * q_acc
+                p_end = p_end + q_snc
+            p_end = 0.5 * (p_end + p_end.T)
+            cov_out = p_end.tolist()
+
+        return NumericalPropagationResult(
+            epoch_utc=target_u,
+            position_km=(float(r_km[0]), float(r_km[1]), float(r_km[2])),
+            velocity_kms=(float(v_kms[0]), float(v_kms[1]), float(v_kms[2])),
+            stm_6x6=phi_end.tolist(),
+            cov_6x6_km=cov_out,
+            stm_det=float(np.linalg.det(phi_end)),
+        )

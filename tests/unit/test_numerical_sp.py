@@ -154,12 +154,12 @@ def test_numerical_propagator_plugs_into_screen_catalog_and_orekit_bridge() -> N
     assert len(res.encounters) >= 1
     assert res.encounters[0].miss_distance_km < 2.0
 
-    # Orekit bridge manifest & zero-JVM error check (must honestly report scaffolding status)
+    # Orekit bridge manifest & zero-JVM error check
     orekit_prop = OrekitPropagator([s1], force_model=ForceModelConfig(gravity_degree=20))
     manifest = orekit_prop.force_model_manifest()
     assert manifest["backend"] == "orekit-jpype"
-    assert manifest["status"] == "experimental_scaffolding_delegates_to_scipy_dop853"
-    assert manifest["effective_gravity"] == "ZONAL_J2_J4"
+    assert manifest["status"] == "live_orekit_jpype_bindings"
+    assert manifest["effective_gravity"] == "HOLMES_FEATHERSTONE_20x0"
     with pytest.raises(RuntimeError, match="orekit-jpype"):
         orekit_prop.propagate_grid(t0, np.array([0.0]))
 
@@ -222,3 +222,275 @@ def test_numerical_propagator_warnings_backward_snc_and_dense_cache() -> None:
     ps_fresh = prop_fresh.propagate_pair(0, 1, t0, 23.5)
     assert np.allclose(ps_cached.r_a, ps_fresh.r_a, rtol=1e-10, atol=1e-9)
     assert np.allclose(ps_cached.v_b, ps_fresh.v_b, rtol=1e-10, atol=1e-9)
+
+
+def test_orekit_propagator_live_bindings_with_mock_jvm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise all Orekit 12.x Java bindings (force models, ephemeris cache, STM harvester)."""
+    import sys
+    import types
+
+    calls: dict[str, list[str]] = {"forces": [], "providers": [], "vm": []}
+
+    class _Vec3D:
+        def __init__(self, x: float, y: float, z: float) -> None:
+            self._v = (x, y, z)
+
+        def getX(self) -> float:
+            return self._v[0]
+
+        def getY(self) -> float:
+            return self._v[1]
+
+        def getZ(self) -> float:
+            return self._v[2]
+
+    class _PV:
+        def __init__(self, p: _Vec3D, v: _Vec3D) -> None:
+            self._p, self._v = p, v
+
+        def getPosition(self) -> _Vec3D:
+            return self._p
+
+        def getVelocity(self) -> _Vec3D:
+            return self._v
+
+    class _State:
+        def __init__(self, pv: _PV) -> None:
+            self._pv = pv
+
+        def getPVCoordinates(self, _frame: object) -> _PV:
+            return self._pv
+
+    class _RealMatrix:
+        def getEntry(self, r: int, c: int) -> float:
+            return 1.0 if r == c else (0.5 if (r == 0 and c == 3) else 0.0)
+
+    class _Harvester:
+        def getStateTransitionMatrix(self, _state: object) -> _RealMatrix:
+            return _RealMatrix()
+
+    class _Ephem:
+        def __init__(self, init_state: _State) -> None:
+            self._st = init_state
+            self.hits = 0
+
+        def propagate(self, _ad: object) -> _State:
+            self.hits += 1
+            return self._st
+
+    class _EphemGen:
+        def __init__(self, ephem: _Ephem) -> None:
+            self._ephem = ephem
+
+        def getGeneratedEphemeris(self) -> _Ephem:
+            return self._ephem
+
+    class _NumProp:
+        def __init__(self, _integrator: object) -> None:
+            self._init: _State | None = None
+            self._ephem: _Ephem | None = None
+
+        @staticmethod
+        def tolerances(
+            _pos_tol: float, _orbit: object, _otype: object
+        ) -> tuple[list[float], list[float]]:
+            return ([1e-3] * 6, [1e-6] * 6)
+
+        def setOrbitType(self, _otype: object) -> None:
+            return None
+
+        def setInitialState(self, st: _State) -> None:
+            self._init = st
+
+        def addForceModel(self, fm: object) -> None:
+            calls["forces"].append(type(fm).__name__)
+
+        def getEphemerisGenerator(self) -> _EphemGen:
+            assert self._init is not None
+            self._ephem = _Ephem(self._init)
+            return _EphemGen(self._ephem)
+
+        def setupMatricesComputation(self, _name: str, _a: object, _b: object) -> _Harvester:
+            return _Harvester()
+
+        def propagate(self, _t1: object, _t2: object = None) -> _State:
+            assert self._init is not None
+            return self._init
+
+    def _mod(name: str, **attrs: object) -> types.ModuleType:
+        m = types.ModuleType(name)
+        for k, v in attrs.items():
+            setattr(m, k, v)
+        return m
+
+    class _GravProvider:
+        def getAe(self) -> float:
+            return 6378136.3
+
+        def getMu(self) -> float:
+            return 3.986004415e14
+
+        def getTideSystem(self) -> str:
+            return "TIDE_FREE"
+
+    class _DataMgr:
+        def addProvider(self, p: object) -> None:
+            calls["providers"].append(type(p).__name__)
+
+    class _DataCtx:
+        @staticmethod
+        def getDefault() -> object:
+            return types.SimpleNamespace(getDataProvidersManager=lambda: _DataMgr())
+
+    class _MSAFE:
+        DEFAULT_SUPPORTED_NAMES = "msafe"
+        StrengthLevel = types.SimpleNamespace(AVERAGE="AVG")
+
+        def __init__(self, *_a: object) -> None:
+            pass
+
+    class HolmesFeatherstoneAttractionModel:
+        def __init__(self, *_a: object) -> None:
+            pass
+
+    class DragForce:
+        def __init__(self, *_a: object) -> None:
+            pass
+
+    class SolarRadiationPressure:
+        def __init__(self, *_a: object) -> None:
+            pass
+
+    class ThirdBodyAttraction:
+        def __init__(self, *_a: object) -> None:
+            pass
+
+    class SolidTides:
+        def __init__(self, *_a: object) -> None:
+            pass
+
+    fake_modules = {
+        "orekit_jpype": _mod("orekit_jpype", initVM=lambda: calls["vm"].append("initVM")),
+        "java.io": _mod("java.io", File=lambda p: p),
+        "org.hipparchus.geometry.euclidean.threed": _mod(
+            "org.hipparchus.geometry.euclidean.threed", Vector3D=_Vec3D
+        ),
+        "org.hipparchus.ode.nonstiff": _mod(
+            "org.hipparchus.ode.nonstiff", DormandPrince853Integrator=lambda *_a: "DP853"
+        ),
+        "org.orekit.bodies": _mod(
+            "org.orekit.bodies",
+            OneAxisEllipsoid=lambda *_a: "EARTH",
+            CelestialBodyFactory=types.SimpleNamespace(
+                getSun=lambda: "SUN", getMoon=lambda: "MOON"
+            ),
+        ),
+        "org.orekit.data": _mod(
+            "org.orekit.data",
+            DataContext=_DataCtx,
+            ZipJarCrawler=type("ZipJarCrawler", (), {"__init__": lambda self, *_a: None}),
+            DirectoryCrawler=type("DirectoryCrawler", (), {"__init__": lambda self, *_a: None}),
+        ),
+        "org.orekit.forces.drag": _mod(
+            "org.orekit.forces.drag", IsotropicDrag=lambda *_a: "DRAG_S", DragForce=DragForce
+        ),
+        "org.orekit.forces.gravity": _mod(
+            "org.orekit.forces.gravity",
+            HolmesFeatherstoneAttractionModel=HolmesFeatherstoneAttractionModel,
+            ThirdBodyAttraction=ThirdBodyAttraction,
+            SolidTides=SolidTides,
+        ),
+        "org.orekit.forces.gravity.potential": _mod(
+            "org.orekit.forces.gravity.potential",
+            GravityFieldFactory=types.SimpleNamespace(
+                getNormalizedProvider=lambda _d, _o: _GravProvider()
+            ),
+        ),
+        "org.orekit.forces.radiation": _mod(
+            "org.orekit.forces.radiation",
+            IsotropicRadiationSingleCoefficient=lambda *_a: "SRP_S",
+            SolarRadiationPressure=SolarRadiationPressure,
+        ),
+        "org.orekit.frames": _mod(
+            "org.orekit.frames",
+            FramesFactory=types.SimpleNamespace(
+                getEME2000=lambda: "EME2000", getITRF=lambda *_a: "ITRF"
+            ),
+        ),
+        "org.orekit.models.earth.atmosphere": _mod(
+            "org.orekit.models.earth.atmosphere", NRLMSISE00=lambda *_a: "NRLMSISE00"
+        ),
+        "org.orekit.models.earth.atmosphere.data": _mod(
+            "org.orekit.models.earth.atmosphere.data",
+            MarshallSolarActivityFutureEstimation=_MSAFE,
+        ),
+        "org.orekit.orbits": _mod(
+            "org.orekit.orbits",
+            CartesianOrbit=lambda pv, *_a: pv,
+            OrbitType=types.SimpleNamespace(CARTESIAN="CARTESIAN"),
+        ),
+        "org.orekit.propagation": _mod(
+            "org.orekit.propagation", SpacecraftState=lambda orbit, _m: _State(orbit)
+        ),
+        "org.orekit.propagation.numerical": _mod(
+            "org.orekit.propagation.numerical", NumericalPropagator=_NumProp
+        ),
+        "org.orekit.time": _mod(
+            "org.orekit.time",
+            TimeScalesFactory=types.SimpleNamespace(getUTC=lambda: "UTC", getUT1=lambda *_a: "UT1"),
+            AbsoluteDate=lambda *a: a,
+        ),
+        "org.orekit.utils": _mod(
+            "org.orekit.utils",
+            IERSConventions=types.SimpleNamespace(IERS_2010="IERS_2010"),
+            Constants=types.SimpleNamespace(
+                WGS84_EARTH_EQUATORIAL_RADIUS=6378137.0,
+                WGS84_EARTH_FLATTENING=1.0 / 298.257223563,
+                EIGEN5C_EARTH_MU=3.986004415e14,
+            ),
+            PVCoordinates=_PV,
+        ),
+    }
+    for name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    t0 = datetime(2026, 12, 25, 0, 0, 0, tzinfo=UTC)
+    st = NumericalStateInput(
+        object_id="OREKIT-SAT",
+        epoch_utc=t0,
+        position_km=(6800.0, 10.0, -5.0),
+        velocity_kms=(0.0, 7.66, 0.1),
+    )
+    fm = ForceModelConfig(
+        gravity_degree=20,
+        gravity_order=20,
+        include_drag=True,
+        include_srp=True,
+        include_third_body=True,
+        include_solid_tides=True,
+    )
+    prop = OrekitPropagator([st], force_model=fm, orekit_data_path="orekit-data.zip")
+    grid = prop.propagate_grid(t0, np.array([0.0, 60.0]))
+    assert calls["vm"] == ["initVM"]
+    assert calls["providers"] == ["ZipJarCrawler"]
+    assert "HolmesFeatherstoneAttractionModel" in calls["forces"]
+    assert "DragForce" in calls["forces"]
+    assert "SolarRadiationPressure" in calls["forces"]
+    assert calls["forces"].count("ThirdBodyAttraction") == 2
+    assert "SolidTides" in calls["forces"]
+    assert np.allclose(grid.r[0, 0], [6800.0, 10.0, -5.0])
+
+    # Cached BoundedPropagator hit in propagate_pair
+    ps = prop.propagate_pair(0, 0, t0, 30.0)
+    assert np.allclose(ps.r_a, [6800.0, 10.0, -5.0])
+
+    # MatricesHarvester STM + SNC covariance
+    res = prop.propagate_state_and_covariance(
+        0,
+        t0 + timedelta(seconds=60.0),
+        initial_cov_6x6_km=np.eye(6, dtype=np.float64) * 0.01,
+        process_noise_acc_kms2=(1e-7, 1e-7, 1e-7),
+    )
+    assert res.stm_6x6 is not None
+    assert abs(res.stm_6x6[0][3] - 0.5) < 1e-12
+    assert res.cov_6x6_km is not None

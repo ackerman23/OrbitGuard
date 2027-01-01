@@ -129,16 +129,17 @@ def check_regressions(
     *,
     max_regression_pct: float = 15.0,
 ) -> list[str]:
-    """Compare Pillar 3 wall-time and peak RSS against baseline; return violation strings."""
+    """Compare Pillar 3 wall-time (same platform) and peak RSS against baseline."""
     base_by_id = {c.case_id: c for c in baseline.pillar3_throughput}
     violations: list[str] = []
     limit = 1.0 + max_regression_pct / 100.0
+    same_platform = baseline.environment.platform == current.environment.platform
 
     for cur in current.pillar3_throughput:
         ref = base_by_id.get(cur.case_id)
         if ref is None:
             continue
-        if ref.wall_time_s > 0.05 and cur.wall_time_s > ref.wall_time_s * limit:
+        if same_platform and ref.wall_time_s > 0.05 and cur.wall_time_s > ref.wall_time_s * limit:
             pct = ((cur.wall_time_s - ref.wall_time_s) / ref.wall_time_s) * 100.0
             violations.append(
                 f"{cur.case_id}: wall_time_s regressed by +{pct:.1f}% "

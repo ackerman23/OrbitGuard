@@ -59,6 +59,11 @@ def test_regression_gate_flags_over_15_percent_wall_or_rss() -> None:
     assert len(violations) == 1
     assert "wall_time_s" in violations[0]
 
+    # Cross-platform runs (e.g., Linux x86_64 CI vs Darwin arm64 baseline) skip wall-time gate
+    cross_env = baseline.environment.model_copy(update={"platform": "Linux x86_64"})
+    cross_platform = regressed.model_copy(update={"environment": cross_env})
+    assert check_regressions(baseline, cross_platform, max_regression_pct=15.0) == []
+
 
 def test_pillar1_pillar5_and_peer_probes_run_offline() -> None:
     p1 = _run_pillar1_pc_accuracy()
